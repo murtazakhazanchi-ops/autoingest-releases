@@ -257,15 +257,26 @@ function buildSingleCityPdf(cityLabel, rowsFn) {
   await window.waitForTimeout(300);
   const row01Declined = await rowState('1');
   check(row01Declined.disabled === false, 'A5: declining a GROUPED visit leaves it selectable, never excluded');
+  check(row01Declined.checked === true, 'A5b: declining resolves its last required decision to an eligible folder, so it is auto-selected immediately — no second click needed');
   check(row01Declined.folderText.includes('01Q') && !row01Declined.folderText.includes('01Q-AQ'), `A6: declining shows the base code "01Q", not "01Q-AQ" (got: "${row01Declined.folderText}")`);
   check(row01Declined.pill === 'Valid', 'A7: a declined-but-eligible GROUPED row shows the normal "Valid" pill, not "Declined"');
 
-  // Change the decision back to confirmed and verify the "-AQ" code appears.
+  // Manually deselect, then verify a PLAIN re-render (section-selector round trip) preserves
+  // that manual choice rather than re-forcing it back on.
+  await window.evaluate(() => {
+    const row = Array.from(document.querySelectorAll('#qprEntryList .qpr-entry-row')).find(r => r.querySelector('.qpr-seq-field')?.value === '1');
+    row.querySelector('.qpr-entry-check').click();
+  });
+  await window.waitForTimeout(200);
+  check((await rowState('1')).checked === false, 'A7b: the operator can still manually uncheck an auto-selected row');
+
+  // Change the decision back to confirmed and verify the "-AQ" code appears, and that THIS
+  // NEW decision click auto-selects again (a fresh decision, not a passive re-render).
   await clickDecisionByKeyAndSelector(groupA1.key, '.qpr-aq-confirm-btn');
   await window.waitForTimeout(300);
   const row01Confirmed = await rowState('1');
   check(row01Confirmed.folderText.includes('01Q-AQ'), `A8: confirming shows "01Q-AQ" (got: "${row01Confirmed.folderText}")`);
-  check(row01Confirmed.disabled === false && row01Confirmed.checked === false, 'A9: confirming makes it selectable but never auto-selects it');
+  check(row01Confirmed.disabled === false && row01Confirmed.checked === true, 'A9: confirming resolves the last required decision to an eligible folder, so it is immediately checked, included in the count, and ready for the creation preview — no second click or Select All needed');
 
   await domClick('#qprSelectAllBtn');
   await window.waitForTimeout(200);
@@ -439,11 +450,7 @@ function buildSingleCityPdf(cityLabel, rowsFn) {
   const groupD01 = findGroupBySeq(groupsD, '01');
   await clickDecisionByKeyAndSelector(groupD01.key, '.qpr-aq-confirm-btn'); // resolves to 01Q-AQ, which conflicts with the pre-existing 01Q
   await window.waitForTimeout(300);
-  await window.evaluate(() => {
-    const row = Array.from(document.querySelectorAll('#qprEntryList .qpr-entry-row')).find(r => r.querySelector('.qpr-seq-field')?.value === '1');
-    row.querySelector('.qpr-entry-check').click();
-  });
-  await window.waitForTimeout(200);
+  check((await rowState('1')).checked === true, 'D1b: confirming already auto-selected the row — no manual click needed, even though its resolved code conflicts');
   await domClick('#qprCreateBtn');
   await window.waitForTimeout(300);
   const previewD = await window.evaluate(() => ({

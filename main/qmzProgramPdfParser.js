@@ -90,6 +90,15 @@ const SHARAF_TYPES = new Set(['Q', 'M', 'Z', 'MZ', 'O', 'AQ']);
 // sequence already has; it never becomes its own folder and never changes the primary code.
 // See _groupClassifiedRows for how an "N" row is associated with its sequence's primary row.
 const SHARAF_NIKAH = 'N';
+// "Recognize numbered Nikah markers" — confirmed directly against the real Kandivali evening
+// reference PDF ("Mon Eve Kan.pdf"): page 3 prints "N-1" (code KAN-0096) as its own row
+// within Sr 28's merged cell, alongside the Sr's own primary "Z" row — a SECOND, separately
+// identified Nikah (never "Not Applicable" — see this constant's own comment), not an
+// unrecognized Sharaf value. Matches the complete marker: plain "N", or "N"/"N-" followed by
+// a positive integer (no leading zero — a bare "N0" is not a real Nikah index and is left to
+// fall through to unrecognized-sharaf, same as any other malformed marker). The hyphen is
+// optional on either side, mirroring AQ_CONFIRM_MARKER_RE's own precedent for A-1/A-2.
+const NIKAH_RE = /^N(?:-?([1-9]\d*))?$/;
 // "A"/"A1"/"A2" (optionally hyphenated — "A-1"/"A-2" — the exact form confirmed directly
 // against the real Gandhinagar reference PDF's own Sharaf column) is a deliberately
 // ambiguous program shorthand some PDFs use instead of printing "AQ" outright. It is NEVER
@@ -379,14 +388,19 @@ function _classifyRow(row, cells, layout) {
     // standalone one if none is.
     return { kind: 'aq-marker-numbered', sequenceRaw, sharaf, addressText, codeText, onChanceToken };
   }
-  if (sharaf === SHARAF_NIKAH) {
-    // An "N" (Nikah) row — never excluded outright. _groupClassifiedRows associates it with
-    // whichever logical sequence is currently open (the common, real-PDF case: Nikah is a
-    // row of its own, within a multi-row sequence already opened by a primary-type row
-    // elsewhere). If no sequence is open at all, the caller reports it for operator review
-    // instead (Phase 8's "Only N, no primary Sharaf" edge case) — this function itself never
-    // makes that call, since it sees one row in isolation, not the surrounding group.
-    return { kind: 'nikah', sequenceRaw, sharaf, addressText, codeText, onChanceToken };
+  const nikahMatch = NIKAH_RE.exec(sharaf);
+  if (nikahMatch) {
+    // An "N"/"N1"/"N-1"/etc. (Nikah) row — never excluded outright. _groupClassifiedRows
+    // associates it with whichever logical sequence is currently open (the common, real-PDF
+    // case: Nikah is a row of its own, within a multi-row sequence already opened by a
+    // primary-type row elsewhere). If no sequence is open at all, the caller reports it for
+    // operator review instead (Phase 8's "Only N, no primary Sharaf" edge case) — this
+    // function itself never makes that call, since it sees one row in isolation, not the
+    // surrounding group. `nikahNumber` is null for a plain "N" (shown as a bare "Nikah" chip)
+    // or the parsed positive integer for a numbered marker (shown as "Nikah <n>") — see
+    // _normalizeEntry's own comment for how multiple distinct markers on one visit each get
+    // their own chip.
+    return { kind: 'nikah', sequenceRaw, sharaf, nikahNumber: nikahMatch[1] ? parseInt(nikahMatch[1], 10) : null, addressText, codeText, onChanceToken };
   }
   if (isPrimaryType) {
     // A recognized primary type with NO sequence number on this specific row — confirmed
@@ -488,7 +502,7 @@ function _groupClassifiedRows(classifiedRows) {
         classified: {
           kind: 'data', sequenceRaw: pending.sequenceRaw, sharaf: pending.sharaf,
           aqMarkers: pending.aqMarkers, onChance: pending.onChance,
-          addressText: pending.addressText, codeText: pending.codeText, nikahCount: pending.nikahCount,
+          addressText: pending.addressText, codeText: pending.codeText, nikahMarkers: pending.nikahMarkers,
         },
         sourcePage: pending.sourcePage, sourceRow: pending.sourceRow,
       });
@@ -511,7 +525,11 @@ function _groupClassifiedRows(classifiedRows) {
       onChance: false,
       addressText: classified.addressText,
       codeText: classified.codeText,
-      nikahCount: 0,
+      // One entry per DISTINCT Nikah marker on this visit — null for a bare "N" (deduped: a
+      // second bare "N" row is still just one plain "Nikah" activity, matching the pre-
+      // existing single-badge behavior), or the parsed positive integer for a numbered one
+      // ("N1"/"N-1"/...). See the 'nikah' branch below for how a row is added to this array.
+      nikahMarkers: [],
       sourcePage, sourceRow,
     };
   }
@@ -604,13 +622,17 @@ function _groupClassifiedRows(classifiedRows) {
 
     if (classified.kind === 'nikah') {
       if (pending) {
-        pending.nikahCount += 1;
+        if (!pending.nikahMarkers.includes(classified.nikahNumber)) pending.nikahMarkers.push(classified.nikahNumber);
         if (classified.addressText && !pending.addressText) pending.addressText = classified.addressText;
         if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
         absorbOnChance(classified);
         continue;
       }
-      resolved.push({ classified: { kind: 'excluded', reason: 'nikah-without-primary-sharaf', sharaf: 'N', sequenceRaw: classified.sequenceRaw || '' }, sourcePage, sourceRow });
+      // "A recognized marker whose parent genuinely cannot be determined should get a
+      // specific association warning with its source details" — carries the EXACT printed
+      // marker (never the hardcoded literal "N") and codeText, so the renderer's own detailed
+      // excluded-row message can name it precisely.
+      resolved.push({ classified: { kind: 'excluded', reason: 'nikah-without-primary-sharaf', sharaf: classified.sharaf, sequenceRaw: classified.sequenceRaw || '', codeText: classified.codeText }, sourcePage, sourceRow });
       continue;
     }
 
@@ -786,9 +808,14 @@ function _normalizeEntry(dataRow, sourcePage, sourceRow) {
       // .folderName/.sequence is unaffected, same pattern as createSequence()'s own
       // `status` field. Nikah is additional information about this sequence, never part of
       // its folder code (dataRow.sharaf alone — the primary type — already determined that
-      // above, via formatCode/parseCode, completely unchanged).
-      nikahCount: dataRow.nikahCount || 0,
-      hasNikah: !!dataRow.nikahCount,
+      // above, via formatCode/parseCode, completely unchanged). `nikahMarkers` is one entry
+      // per DISTINCT marker (null for a bare "N", a positive integer for a numbered one —
+      // e.g. [null] for a single plain Nikah, [1, 2] for "N-1" and "N-2" on the same visit) so
+      // the renderer can show one chip per marker ("Nikah" / "Nikah 1" / "Nikah 2"); `nikahCount`/
+      // `hasNikah` stay derived from it for every existing caller that only needs the total.
+      nikahMarkers: dataRow.nikahMarkers || [],
+      nikahCount: (dataRow.nikahMarkers || []).length,
+      hasNikah: (dataRow.nikahMarkers || []).length > 0,
       onChance: !!dataRow.onChance,
       ...(needsAqConfirmation ? {
         needsAqConfirmation: true,

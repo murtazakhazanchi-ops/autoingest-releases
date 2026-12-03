@@ -455,7 +455,8 @@ let _parse;
     // Matches the real document exactly: the last numbered row (31M) sits directly above an
     // unnumbered closing note ("Haveli (Madrasa program)") with no number of its own.
     const pdf = buildTable([
-      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
       y => dataRow(y, '2', 'Person Two', 'M', 'TCA-0002'),
       y => bannerRow(y, 'Closing Note (Unnumbered)'),
     ]);
@@ -491,7 +492,8 @@ let _parse;
   });
   await t('G6: numbering gaps within a section are detected and reported for operator review', async () => {
     const pdf = buildTable([
-      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
       y => dataRow(y, '2', 'Person Two', 'Q', 'TCA-0002'),
       y => dataRow(y, '5', 'Person Five', 'M', 'TCA-0005'), // 3 and 4 missing
     ]);
@@ -501,7 +503,8 @@ let _parse;
   });
   await t('G7: no numbering-gap warning when the section is genuinely contiguous', async () => {
     const pdf = buildTable([
-      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
       y => dataRow(y, '2', 'Person Two', 'Q', 'TCA-0002'),
       y => dataRow(y, '3', 'Person Three', 'M', 'TCA-0003'),
     ]);
@@ -511,7 +514,8 @@ let _parse;
   });
   await t('G8: a suffixed entry (e.g. "3a") shares its base number with "3" and is never itself a gap', async () => {
     const pdf = buildTable([
-      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
       y => dataRow(y, '2', 'Person Two', 'Q', 'TCA-0002'),
       y => dataRow(y, '3', 'Person Three', 'Q', 'TCA-0003'),
       y => dataRow(y, '3a', 'Person Three A', 'MZ', 'TCA-0004'),
@@ -592,7 +596,8 @@ let _parse;
   console.log('=== GROUP I: Sr number before the Sharaf value ("On Chance" split rows) ===');
   await t('I1: a bare Sr number on its own row, followed by the Sharaf type on a LATER row, still resolves to one sequence', async () => {
     const pdf = buildTable([
-      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
       y => [{ text: '2', x: COL.no, y }], // bare Sr number, no type yet
       y => [{ text: 'On Chance Person', x: centeredNameX('On Chance Person'), y }, { text: 'Z', x: COL.sharaf, y }, { text: 'TCA-0002', x: COL.code, y }], // type arrives on the NEXT row
     ]);
@@ -796,7 +801,8 @@ let _parse;
   });
   await t('L4: a legend sentence containing the words "On Chance" as flowing prose never flags anything', async () => {
     const pdf = buildTable([
-      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
       y => [{ text: 'On Chance — not confirmed; may be visited or skipped', x: COL.no + 60, y }],
     ]);
     const r = await _parse(pdf);
@@ -804,7 +810,8 @@ let _parse;
   });
   await t('L5: the letters "oc" inside an unrelated word never flag anything', async () => {
     const pdf = buildTable([
-      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
       y => [{ text: 'Location details here', x: COL.no + 60, y }],
     ]);
     const r = await _parse(pdf);
@@ -813,7 +820,8 @@ let _parse;
   await t('L6: a lone "On" with no matching "Chance" never flags anything on its own', async () => {
     const pdf = buildTable([
       y => [{ text: 'On', x: COL.no + 60, y }],
-      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
     ]);
     const r = await _parse(pdf);
     assert.equal(r.sections[0].entries[0].onChance, false, '"On" alone, with no paired "Chance", must never mark a visit conditional');
@@ -825,16 +833,106 @@ let _parse;
   await t('M1: an unrecognized Sharaf value between two numbered stops reports page, code, and the nearest Sr on each side', async () => {
     const pdf = buildTable([
       y => dataRow(y, '28', 'Person TwentyEight', 'Z', 'TCA-0028'),
+      y => [{ text: 'Odd Person', x: centeredNameX('Odd Person'), y }, { text: 'X-1', x: COL.sharaf, y }, { text: 'KAN-0096', x: COL.code, y }],
+      y => dataRow(y, '29', 'Person TwentyNine', 'Q', 'TCA-0029'),
+    ]);
+    const r = await _parse(pdf);
+    const excluded = r.sections[0].excludedRows.find(x => x.sharaf === 'X-1');
+    assert.ok(excluded, 'the X-1 row must be reported');
+    assert.equal(excluded.reason, 'unrecognized-sharaf');
+    assert.equal(excluded.codeText, 'KAN-0096');
+    assert.equal(excluded.sourcePage, 1);
+    assert.equal(excluded.nearSrBefore, 28);
+    assert.equal(excluded.nearSrAfter, 29);
+  });
+  await t('M2: a recognized Nikah marker whose parent genuinely cannot be determined (the Sr it would attach to has already closed) still gets a specific, detailed association warning', async () => {
+    const pdf = buildTable([
+      y => dataRow(y, '28', 'Person TwentyEight', 'Z', 'TCA-0028'), // self-contained — closes immediately, before N-1 arrives
       y => [{ text: 'Odd Person', x: centeredNameX('Odd Person'), y }, { text: 'N-1', x: COL.sharaf, y }, { text: 'KAN-0096', x: COL.code, y }],
       y => dataRow(y, '29', 'Person TwentyNine', 'Q', 'TCA-0029'),
     ]);
     const r = await _parse(pdf);
     const excluded = r.sections[0].excludedRows.find(x => x.sharaf === 'N-1');
-    assert.ok(excluded, 'the N-1 row must be reported');
+    assert.ok(excluded, 'the N-1 row must still be reported — recognizing it as a Nikah marker never means silently dropping it when it has nothing to attach to');
+    assert.equal(excluded.reason, 'nikah-without-primary-sharaf');
     assert.equal(excluded.codeText, 'KAN-0096');
-    assert.equal(excluded.sourcePage, 1);
     assert.equal(excluded.nearSrBefore, 28);
     assert.equal(excluded.nearSrAfter, 29);
+  });
+
+  // ═══════════════════ GROUP N — "Recognize numbered Nikah markers and show them on the
+  // parent sequence". Confirmed directly against the real Kandivali evening reference PDF
+  // ("Mon Eve Kan.pdf") — page 3's own Sr 28 merged cell spans a primary "Z" row and an
+  // "N-1" row (code KAN-0096), with Sr 29 starting below both. ═══════════════════
+  console.log('=== GROUP N: numbered Nikah markers ===');
+  await t('N1: the real acceptance shape — a primary type row (no number), a bare number, then "N-1" — resolves to ONE entry with a numbered Nikah marker, no unrecognized-sharaf warning', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'Husain bhai Fazal bhai', x: centeredNameX('Husain bhai Fazal bhai'), y }, { text: 'Z', x: COL.sharaf, y }, { text: 'KAN-0070', x: COL.code, y }], // type first, no number
+      y => [{ text: '28', x: COL.no, y }], // bare number, same visit
+      y => [{ text: 'Haider bhai Husain bhai', x: centeredNameX('Haider bhai Husain bhai'), y }, { text: 'N-1', x: COL.sharaf, y }, { text: 'KAN-0096', x: COL.code, y }], // numbered Nikah, same visit
+      y => dataRow(y, '29', 'Person TwentyNine', 'Q', 'KAN-0149'),
+    ]);
+    const r = await _parse(pdf);
+    assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderName), ['28Z', '29Q'], 'the folder name stays 28Z — Nikah is never part of the code');
+    const entry28 = r.sections[0].entries[0];
+    assert.deepStrictEqual(entry28.nikahMarkers, [1], 'Sr 28 carries exactly one numbered Nikah marker, parsed as 1');
+    assert.equal(entry28.hasNikah, true);
+    assert.equal(r.sections[0].excludedRows.length, 0, 'the N-1 row must never produce an unrecognized-Sharaf warning once recognized');
+    const entry29 = r.sections[0].entries[1];
+    assert.deepStrictEqual(entry29.nikahMarkers, [], 'Sr 29 must never inherit Sr 28\'s own Nikah marker');
+  });
+  await t('N2: plain "N" still shows as an unnumbered Nikah marker, unchanged from before', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
+      y => naRow(y, 'Extra Escort Person', 'TCA-0002'),
+    ]);
+    const r = await _parse(pdf);
+    const entry = r.sections[0].entries[0];
+    assert.deepStrictEqual(entry.nikahMarkers, [null]);
+    assert.equal(entry.hasNikah, true);
+  });
+  await t('N3: numbered forms with and without a hyphen ("N1" and "N-2") are both recognized', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
+      y => [{ text: 'Escort A', x: centeredNameX('Escort A'), y }, { text: 'N1', x: COL.sharaf, y }, { text: 'TCA-0002', x: COL.code, y }],
+      y => [{ text: 'Escort B', x: centeredNameX('Escort B'), y }, { text: 'N-2', x: COL.sharaf, y }, { text: 'TCA-0003', x: COL.code, y }],
+    ]);
+    const r = await _parse(pdf);
+    const entry = r.sections[0].entries[0];
+    assert.deepStrictEqual(entry.nikahMarkers, [1, 2], 'both the hyphenated and un-hyphenated numbered forms attach to the same visit, each its own marker');
+    assert.equal(r.sections[0].excludedRows.length, 0);
+  });
+  await t('N4: a visit with N-1 AND N-2 keeps them as two SEPARATE, distinct markers (never deduped into one)', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
+      y => [{ text: 'Escort A', x: centeredNameX('Escort A'), y }, { text: 'N-1', x: COL.sharaf, y }, { text: 'TCA-0002', x: COL.code, y }],
+      y => [{ text: 'Escort B', x: centeredNameX('Escort B'), y }, { text: 'N-2', x: COL.sharaf, y }, { text: 'TCA-0003', x: COL.code, y }],
+    ]);
+    const r = await _parse(pdf);
+    assert.deepStrictEqual(r.sections[0].entries[0].nikahMarkers, [1, 2]);
+  });
+  await t('N5: a repeated bare "N" on the same visit is still just one plain Nikah activity (pre-existing dedupe, unchanged)', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
+      y => naRow(y, 'Escort A', 'TCA-0002'),
+      y => naRow(y, 'Escort B', 'TCA-0003'),
+    ]);
+    const r = await _parse(pdf);
+    assert.deepStrictEqual(r.sections[0].entries[0].nikahMarkers, [null]);
+  });
+  await t('N6: "N0" is not a real Nikah index — left unrecognized, not silently treated as a marker', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number yet — keeps the visit open for the Nikah row(s) below
+      y => [{ text: '1', x: COL.no, y }],
+      y => [{ text: 'Escort A', x: centeredNameX('Escort A'), y }, { text: 'N0', x: COL.sharaf, y }, { text: 'TCA-0002', x: COL.code, y }],
+    ]);
+    const r = await _parse(pdf);
+    assert.deepStrictEqual(r.sections[0].entries[0].nikahMarkers, []);
+    assert.ok(r.sections[0].excludedRows.some(x => x.reason === 'unrecognized-sharaf' && x.sharaf === 'N0'));
   });
 
   console.log(`\n${passed} check(s) passed.`);

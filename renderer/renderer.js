@@ -10853,15 +10853,37 @@ function _qprOpenReview(parsed) {
   _qprCreating       = false;
   _qprHidePreviewAndResultsDom();
 
+  // Root cause of the real "Gandhinagar — 19 sequences" first-open bug: a native <select>
+  // always renders SOME option as visually current (its first, absent any explicit
+  // `selected`) regardless of what `_qprActiveSectionId` itself holds — so leaving this null
+  // for "no confident workspace match" made the dropdown LOOK like it already pointed at the
+  // first section while the table's own `_qprActiveSection()` lookup genuinely found nothing
+  // and fell back to its empty state. The two can never agree again until some OTHER action
+  // (switching away and back) finally sets a real id. Fixed at the SOURCE: this id is now
+  // always a real section for a non-fatal, non-empty parse, so the selector and the table
+  // read the exact same value from this same first render — never two sources of truth.
   if (parsed.fatal) {
     _qprActiveSectionId = null;
   } else if (parsed.sections.length === 1) {
     _qprActiveSectionId = parsed.sections[0].id; // single-section PDFs are auto-selected (Phase 5B: "selector may be simplified")
+  } else if (_qprSuggestedSectionId) {
+    _qprActiveSectionId = _qprSuggestedSectionId;
   } else {
-    _qprActiveSectionId = _qprSuggestedSectionId; // null when no confident/unambiguous match — operator must choose explicitly
+    // No confident/unambiguous workspace match — show the FIRST detected section immediately
+    // rather than leaving the review blank until the operator manually switches away and
+    // back. Displaying a section for review is never itself authorization to create its
+    // folders (see the mismatch banner/warning and the conservative defaults just below,
+    // neither of which this branch touches).
+    _qprActiveSectionId = parsed.sections[0]?.id || null;
   }
 
-  if (_qprActiveSectionId) _qprSelectDefaultsForSection(_qprActiveSectionId);
+  // Conservative checkbox defaults (Phase 5E's own rule, preserved exactly): only the
+  // genuinely-confirmed case — a lone section, or one uniquely matching the active workspace
+  // — gets pre-checked. The new "no match, show the first section anyway" fallback above
+  // deliberately does NOT pre-check anything — the operator must still explicitly select.
+  if (_qprActiveSectionId && (parsed.sections.length === 1 || _qprActiveSectionId === _qprSuggestedSectionId)) {
+    _qprSelectDefaultsForSection(_qprActiveSectionId);
+  }
 
   _qprOpen = true;
   document.getElementById('qmzPdfReviewOverlay')?.classList.remove('hidden');
@@ -11091,7 +11113,7 @@ function _qprExcludedRowDetailMessage(row) {
     // Sharaf could be associated with it at all), not the normal, expected case of a Nikah
     // correctly attached to a numbered sequence (see the separate, informational Nikah count
     // in _qprRenderWarnings).
-    'nikah-without-primary-sharaf': `Nikah ("N") has no associated primary Sharaf type nearby.`,
+    'nikah-without-primary-sharaf': `Nikah ("${row.sharaf}") has no associated primary Sharaf type nearby.`,
     'malformed-sequence-number':    `Sequence number "${row.sequenceRaw}" could not be parsed.`,
     'rejected-by-sequence-model':   `The combination "${row.sequenceRaw}${row.sharaf}" is not a valid QMZ code.`,
     'ambiguous-banner':             `"${row.text}" could not be confidently classified and may contain an unrecognized sequence.`,
@@ -11186,12 +11208,23 @@ function _qprRenderAqConfirmations() {
   }).join('');
 }
 
-/** A row just leaving the gated state is never auto-selected (and one just entering it is
- *  always force-deselected) — selection after a decision stays an explicit, individual
- *  operator action on each row, same as every other entry (see _qprIsGated's own comment). */
-function _qprDeselectIfGated(section, entry) {
+/** Applies the effect of ONE decision click on this one entry's own selection state — never
+ *  any other row's. A click that leaves (or newly enters) the entry gated always deselects it
+ *  ("No, skip it" / a standalone AQ decline). A click whose LAST required decision now
+ *  resolves the entry to an eligible folder auto-selects it — "Yes, it took place" (or an AQ
+ *  answer, standalone or grouped-decline) must never require a second click on the row or a
+ *  Select All, and remembering an earlier independent "Yes" is exactly why _qprIsGated is
+ *  re-evaluated fresh here rather than assumed from this one click alone (see that function's
+ *  own comment — On-Chance and AQ are independent, and this entry becomes selectable only once
+ *  BOTH apply). This is a one-shot reaction to THIS click, not a standing rule re-applied on
+ *  every render — an operator's own manual (de)select afterward, or any OTHER row's decision,
+ *  is read back unchanged by every subsequent render (see _qprRenderEntryTable, which only
+ *  ever reads `_qprSelections`, never recomputes it). */
+function _qprApplyGateTransition(section, entry) {
   const selected = _qprSelections.get(section.id) || new Set();
-  if (_qprIsGated(section, entry)) selected.delete(_qprEntryKey(entry));
+  const key = _qprEntryKey(entry);
+  if (_qprIsGated(section, entry)) selected.delete(key);
+  else selected.add(key);
   _qprSelections.set(section.id, selected);
 }
 
@@ -11205,7 +11238,7 @@ function _qprHandleAqConfirmationClick(e) {
     const entry = section.entries.find(x => _qprEntryKey(x) === key);
     if (!entry) return;
     _qprSetAqDecision(section.id, key, aqBtn.dataset.decision);
-    _qprDeselectIfGated(section, entry);
+    _qprApplyGateTransition(section, entry);
     _qprRender();
     return;
   }
@@ -11216,7 +11249,7 @@ function _qprHandleAqConfirmationClick(e) {
     const entry = section.entries.find(x => _qprEntryKey(x) === key);
     if (!entry) return;
     _qprSetOcDecision(section.id, key, ocBtn.dataset.decision);
-    _qprDeselectIfGated(section, entry);
+    _qprApplyGateTransition(section, entry);
     _qprRender();
   }
 }
@@ -11273,17 +11306,34 @@ function _qprRenderEntryTable() {
     // compact text-only indicator inside the already-flexible folder-name cell, per the fix
     // brief's own "do not add a new column if a compact secondary indicator fits better"
     // instruction. Survives any Sharaf-type edit untouched: `entry` itself (and its
-    // `hasNikah`/`nikahCount`, set once at parse time) is never replaced by a correction —
-    // only the overlaid `eff` values change — so there is nothing extra to wire up here.
-    const nikahHtml = entry.hasNikah ? ` <span class="qpr-nikah-badge" title="Nikah will also take place during this sequence">Nikah</span>` : '';
+    // `hasNikah`/`nikahCount`/`nikahMarkers`, set once at parse time) is never replaced by a
+    // correction — only the overlaid `eff` values change — so there is nothing extra to wire
+    // up here. One chip PER DISTINCT marker — a bare "N" reads "Nikah", a numbered one
+    // ("N1"/"N-1"/...) reads "Nikah <n>" (real Kandivali evening Sr 28's own "N-1" shape).
+    const nikahHtml = (entry.nikahMarkers || []).map(n =>
+      ` <span class="qpr-nikah-badge" title="Nikah will also take place during this sequence">${n != null ? `Nikah ${n}` : 'Nikah'}</span>`
+    ).join('');
+    // "Show one chip per confirmed Aqeeqa" — ONLY for a GROUPED visit whose AQ question has
+    // actually been CONFIRMED (never standalone — "01AQ" already fully expresses that on its
+    // own — and never while pending/declined, where the generic "Sharaf: ..." badge below
+    // still carries the traceability instead). One chip per source marker, numbered by
+    // whatever digit it printed ("A-1"->"Aqeeqa 1") or bare "Aqeeqa" for an unnumbered "A".
+    const aqConfirmedChips = (entry.needsAqConfirmation && entry.isGroupedAq && aqState === 'confirmed')
+      ? entry.sourceMarkers.map(m => {
+          const num = /^A-?([12])$/.exec(m)?.[1];
+          return ` <span class="qpr-nikah-badge qpr-aq-chip" title="Confirmed Aqeeqa — source: ${_qprEsc(m)}">${num ? `Aqeeqa ${num}` : 'Aqeeqa'}</span>`;
+        }).join('')
+      : '';
     // Preserves the EXACT source marker text(s) ("A-1", "A2", bare "A", …) in Review
-    // Sequences, even after confirmation — the operator can always see which printed value(s)
-    // this AQ came from, never just the resolved AQ code alone.
-    const aqMarkerHtml = entry.needsAqConfirmation ? ` <span class="qpr-aq-marker-badge" title="Source Sharaf value(s) in the PDF">Sharaf: ${_qprEsc(entry.sourceMarkers.join(', '))}</span>` : '';
+    // Sequences while the interpretation is pending or declined — the operator can always see
+    // which printed value(s) this AQ came from. Once confirmed-and-grouped, the chips above
+    // already show this (numbered) more usefully, so this generic badge steps aside rather
+    // than duplicating the same information two different ways on the same row.
+    const aqMarkerHtml = (entry.needsAqConfirmation && !aqConfirmedChips) ? ` <span class="qpr-aq-marker-badge" title="Source Sharaf value(s) in the PDF">Sharaf: ${_qprEsc(entry.sourceMarkers.join(', '))}</span>` : '';
     const ocHtml = entry.onChance ? ` <span class="qpr-aq-marker-badge" title="Marked On Chance in the PDF">On Chance</span>` : '';
     const folderHtml = eff.invalid
       ? `<span class="qpr-folder-name">—</span>`
-      : `<span class="qpr-folder-name">${eff.edited ? `<span class="orig">${_qprEsc(entry.folderName)}</span>` : ''}${_qprEsc(eff.code)}${nikahHtml}${aqMarkerHtml}${ocHtml}</span>`;
+      : `<span class="qpr-folder-name">${eff.edited ? `<span class="orig">${_qprEsc(entry.folderName)}</span>` : ''}${_qprEsc(eff.code)}${nikahHtml}${aqConfirmedChips}${aqMarkerHtml}${ocHtml}</span>`;
     return `
       <div class="qpr-entry-row${eff.invalid ? ' invalid' : ''}${gated ? ' aq-gated' : ''}" data-key="${_qprEsc(key)}">
         <input type="checkbox" class="qpr-entry-check" data-key="${_qprEsc(key)}" ${checked ? 'checked' : ''} ${(eff.invalid || gated) ? 'disabled' : ''} aria-label="Select ${_qprEsc(eff.code || entry.folderName)}">
