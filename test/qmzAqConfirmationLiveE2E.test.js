@@ -1,28 +1,25 @@
 'use strict';
-// Live end-to-end verification of "QMZ A/A1/A2 Operator Confirmation" — drives the REAL
-// Electron app, the real QMZ Sequence Manager, and the real PDF review modal end to end.
-// Uses only a SYNTHETIC PDF fixture (same hand-rolled writer as
-// test/qmzPdfReviewLiveE2E.test.js) — no real reference PDF or personal data is read here.
-// Real-file verification against the actual Gandhinagar reference PDF ("Combined_Gandhinagar_
-// Vatwa_...pdf", which prints the marker as "A-1"/"A-2") was done separately, ad hoc and
-// uncommitted, during development — see the fix's own implementation report.
+// Live end-to-end verification of "QMZ Included Aqeeqa" and "Ask whether each On Chance
+// visit took place" — drives the REAL Electron app, the real QMZ Sequence Manager, and the
+// real PDF review modal end to end. Uses only SYNTHETIC PDF fixtures (same hand-rolled
+// writer as test/qmzPdfReviewLiveE2E.test.js) — no real reference PDF or personal data is
+// read here. Real-file verification against the actual Gandhinagar/Kandivali reference PDFs
+// was done separately, ad hoc and uncommitted, during development — see the fix's own
+// implementation report.
 //
 // Covers:
-//   A. Pending state — a row needing confirmation starts unselected, disabled, excluded from
-//      the default selection and from Select All; its confirmation question names every
-//      affected Sr number sharing that exact marker.
-//   B. Confirming — "Yes" makes the affected rows individually selectable (never
-//      auto-selected) and included in a SUBSEQUENT Select All; writes nothing to disk.
-//   C. Declining — "No" keeps the affected rows permanently excluded from selection/Select
-//      All/creation for this review, without blocking the rest of the section.
-//   D. Creation — only a confirmed-AND-selected AQ entry is ever created; a declined or still-
-//      pending one is not, even if somehow present in the selection set.
-//   E. Fresh review — closing and re-importing resets every confirmation decision.
-//   F. Sr 07 / "A-2" (the exact hyphenated spelling the real Gandhinagar PDF prints), driven
-//      through two FRESH temporary workspaces with Create Enroute Folder off — pending then
-//      declined in the first, confirmed then created in the second, with an explicit guard
-//      that the resulting folder number comes from Sr 07 and never from the digit embedded in
-//      the marker text itself ("02AQ" must never appear).
+//   A. GROUPED Aqeeqa (real Gandhinagar Sr 01 shape — a primary type plus one or more AQ
+//      markers within the SAME merged visit): one selectable row, Yes appends "-AQ", No
+//      leaves the base code eligible — never excludes the visit.
+//   B. STANDALONE Aqeeqa (the pre-existing Sr 06/Q + Sr 07/A-2 regression): Yes makes the
+//      whole code AQ, No excludes the entry entirely; pending/declined gives only the
+//      control row; confirmation alone writes nothing.
+//   C. On-Chance occurrence — standalone "OC" and split "On"/"Chance", Select All respecting
+//      pending/skipped decisions, a visit needing BOTH AQ and occurrence confirmation
+//      (independently resolvable in either order), and a fresh re-import resetting every
+//      decision.
+//   D. Re-import conflict — an existing "01Q" folder and a new review resolving the same
+//      visit to "01Q-AQ" is surfaced as a conflict, never silently double-created.
 //
 // Run: node_modules/electron/dist/Electron.app/Contents/MacOS/Electron --no-sandbox \
 //        --user-data-dir=<isolated tmp dir> test/qmzAqConfirmationLiveE2E.test.js
@@ -74,32 +71,57 @@ function centeredNameX(text) { return COL.name - Math.min(30, Math.max(0, (text.
 function headerRow(y) { return [{ text: 'No', x: COL.no, y }, { text: 'Name', x: COL.name, y }, { text: 'Sharaf', x: COL.sharaf, y }, { text: 'Floor', x: COL.floor, y }, { text: 'Code', x: COL.code, y }]; }
 function dataRow(y, seq, name, sharaf, code) { return [{ text: seq, x: COL.no, y }, { text: name, x: centeredNameX(name), y }, { text: sharaf, x: COL.sharaf, y }, { text: 'G', x: COL.floor, y }, { text: code, x: COL.code, y }]; }
 function bannerRow(y, text) { return [{ text, x: COL.no + 60, y }]; }
-function buildSingleCityPdf(cityLabel, rows) {
+function buildSingleCityPdf(cityLabel, rowsFn) {
   const cells = [...headerRow(HEADER_Y)];
-  const allRows = [y => bannerRow(y, cityLabel), ...rows];
+  const allRows = [y => bannerRow(y, cityLabel), ...rowsFn];
   allRows.forEach((r, i) => cells.push(...r(HEADER_Y - ROW_H * (i + 1))));
   return makeSyntheticPdf(cells);
 }
 
 (async () => {
   const userDataDir = await mkTmp('ai-qmz-aq-e2e-userdata-');
-  const qmzRoot = await mkTmp('ai-qmz-aq-e2e-root-');
   const fixturesDir = await mkTmp('ai-qmz-aq-e2e-fixtures-');
   log('userDataDir =', userDataDir);
-  log('qmzRoot =', qmzRoot);
 
-  // 01Q: ordinary entry, needs no confirmation.
-  // 02/03: BOTH print "A1" — one confirmation group covers both Sr numbers.
-  // 04: prints "A2" — its own, independent confirmation group.
-  // 05: an explicit "AQ" already printed in the PDF — must behave exactly as before, no
-  //     confirmation of any kind.
-  const pdfPath = path.join(fixturesDir, 'testcity.pdf');
-  await fsp.writeFile(pdfPath, buildSingleCityPdf('TestCity', [
-    y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
-    y => dataRow(y, '2', 'Person Two', 'A1', 'TCA-0002'),
-    y => dataRow(y, '3', 'Person Three', 'A1', 'TCA-0003'),
-    y => dataRow(y, '4', 'Person Four', 'A2', 'TCA-0004'),
-    y => dataRow(y, '5', 'Person Five', 'AQ', 'TCA-0005'),
+  // GROUPED fixture (real Gandhinagar Sr 01 shape): type-first (no number), then the Sr's
+  // own number arrives on a marker row, then a second marker merges in bare — 01 ends up Q
+  // plus ["A-1","A-2"]. 02M is an ordinary control row.
+  const groupedPdfPath = path.join(fixturesDir, 'grouped.pdf');
+  await fsp.writeFile(groupedPdfPath, buildSingleCityPdf('TestCityAQ', [
+    y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }],
+    y => dataRow(y, '1', 'Person Two', 'A-1', 'TCA-0002'),
+    y => [{ text: 'Person Three', x: centeredNameX('Person Three'), y }, { text: 'A-2', x: COL.sharaf, y }, { text: 'TCA-0003', x: COL.code, y }],
+    y => dataRow(y, '2', 'Person Four', 'M', 'TCA-0004'),
+  ]));
+
+  // STANDALONE fixture (the pre-existing Sr 06/Q + Sr 07/A-2 regression).
+  const standalonePdfPath = path.join(fixturesDir, 'standalone.pdf');
+  await fsp.writeFile(standalonePdfPath, buildSingleCityPdf('TestCityStandalone', [
+    y => dataRow(y, '6', 'Person Six', 'Q', 'TCD-0006'),
+    y => dataRow(y, '7', 'Person Seven', 'A-2', 'TCD-0007'),
+  ]));
+
+  // On-Chance fixture: 01Q ordinary; 02Z standalone "OC"; 03M split "On"/"Chance"; 04Q-AQ(A-1)
+  // marked "OC" too — needs BOTH AQ and occurrence confirmation, independently.
+  const ocPdfPath = path.join(fixturesDir, 'onchance.pdf');
+  await fsp.writeFile(ocPdfPath, buildSingleCityPdf('TestCityOC', [
+    y => dataRow(y, '1', 'Person One', 'Q', 'TCE-0001'),
+    y => dataRow(y, '2', 'Person Two', 'Z', 'TCE-0002'),
+    y => [{ text: 'OC', x: COL.no + 60, y }],
+    y => [{ text: 'On', x: COL.no + 60, y }],
+    y => dataRow(y, '3', 'Person Three', 'M', 'TCE-0003'),
+    y => [{ text: 'Chance', x: COL.no + 60, y }],
+    y => [{ text: 'Person Four', x: centeredNameX('Person Four'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCE-0004a', x: COL.code, y }], // primary type, no number yet
+    y => dataRow(y, '4', 'Person Four B', 'A-1', 'TCE-0004'), // the marker row supplies the visit's own number — GROUPED (Q + A-1)
+    y => [{ text: 'OC', x: COL.no + 60, y }],
+  ]));
+
+  // Legend fixture — a flowing sentence containing "On Chance" must never be mistaken for
+  // the bare tokens, and a real numbered row near it must stay unaffected.
+  const legendPdfPath = path.join(fixturesDir, 'legend.pdf');
+  await fsp.writeFile(legendPdfPath, buildSingleCityPdf('TestCityLegend', [
+    y => dataRow(y, '1', 'Person One', 'Q', 'TCF-0001'),
+    y => [{ text: 'On Chance — not confirmed; may be visited or skipped', x: COL.no + 60, y }],
   ]));
 
   const electronApp = await electron.launch({
@@ -110,7 +132,6 @@ function buildSingleCityPdf(cityLabel, rows) {
   electronApp.process().stdout.on('data', (d) => process.stdout.write('[main-stdout] ' + d));
   electronApp.process().stderr.on('data', (d) => process.stdout.write('[main-stderr] ' + d));
 
-  let nextDialogPath = null;
   await electronApp.evaluate(async ({ dialog }) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dialog.__qprNextPath] });
   });
@@ -160,164 +181,51 @@ function buildSingleCityPdf(cityLabel, rows) {
       return true;
     }, selector);
   }
-  async function openQmz(eventContext) {
-    await window.evaluate(({ root, ctx }) => window.openQMZManager(root, ctx), { root: qmzRoot, ctx: eventContext });
-    await window.waitForTimeout(500);
-  }
-  async function rowState(key) {
-    return window.evaluate((k) => {
-      const row = Array.from(document.querySelectorAll('#qprEntryList .qpr-entry-row')).find(r => r.querySelector('.qpr-folder-name')?.textContent.includes(k) || r.querySelector('.qpr-seq-field')?.value === k);
-      if (!row) return null;
-      return {
-        checked: row.querySelector('.qpr-entry-check')?.checked,
-        disabled: row.querySelector('.qpr-entry-check')?.disabled,
-        pill: row.querySelector('.qpr-status-pill')?.textContent,
-      };
-    }, key);
-  }
-  async function selCount() { return window.evaluate(() => document.getElementById('qprSelCount')?.textContent || ''); }
-  async function aqGroups() {
-    return window.evaluate(() => Array.from(document.querySelectorAll('.qpr-aq-group')).map(g => ({
-      marker: g.dataset.marker,
-      question: g.querySelector('.qpr-aq-question')?.textContent || '',
-      status: g.querySelector('.qpr-aq-status')?.textContent || '',
-    })));
-  }
-  async function clickAqDecision(marker, decision) {
-    return window.evaluate(({ m, d }) => {
-      const btn = document.querySelector(`.qpr-aq-group[data-marker="${m}"] button[data-decision="${d}"]`);
-      if (!btn) return false;
-      btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-      return true;
-    }, { m: marker, d: decision });
-  }
-
-  await openQmz({ component: { location: 'Hall A', city: 'TestCity', country: 'India' }, isMulti: false, eventTitle: 'Waaz Mubarak', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null });
-
-  // ═══════════════ GROUP A — pending state ═══════════════
-  log('=== GROUP A: pending state ===');
-  await setNextDialog(pdfPath);
-  await domClick('#qmzImportPdfBtn');
-  await window.waitForTimeout(1200);
-  check(await window.evaluate(() => document.querySelectorAll('#qprEntryList .qpr-entry-row').length) === 5, 'A1: all 5 rows appear in the review list');
-
-  const groups = await aqGroups();
-  check(groups.length === 2, `A2: exactly two distinct confirmation groups shown (got ${groups.length})`);
-  const groupA1 = groups.find(g => g.marker === 'A1');
-  const groupA2 = groups.find(g => g.marker === 'A2');
-  check(!!groupA1 && /02,\s*03/.test(groupA1.question) && /Sequences/.test(groupA1.question), `A3: the "A1" group names BOTH affected Sr numbers (got: "${groupA1?.question}")`);
-  check(!!groupA2 && /04/.test(groupA2.question) && /Sequence /.test(groupA2.question), `A4: the "A2" group names its single affected Sr number (got: "${groupA2?.question}")`);
-  check(groupA1.status.includes('Awaiting') && groupA2.status.includes('Awaiting'), 'A5: both groups start in the pending/awaiting state');
-
-  const row02 = await rowState('02');
-  check(row02.disabled === true && row02.checked === false, 'A6: a pending row\'s checkbox is disabled and unchecked');
-  check(row02.pill === 'Needs Confirmation', 'A7: a pending row shows the "Needs Confirmation" status pill');
-
-  const selAfterOpen = await selCount();
-  // 01Q and 05AQ(explicit) are eligible by default; 02/03/04 are gated — 2 of 2 eligible.
-  check(selAfterOpen.includes('Selected: 2 of 2'), `A8: default selection excludes every pending row (got "${selAfterOpen}")`);
-
-  await domClick('#qprSelectAllBtn');
-  await window.waitForTimeout(200);
-  check((await selCount()).includes('Selected: 2 of 2'), 'A9: Select All still excludes pending rows — only the already-eligible ones are selected');
-  const row04AfterSelectAll = await rowState('04');
-  check(row04AfterSelectAll.checked === false, 'A10: Select All never checks a pending row\'s checkbox');
-
-  // ═══════════════ GROUP B — confirming ═══════════════
-  log('=== GROUP B: confirming ===');
-  const foldersBeforeConfirm = await fsp.readdir(qmzRoot).catch(() => []);
-  await clickAqDecision('A1', 'confirmed');
-  await window.waitForTimeout(300);
-  const foldersAfterConfirm = await fsp.readdir(qmzRoot).catch(() => []);
-  check(JSON.stringify(foldersBeforeConfirm) === JSON.stringify(foldersAfterConfirm), 'B1: confirming writes nothing to disk by itself');
-
-  const groupA1After = (await aqGroups()).find(g => g.marker === 'A1');
-  check(groupA1After.status.includes('Confirmed'), 'B2: the "A1" group now shows Confirmed');
-  const row02AfterConfirm = await rowState('02');
-  const row03AfterConfirm = await rowState('03');
-  check(row02AfterConfirm.disabled === false && row02AfterConfirm.checked === false, 'B3: a just-confirmed row is now selectable, but NOT auto-selected');
-  check(row03AfterConfirm.disabled === false && row03AfterConfirm.checked === false, 'B4: the OTHER row sharing the same marker is also now individually selectable');
-  check(row02AfterConfirm.pill === 'Valid', 'B5: a confirmed row shows the normal "Valid" status pill');
-
-  const row04StillPending = await rowState('04');
-  check(row04StillPending.disabled === true, 'B6: confirming the "A1" group never affects the independent "A2" group');
-
-  // Individually select one of the two newly-eligible rows.
-  await window.evaluate(() => {
-    const row = Array.from(document.querySelectorAll('#qprEntryList .qpr-entry-row')).find(r => r.querySelector('.qpr-seq-field')?.value === '2');
-    row.querySelector('.qpr-entry-check').click();
-  });
-  await window.waitForTimeout(200);
-  // Eligible is now 4 (01Q/05AQ defaults + the two just-confirmed 02AQ/03AQ); selected is 3
-  // (01Q/05AQ defaults + the one just individually checked) — 03 stays unchecked on purpose.
-  check((await selCount()).includes('Selected: 3 of 4'), 'B7: individually checking a confirmed row updates the selection count, without auto-selecting its sibling');
-
-  // ═══════════════ GROUP C — declining ═══════════════
-  log('=== GROUP C: declining ===');
-  await clickAqDecision('A2', 'declined');
-  await window.waitForTimeout(300);
-  const groupA2After = (await aqGroups()).find(g => g.marker === 'A2');
-  check(groupA2After.status.includes('Declined'), 'C1: the "A2" group now shows Declined');
-  const row04AfterDecline = await rowState('04');
-  check(row04AfterDecline.disabled === true && row04AfterDecline.checked === false, 'C2: a declined row\'s checkbox stays disabled/unchecked');
-  check(row04AfterDecline.pill === 'Declined', 'C3: a declined row shows the "Declined" status pill');
-
-  await domClick('#qprSelectAllBtn');
-  await window.waitForTimeout(200);
-  const selAfterSecondSelectAll = await selCount();
-  check(selAfterSecondSelectAll.includes('Selected: 4 of 4'), `C4: a SUBSEQUENT Select All now includes the confirmed "A1" rows but still excludes the declined "A2" row (got "${selAfterSecondSelectAll}")`);
-  const row04AfterSecondSelectAll = await rowState('04');
-  check(row04AfterSecondSelectAll.checked === false, 'C5: Select All never checks a declined row');
-
-  // ═══════════════ GROUP D — creation ═══════════════
-  log('=== GROUP D: creation ===');
-  await domClick('#qprCreateBtn');
-  await window.waitForTimeout(300);
-  const toCreateList = await window.evaluate(() => Array.from(document.querySelectorAll('#qprPreviewToCreate li')).map(li => li.textContent));
-  check(toCreateList.includes('02AQ') && toCreateList.includes('03AQ'), `D1: the preview's "To Create" list includes both confirmed AQ rows (got ${JSON.stringify(toCreateList)})`);
-  check(!toCreateList.includes('04AQ'), 'D2: the declined row never appears in the creation preview');
-  await domClick('#qprConfirmCreateBtn');
-  await window.waitForTimeout(800);
-  const createdFolders = await fsp.readdir(qmzRoot).catch(() => []);
-  check(createdFolders.includes('02AQ') && createdFolders.includes('03AQ'), `D3: both confirmed AQ folders were actually created on disk (got ${JSON.stringify(createdFolders)})`);
-  check(!createdFolders.includes('04AQ'), 'D4: the declined marker\'s folder was never created');
-  check(createdFolders.includes('01Q') && createdFolders.includes('05AQ'), 'D5: the two entries that never needed confirmation (default-selected from the start) were created normally, unaffected by this feature');
-
-  await domClick('#qprDoneBtn');
-  await window.waitForTimeout(300);
-
-  // ═══════════════ GROUP E — a fresh review resets every decision ═══════════════
-  log('=== GROUP E: fresh review resets confirmation ===');
-  await setNextDialog(pdfPath);
-  await domClick('#qmzImportPdfBtn');
-  await window.waitForTimeout(1200);
-  const groupsOnReopen = await aqGroups();
-  check(groupsOnReopen.every(g => g.status.includes('Awaiting')), 'E1: re-importing the SAME PDF resets every A/A1/A2 confirmation decision to pending');
-  const row02OnReopen = await rowState('02');
-  check(row02OnReopen.disabled === true, 'E2: a previously-confirmed row is gated again after a fresh import');
-
-  // ═══════════════ GROUP F — Sr 07 / "A-2" (exact hyphenated Gandhinagar spelling), two
-  // FRESH temporary workspaces, Enroute off. The real Gandhinagar reference PDF has no
-  // identifiable Sr for its own "A-2" row (see the fix's own implementation report), so this
-  // uses a minimal synthetic PDF instead: 06Q (control) + 07/"A-2". Explicitly guards against
-  // the folder number ever coming from a digit embedded in the MARKER text itself (e.g. the
-  // "2" in "A-2") rather than from the real Sr column — "02AQ" must never appear. ═══════════
-  log('=== GROUP F: Sr 07 / "A-2" exact-spelling, two fresh workspaces, Enroute off ===');
-  const aq07PdfPath = path.join(fixturesDir, 'testcity-sr07.pdf');
-  await fsp.writeFile(aq07PdfPath, buildSingleCityPdf('TestCityAQ07', [
-    y => dataRow(y, '6', 'Person Six', 'Q', 'TCD-0006'),
-    y => dataRow(y, '7', 'Person Seven', 'A-2', 'TCD-0007'),
-  ]));
-
   async function openQmzAt(root, ctx) {
     await window.evaluate(({ r, c }) => window.openQMZManager(r, c), { r: root, c: ctx });
     await window.waitForTimeout(500);
+  }
+  async function closeQmz() {
+    await window.evaluate(() => window._closeQMZManager());
+    await window.waitForTimeout(200);
   }
   async function uncheckEnroute() {
     await window.evaluate(() => {
       const cb = document.getElementById('qprEnrouteCheckbox');
       if (cb && cb.checked) { cb.checked = false; cb.dispatchEvent(new Event('change', { bubbles: true })); }
     });
+  }
+  async function rowState(seqValue) {
+    return window.evaluate((sv) => {
+      const row = Array.from(document.querySelectorAll('#qprEntryList .qpr-entry-row')).find(r => r.querySelector('.qpr-seq-field')?.value === sv);
+      if (!row) return null;
+      return {
+        checked: row.querySelector('.qpr-entry-check')?.checked,
+        disabled: row.querySelector('.qpr-entry-check')?.disabled,
+        pill: row.querySelector('.qpr-status-pill')?.textContent,
+        folderText: row.querySelector('.qpr-folder-name')?.textContent,
+      };
+    }, seqValue);
+  }
+  async function selCount() { return window.evaluate(() => document.getElementById('qprSelCount')?.textContent || ''); }
+  async function aqConfirmGroups() {
+    return window.evaluate(() => Array.from(document.querySelectorAll('.qpr-aq-group')).map(g => ({
+      key: g.dataset.key,
+      questions: Array.from(g.querySelectorAll('.qpr-aq-question')).map(q => q.textContent),
+      statuses: Array.from(g.querySelectorAll('.qpr-aq-status')).map(s => s.textContent),
+    })));
+  }
+  function findGroupBySeq(groups, seqText) {
+    return groups.find(g => g.questions.some(q => q.includes(`Sequence ${seqText}`)));
+  }
+  async function clickDecisionByKeyAndSelector(key, selector) {
+    return window.evaluate(({ k, sel }) => {
+      const group = document.querySelector(`.qpr-aq-group[data-key="${k}"]`);
+      const btn = group && group.querySelector(sel);
+      if (!btn) return false;
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      return true;
+    }, { k: key, sel: selector });
   }
   async function previewToCreateList() {
     return window.evaluate(() => Array.from(document.querySelectorAll('#qprPreviewToCreate li')).map(li => li.textContent));
@@ -327,82 +235,228 @@ function buildSingleCityPdf(cityLabel, rows) {
     return entries.filter(e => e.isDirectory() && e.name !== '_Unsequenced' && e.name !== 'Enroute').map(e => e.name).sort();
   }
 
-  // Close out whatever the prior groups left open before starting two brand-new workspaces.
-  await domClick('#qprCancelBtn');
-  await window.waitForTimeout(200);
-  await window.evaluate(() => window._closeQMZManager());
-  await window.waitForTimeout(200);
-
-  // ── Run 1 — pending, then declined ──────────────────────────────────────────────────────
-  log('--- Run 1: pending and declined ---');
-  const run1Root = await mkTmp('ai-qmz-aq-e2e-run1-root-');
-  await openQmzAt(run1Root, { component: { location: 'Hall A', city: 'TestCityAQ07', country: 'India' }, isMulti: false, eventTitle: 'Waaz Mubarak', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null });
-  await setNextDialog(aq07PdfPath);
+  // ═══════════════ GROUP A — GROUPED Aqeeqa (real Gandhinagar Sr 01 shape) ═══════════════
+  log('=== GROUP A: grouped Aqeeqa ===');
+  const rootA = await mkTmp('ai-qmz-aq-e2e-rootA-');
+  await openQmzAt(rootA, { component: { location: 'Hall A', city: 'TestCityAQ', country: 'India' }, isMulti: false, eventTitle: 'Waaz Mubarak', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null });
+  await setNextDialog(groupedPdfPath);
   await domClick('#qmzImportPdfBtn');
   await window.waitForTimeout(1200);
   await uncheckEnroute();
 
-  const run1Groups = await aqGroups();
-  check(run1Groups.length === 1 && run1Groups[0].marker === 'A-2', `F1: exactly one confirmation group, marker is the exact hyphenated "A-2" (got ${JSON.stringify(run1Groups)})`);
-  check(/07/.test(run1Groups[0]?.question || '') && /Sequence /.test(run1Groups[0]?.question || '') && /Aqeeqa \(AQ\)/.test(run1Groups[0]?.question || ''), `F2: the prompt identifies Sr 07 and asks whether "A-2" means Aqeeqa (AQ) (got: "${run1Groups[0]?.question}")`);
-  check(run1Groups[0].status.includes('Awaiting'), 'F3: the question starts pending/unanswered');
+  check((await window.evaluate(() => document.querySelectorAll('#qprEntryList .qpr-entry-row').length)) === 2, 'A1: the merged visit (Sr 1) and the ordinary Sr 2 appear as exactly 2 rows — the markers never created separate rows');
+  const groupsA = await aqConfirmGroups();
+  const groupA1 = findGroupBySeq(groupsA, '01');
+  check(!!groupA1 && groupA1.questions[0].includes('Qadam (Q)') && groupA1.questions[0].includes('A-1') && groupA1.questions[0].includes('A-2'), `A2: the question names the primary type and BOTH markers (got: "${groupA1?.questions[0]}")`);
+  check(groupA1.statuses[0].includes('Awaiting'), 'A3: starts pending');
 
-  // Leave the question unanswered — Select All and open the creation preview.
+  const row01Pending = await rowState('1');
+  check(row01Pending.disabled === true, 'A4: Sr 1 is gated (unselectable) while pending');
+
+  await clickDecisionByKeyAndSelector(groupA1.key, '.qpr-aq-decline-btn');
+  await window.waitForTimeout(300);
+  const row01Declined = await rowState('1');
+  check(row01Declined.disabled === false, 'A5: declining a GROUPED visit leaves it selectable, never excluded');
+  check(row01Declined.folderText.includes('01Q') && !row01Declined.folderText.includes('01Q-AQ'), `A6: declining shows the base code "01Q", not "01Q-AQ" (got: "${row01Declined.folderText}")`);
+  check(row01Declined.pill === 'Valid', 'A7: a declined-but-eligible GROUPED row shows the normal "Valid" pill, not "Declined"');
+
+  // Change the decision back to confirmed and verify the "-AQ" code appears.
+  await clickDecisionByKeyAndSelector(groupA1.key, '.qpr-aq-confirm-btn');
+  await window.waitForTimeout(300);
+  const row01Confirmed = await rowState('1');
+  check(row01Confirmed.folderText.includes('01Q-AQ'), `A8: confirming shows "01Q-AQ" (got: "${row01Confirmed.folderText}")`);
+  check(row01Confirmed.disabled === false && row01Confirmed.checked === false, 'A9: confirming makes it selectable but never auto-selects it');
+
   await domClick('#qprSelectAllBtn');
   await window.waitForTimeout(200);
+  check((await selCount()).includes('Selected: 2 of 2'), 'A10: Select All now includes the confirmed grouped visit alongside the ordinary row');
   await domClick('#qprCreateBtn');
   await window.waitForTimeout(300);
-  const run1PendingPreview = await previewToCreateList();
-  check(JSON.stringify(run1PendingPreview) === JSON.stringify(['06Q']), `F4: with the question still unanswered, the creation preview includes 06Q only (got ${JSON.stringify(run1PendingPreview)})`);
-
-  // Return to review, answer No, Select All again, complete creation.
-  await domClick('#qprBackToReviewBtn');
-  await window.waitForTimeout(200);
-  await clickAqDecision('A-2', 'declined');
-  await window.waitForTimeout(200);
-  await domClick('#qprSelectAllBtn');
-  await window.waitForTimeout(200);
-  await domClick('#qprCreateBtn');
-  await window.waitForTimeout(300);
+  const previewA = await previewToCreateList();
+  check(previewA.includes('01Q-AQ') && previewA.includes('02M'), `A11: the preview lists 01Q-AQ and 02M (got ${JSON.stringify(previewA)})`);
   await domClick('#qprConfirmCreateBtn');
   await window.waitForTimeout(800);
-  const run1Folders = await numberedFolders(run1Root);
-  check(JSON.stringify(run1Folders) === JSON.stringify(['06Q']), `F5: after declining, the only numbered folder on disk is 06Q (got ${JSON.stringify(run1Folders)})`);
+  const foldersA = await numberedFolders(rootA);
+  check(JSON.stringify(foldersA) === JSON.stringify(['01Q-AQ', '02M']), `A12: exactly 01Q-AQ and 02M were created (got ${JSON.stringify(foldersA)})`);
 
   await domClick('#qprDoneBtn');
   await window.waitForTimeout(200);
-  await window.evaluate(() => window._closeQMZManager());
-  await window.waitForTimeout(200);
+  await closeQmz();
 
-  // ── Run 2 — confirmed ────────────────────────────────────────────────────────────────────
-  log('--- Run 2: confirmed ---');
-  const run2Root = await mkTmp('ai-qmz-aq-e2e-run2-root-');
-  await openQmzAt(run2Root, { component: { location: 'Hall A', city: 'TestCityAQ07', country: 'India' }, isMulti: false, eventTitle: 'Waaz Mubarak', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null });
-  await setNextDialog(aq07PdfPath);
+  // ═══════════════ GROUP B — STANDALONE Aqeeqa (pre-existing Sr 06/Q + Sr 07/A-2 regression) ═══════════════
+  log('=== GROUP B: standalone Aqeeqa regression ===');
+  const rootB1 = await mkTmp('ai-qmz-aq-e2e-rootB1-');
+  await openQmzAt(rootB1, { component: { location: 'Hall A', city: 'TestCityStandalone', country: 'India' }, isMulti: false, eventTitle: 'Waaz Mubarak', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null });
+  await setNextDialog(standalonePdfPath);
   await domClick('#qmzImportPdfBtn');
   await window.waitForTimeout(1200);
   await uncheckEnroute();
 
-  const run2GroupsBefore = await aqGroups();
-  check(run2GroupsBefore.length === 1 && run2GroupsBefore[0].marker === 'A-2' && run2GroupsBefore[0].status.includes('Awaiting'), `F6: in the second, fresh workspace the "A-2" question is pending again (got ${JSON.stringify(run2GroupsBefore)})`);
-
-  await clickAqDecision('A-2', 'confirmed');
-  await window.waitForTimeout(300);
-  const run2FoldersAfterConfirmOnly = await numberedFolders(run2Root);
-  check(run2FoldersAfterConfirmOnly.length === 0, `F7: confirming alone, before any selection or creation, creates no numbered folders (got ${JSON.stringify(run2FoldersAfterConfirmOnly)})`);
+  const groupsB = await aqConfirmGroups();
+  const groupB07 = findGroupBySeq(groupsB, '07');
+  check(!!groupB07 && !groupB07.questions[0].includes('includes'), `B1: the standalone question never uses the GROUPED wording (got: "${groupB07?.questions[0]}")`);
 
   await domClick('#qprSelectAllBtn');
   await window.waitForTimeout(200);
   await domClick('#qprCreateBtn');
   await window.waitForTimeout(300);
-  const run2Preview = await previewToCreateList();
-  check(JSON.stringify([...run2Preview].sort()) === JSON.stringify(['06Q', '07AQ']), `F8: after Select All, the preview lists exactly 06Q and 07AQ (got ${JSON.stringify(run2Preview)})`);
-
+  check(JSON.stringify(await previewToCreateList()) === JSON.stringify(['06Q']), 'B2: with the question unanswered, the preview includes 06Q only');
+  await domClick('#qprBackToReviewBtn');
+  await window.waitForTimeout(200);
+  await clickDecisionByKeyAndSelector(groupB07.key, '.qpr-aq-decline-btn');
+  await window.waitForTimeout(200);
+  await domClick('#qprSelectAllBtn');
+  await window.waitForTimeout(200);
+  await domClick('#qprCreateBtn');
+  await window.waitForTimeout(300);
   await domClick('#qprConfirmCreateBtn');
   await window.waitForTimeout(800);
-  const run2Folders = await numberedFolders(run2Root);
-  check(JSON.stringify(run2Folders) === JSON.stringify(['06Q', '07AQ']), `F9: the numbered folders on disk are exactly 06Q and 07AQ (got ${JSON.stringify(run2Folders)})`);
-  check(!run2Folders.includes('02AQ'), 'F10: "02AQ" is explicitly absent — the folder number came from Sr 07, never from the digit embedded in the marker "A-2" itself');
+  check(JSON.stringify(await numberedFolders(rootB1)) === JSON.stringify(['06Q']), 'B3: after declining, the only numbered folder on disk is 06Q');
+  await domClick('#qprDoneBtn');
+  await window.waitForTimeout(200);
+  await closeQmz();
+
+  const rootB2 = await mkTmp('ai-qmz-aq-e2e-rootB2-');
+  await openQmzAt(rootB2, { component: { location: 'Hall A', city: 'TestCityStandalone', country: 'India' }, isMulti: false, eventTitle: 'Waaz Mubarak', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null });
+  await setNextDialog(standalonePdfPath);
+  await domClick('#qmzImportPdfBtn');
+  await window.waitForTimeout(1200);
+  await uncheckEnroute();
+  const groupsB2Before = await aqConfirmGroups();
+  const groupB2_07 = findGroupBySeq(groupsB2Before, '07');
+  await clickDecisionByKeyAndSelector(groupB2_07.key, '.qpr-aq-confirm-btn');
+  await window.waitForTimeout(300);
+  check((await numberedFolders(rootB2)).length === 0, 'B4: confirming alone, before any selection or creation, creates no numbered folders');
+  await domClick('#qprSelectAllBtn');
+  await window.waitForTimeout(200);
+  await domClick('#qprCreateBtn');
+  await window.waitForTimeout(300);
+  check(JSON.stringify((await previewToCreateList()).sort()) === JSON.stringify(['06Q', '07AQ']), 'B5: after Select All, the preview lists exactly 06Q and 07AQ');
+  await domClick('#qprConfirmCreateBtn');
+  await window.waitForTimeout(800);
+  const foldersB2 = await numberedFolders(rootB2);
+  check(JSON.stringify(foldersB2) === JSON.stringify(['06Q', '07AQ']), `B6: the numbered folders on disk are exactly 06Q and 07AQ (got ${JSON.stringify(foldersB2)})`);
+  check(!foldersB2.includes('02AQ'), 'B7: "02AQ" is explicitly absent — the folder number came from Sr 07, never a digit in the marker itself');
+  await domClick('#qprDoneBtn');
+  await window.waitForTimeout(200);
+  await closeQmz();
+
+  // ═══════════════ GROUP C — On-Chance occurrence ═══════════════
+  log('=== GROUP C: On-Chance occurrence ===');
+  const rootC = await mkTmp('ai-qmz-aq-e2e-rootC-');
+  await openQmzAt(rootC, { component: { location: 'Hall A', city: 'TestCityOC', country: 'India' }, isMulti: false, eventTitle: 'Waaz Mubarak', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null });
+  await setNextDialog(ocPdfPath);
+  await domClick('#qmzImportPdfBtn');
+  await window.waitForTimeout(1200);
+  await uncheckEnroute();
+
+  check((await window.evaluate(() => document.querySelectorAll('#qprEntryList .qpr-entry-row').length)) === 4, 'C1: all 4 rows appear (01Q, 02Z, 03M, 04Q-AQ-candidate)');
+  const row02Pending = await rowState('2');
+  check(row02Pending.disabled === true, 'C2: the standalone-"OC" row (Sr 2) is gated while its occurrence is pending');
+  const row03Pending = await rowState('3');
+  check(row03Pending.disabled === true, 'C3: the split "On"/"Chance" row (Sr 3) is also gated while pending');
+
+  const groupsC = await aqConfirmGroups();
+  const groupC02 = findGroupBySeq(groupsC, '02');
+  check(!!groupC02 && groupC02.questions[0].includes("marked 'On Chance'") && groupC02.questions[0].includes('Did it take place?'), `C4: the occurrence question matches the exact worked example (got: "${groupC02?.questions[0]}")`);
+  const groupC04 = findGroupBySeq(groupsC, '04');
+  check(!!groupC04 && groupC04.questions.length === 2, `C5: Sr 4 (On-Chance + AQ marker) shows BOTH an occurrence question and an AQ question (got ${groupC04?.questions.length})`);
+
+  // Mixed decisions: Sr2 took place, Sr3 skipped.
+  await clickDecisionByKeyAndSelector(groupC02.key, '.qpr-oc-confirm-btn');
+  const groupsCAfter02 = await aqConfirmGroups();
+  const groupC03 = findGroupBySeq(groupsCAfter02, '03');
+  await clickDecisionByKeyAndSelector(groupC03.key, '.qpr-oc-decline-btn');
+  await window.waitForTimeout(300);
+  const row02TookPlace = await rowState('2');
+  check(row02TookPlace.disabled === false, 'C6: Sr 2 ("took place") is now selectable');
+  const row03Skipped = await rowState('3');
+  check(row03Skipped.disabled === true && row03Skipped.pill === 'Skipped', 'C7: Sr 3 ("skip it") stays permanently gated, shown as Skipped');
+
+  // Select All must respect both decisions — and Sr 4 still gated pending its AQ answer.
+  await domClick('#qprSelectAllBtn');
+  await window.waitForTimeout(200);
+  check((await selCount()).includes('Selected: 2 of 2'), 'C8: Select All includes only 01/02 — 03 is skipped and 04 is still fully gated (both its occurrence and AQ answers are pending)');
+  const row04StillGated = await rowState('4');
+  check(row04StillGated.disabled === true, 'C9: Sr 4 stays gated — its occurrence is confirmed-pending-independently from its AQ answer, which is ALSO still pending');
+
+  // Resolve Sr 4's occurrence (took place) and its AQ question (confirm) independently, in that order.
+  const groupsCForRow4 = await aqConfirmGroups();
+  const groupC04b = findGroupBySeq(groupsCForRow4, '04');
+  await clickDecisionByKeyAndSelector(groupC04b.key, '.qpr-oc-confirm-btn');
+  await window.waitForTimeout(200);
+  const row04OcResolvedOnly = await rowState('4');
+  check(row04OcResolvedOnly.disabled === true, 'C10: resolving ONLY the occurrence still leaves Sr 4 gated — its AQ question is independently still pending');
+  await clickDecisionByKeyAndSelector(groupC04b.key, '.qpr-aq-confirm-btn');
+  await window.waitForTimeout(200);
+  const row04BothResolved = await rowState('4');
+  check(row04BothResolved.disabled === false && row04BothResolved.folderText.includes('04Q-AQ'), `C11: with BOTH resolved, Sr 4 is selectable and shows "04Q-AQ" (got: "${row04BothResolved?.folderText}")`);
+
+  await domClick('#qprSelectAllBtn');
+  await window.waitForTimeout(200);
+  check((await selCount()).includes('Selected: 3 of 3'), 'C12: Select All now includes Sr 4 too (01/02/04) — Sr 3 stays permanently excluded as skipped');
+
+  await domClick('#qprDoneBtn');
+  await window.waitForTimeout(200);
+  await setNextDialog(ocPdfPath);
+  await domClick('#qmzImportPdfBtn');
+  await window.waitForTimeout(1200);
+  const groupsCReopen = await aqConfirmGroups();
+  check(groupsCReopen.every(g => g.statuses.every(s => s.includes('Awaiting'))), 'C13: re-importing the SAME PDF resets every On-Chance AND AQ decision to pending');
+  await domClick('#qprCancelBtn');
+  await window.waitForTimeout(200);
+  await closeQmz();
+
+  // Legend never triggers anything.
+  const rootLegend = await mkTmp('ai-qmz-aq-e2e-rootLegend-');
+  await openQmzAt(rootLegend, { component: { location: 'Hall A', city: 'TestCityLegend', country: 'India' }, isMulti: false, eventTitle: 'Waaz Mubarak', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null });
+  await setNextDialog(legendPdfPath);
+  await domClick('#qmzImportPdfBtn');
+  await window.waitForTimeout(1200);
+  check((await aqConfirmGroups()).length === 0, 'C14: a flowing legend sentence ("On Chance — not confirmed...") never produces a confirmation question');
+  const row01Legend = await rowState('1');
+  check(row01Legend.disabled === false, 'C15: the real numbered row near the legend is completely unaffected');
+  await domClick('#qprCancelBtn');
+  await window.waitForTimeout(200);
+  await closeQmz();
+
+  // ═══════════════ GROUP D — re-import conflict ═══════════════
+  log('=== GROUP D: re-import conflict (existing 01Q, new review resolves to 01Q-AQ) ===');
+  const rootD = await mkTmp('ai-qmz-aq-e2e-rootD-');
+  await openQmzAt(rootD, { component: { location: 'Hall A', city: 'TestCityAQ', country: 'India' }, isMulti: false, eventTitle: 'Waaz Mubarak', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null });
+  // Pre-create 01Q manually, as if from an earlier plain import/manual add.
+  await window.fill('#qmzSeqNumInput', '1');
+  await window.evaluate(() => { const sel = document.getElementById('qmzSeqLetterSelect'); if (sel) sel.value = 'Q'; });
+  await domClick('#qmzAddSpecificBtn');
+  await window.waitForTimeout(600);
+  check((await fsp.readdir(rootD)).includes('01Q'), 'D1: 01Q pre-exists on disk before the conflicting re-import');
+
+  await setNextDialog(groupedPdfPath);
+  await domClick('#qmzImportPdfBtn');
+  await window.waitForTimeout(1200);
+  await uncheckEnroute();
+  const groupsD = await aqConfirmGroups();
+  const groupD01 = findGroupBySeq(groupsD, '01');
+  await clickDecisionByKeyAndSelector(groupD01.key, '.qpr-aq-confirm-btn'); // resolves to 01Q-AQ, which conflicts with the pre-existing 01Q
+  await window.waitForTimeout(300);
+  await window.evaluate(() => {
+    const row = Array.from(document.querySelectorAll('#qprEntryList .qpr-entry-row')).find(r => r.querySelector('.qpr-seq-field')?.value === '1');
+    row.querySelector('.qpr-entry-check').click();
+  });
+  await window.waitForTimeout(200);
+  await domClick('#qprCreateBtn');
+  await window.waitForTimeout(300);
+  const previewD = await window.evaluate(() => ({
+    toCreate: Array.from(document.querySelectorAll('#qprPreviewToCreate li')).map(li => li.textContent),
+    blocked: Array.from(document.querySelectorAll('#qprPreviewBlocked li')).map(li => li.textContent),
+  }));
+  check(!previewD.toCreate.includes('01Q-AQ'), 'D2: 01Q-AQ never appears under "To Create" while its sibling 01Q already exists');
+  check(previewD.blocked.some(t => t.includes('01Q-AQ')), `D3: the conflict is surfaced under "Needs Attention"/blocked (got ${JSON.stringify(previewD.blocked)})`);
+  await domClick('#qprConfirmCreateBtn');
+  await window.waitForTimeout(800);
+  const foldersD = await fsp.readdir(rootD).catch(() => []);
+  check(!foldersD.includes('01Q-AQ'), 'D4: 01Q-AQ was never actually created on disk — no silent second folder for the same visit');
+  check(foldersD.includes('01Q'), 'D5: the pre-existing 01Q folder was left completely untouched, never renamed');
 
   await electronApp.close();
 

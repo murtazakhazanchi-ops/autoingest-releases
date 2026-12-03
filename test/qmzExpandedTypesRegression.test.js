@@ -92,8 +92,8 @@ async function mkQmzRoot() { return fsp.mkdtemp(path.join(os.tmpdir(), 'ai-qmz-t
   });
 
   await t('B2: parseCode round-trips O/AQ codes with the correct type label', () => {
-    assert.deepStrictEqual(parseCode('01O'), { number: 1, suffix: '', letter: 'O', type: 'Olda', code: '01O', folderName: '01O' });
-    assert.deepStrictEqual(parseCode('02AQ'), { number: 2, suffix: '', letter: 'AQ', type: 'Aqeeqa', code: '02AQ', folderName: '02AQ' });
+    assert.deepStrictEqual(parseCode('01O'), { number: 1, suffix: '', letter: 'O', type: 'Olda', code: '01O', folderName: '01O', aqeeqaIncluded: false });
+    assert.deepStrictEqual(parseCode('02AQ'), { number: 2, suffix: '', letter: 'AQ', type: 'Aqeeqa', code: '02AQ', folderName: '02AQ', aqeeqaIncluded: false });
   });
 
   await t('B3: letterToType resolves the new types, and MZ\'s relabeled value ("Majmui Ziyafat", not "Majlis + Ziyafat")', () => {
@@ -107,7 +107,7 @@ async function mkQmzRoot() { return fsp.mkdtemp(path.join(os.tmpdir(), 'ai-qmz-t
     assert.equal(letterToType('Q'), 'Qadam');
     assert.equal(letterToType('M'), 'Majlis');
     assert.equal(letterToType('Z'), 'Ziyafat');
-    assert.deepStrictEqual(parseCode('27M'), { number: 27, suffix: '', letter: 'M', type: 'Majlis', code: '27M', folderName: '27M' });
+    assert.deepStrictEqual(parseCode('27M'), { number: 27, suffix: '', letter: 'M', type: 'Majlis', code: '27M', folderName: '27M', aqeeqaIncluded: false });
   });
 
   await t('B5: an unrecognized letter is still rejected (no accidental over-matching introduced by the alternation change)', () => {

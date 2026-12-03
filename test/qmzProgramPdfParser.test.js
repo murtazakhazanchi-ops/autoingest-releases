@@ -625,21 +625,23 @@ let _parse;
   // Sharaf column). Scoped to exactly A/A1/A2 (optionally hyphenated) — never silently
   // treated as Aqeeqa; only tags the entry for the renderer's own confirmation UI. ═══════════
   console.log('=== GROUP J: A/A1/A2 Aqeeqa-confirmation marker ===');
-  await t('J1: "A1" is recognized as a candidate AQ entry needing confirmation, with the exact source marker preserved', async () => {
+  await t('J1: "A1" (no primary type anywhere in its own visit) is a STANDALONE AQ candidate needing confirmation, with the exact source marker preserved', async () => {
     const pdf = buildTable([y => dataRow(y, '7', 'Person Seven', 'A1', 'TCA-0007')]);
     const r = await _parse(pdf);
     const entry = r.sections[0].entries[0];
     assert.equal(entry.folderName, '07AQ');
-    assert.equal(entry.needsConfirmation, true);
-    assert.equal(entry.sourceMarker, 'A1');
+    assert.equal(entry.needsAqConfirmation, true);
+    assert.equal(entry.isGroupedAq, false);
+    assert.deepStrictEqual(entry.sourceMarkers, ['A1']);
+    assert.equal(entry.declinedFolderName, null, 'a standalone marker has no base code to fall back to — declining excludes it entirely');
   });
   await t('J2: the hyphenated real-world form "A-1"/"A-2" is recognized the same way', async () => {
     const pdf = buildTable([y => dataRow(y, '1', 'Person One', 'A-1', 'TCA-0001')]);
     const r = await _parse(pdf);
     const entry = r.sections[0].entries[0];
     assert.equal(entry.folderName, '01AQ');
-    assert.equal(entry.needsConfirmation, true);
-    assert.equal(entry.sourceMarker, 'A-1');
+    assert.equal(entry.needsAqConfirmation, true);
+    assert.deepStrictEqual(entry.sourceMarkers, ['A-1']);
   });
   await t('J3: bare "A" is also recognized, scoped to exactly A/A1/A2 — "A3" is NOT', async () => {
     const pdf = buildTable([
@@ -652,12 +654,12 @@ let _parse;
     assert.ok(r.sections[0].excludedRows.some(x => x.reason === 'unrecognized-sharaf' && x.sharaf === 'A3'),
       'A3 must never be silently treated as Aqeeqa — the marker handling is scoped to exactly A/A1/A2');
   });
-  await t('J4: an explicit "AQ" already printed in the PDF is never marked needsConfirmation (existing behavior preserved)', async () => {
+  await t('J4: an explicit "AQ" already printed in the PDF is never marked needsAqConfirmation (existing behavior preserved)', async () => {
     const pdf = buildTable([y => dataRow(y, '1', 'Person One', 'AQ', 'TCA-0001')]);
     const r = await _parse(pdf);
     const entry = r.sections[0].entries[0];
     assert.equal(entry.folderName, '01AQ');
-    assert.equal(entry.needsConfirmation, undefined, 'an explicit AQ must never require operator confirmation');
+    assert.equal(entry.needsAqConfirmation, undefined, 'an explicit AQ must never require operator confirmation');
   });
   await t('J5: two different Sr numbers sharing the SAME marker text are both tagged, independently of each other', async () => {
     const pdf = buildTable([
@@ -667,7 +669,172 @@ let _parse;
     const r = await _parse(pdf);
     const entries = r.sections[0].entries;
     assert.deepStrictEqual(entries.map(e => e.folderName), ['03AQ', '09AQ']);
-    assert.ok(entries.every(e => e.needsConfirmation && e.sourceMarker === 'A1'));
+    assert.ok(entries.every(e => e.needsAqConfirmation && e.sourceMarkers[0] === 'A1'));
+  });
+  await t('J6: a visit with a REAL primary type plus an AQ marker is GROUPED — confirming appends "-AQ", declining leaves the primary code (real Gandhinagar Sr 01 shape)', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number of its own (real Gandhinagar shape — the merged Sr cell's number prints on a LATER row)
+      y => dataRow(y, '1', 'Person Two', 'A-2', 'TCA-0002'), // the marker row supplies the visit's own number
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].entries.length, 1, 'the marker must merge into Sr 1\'s visit, never become its own separate entry');
+    const entry = r.sections[0].entries[0];
+    assert.equal(entry.folderName, '01Q-AQ');
+    assert.equal(entry.needsAqConfirmation, true);
+    assert.equal(entry.isGroupedAq, true);
+    assert.deepStrictEqual(entry.sourceMarkers, ['A-2']);
+    assert.equal(entry.declinedFolderName, '01Q', 'declining must leave the real primary code eligible, never exclude the whole visit');
+    assert.equal(entry.letter, 'Q', 'the primary type itself is still Q, not AQ — routing/type must be unaffected by the pending marker');
+  });
+  await t('J7: a visit with primary type Q plus TWO markers (A-1 then A-2, real Gandhinagar Sr 01 shape) merges both into ONE entry', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'Person A', x: centeredNameX('Person A'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'TCA-0001', x: COL.code, y }], // type first, no number
+      y => dataRow(y, '1', 'Person B', 'A-1', 'TCA-0002'), // number + first marker together
+      y => [{ text: 'Person C', x: centeredNameX('Person C'), y }, { text: 'A-2', x: COL.sharaf, y }, { text: 'TCA-0003', x: COL.code, y }], // second marker, bare
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].entries.length, 1);
+    const entry = r.sections[0].entries[0];
+    assert.equal(entry.folderName, '01Q-AQ');
+    assert.deepStrictEqual(entry.sourceMarkers, ['A-1', 'A-2']);
+  });
+
+  // ═══════════════════ GROUP K — "Fetch the correct city for every PDF section". Confirmed
+  // directly against three real reference PDFs' own route-heading title line, in the two
+  // distinct physical shapes _matchRouteHeading supports. ═══════════════════
+  console.log('=== GROUP K: route-heading city detection ===');
+  await t('K1: a LEADING route-heading banner ("<City> MORNING ...") sets the city, with "MORNING" stripped', async () => {
+    const pdf = makeSyntheticPdf([
+      ...headerRow(HEADER_Y),
+      ...bannerRow(HEADER_Y - ROW_H * 1, 'Gandhinagar MORNING Thursday - 24mi Shehre Jamadal Ukhra 1448H. Gandhinagar to Vatwa Combined Route part 1 of 2'),
+      ...dataRow(HEADER_Y - ROW_H * 2, '1', 'Person One', 'Q', 'TCA-0001'),
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].cityLabel, 'Gandhinagar');
+    assert.equal(r.sections[0].cityConfidence, 'high');
+  });
+  await t('K2: a TRAILING route-heading banner ("... - City - Evening Route") sets the city', async () => {
+    const pdf = makeSyntheticPdf([
+      ...headerRow(HEADER_Y),
+      ...bannerRow(HEADER_Y - ROW_H * 1, 'Monday - 22mi Raat, Shehre Jamadal Ukhra 1448H. - Kandivali - Evening Route'),
+      ...dataRow(HEADER_Y - ROW_H * 2, '1', 'Person One', 'Q', 'TCA-0001'),
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].cityLabel, 'Kandivali');
+    assert.equal(r.sections[0].cityConfidence, 'high');
+  });
+  await t('K3: a generic short banner AFTER a route-heading banner never overrides it (real Gandhinagar "Same" bug)', async () => {
+    const pdf = makeSyntheticPdf([
+      ...headerRow(HEADER_Y),
+      ...bannerRow(HEADER_Y - ROW_H * 1, 'Gandhinagar MORNING some filler text Combined Route part 1 of 2'),
+      ...bannerRow(HEADER_Y - ROW_H * 2, 'Same'), // the real "Same Building" annotation, generic/weak
+      ...dataRow(HEADER_Y - ROW_H * 3, '1', 'Person One', 'Q', 'TCA-0001'),
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].cityLabel, 'Gandhinagar', 'the real route heading must win over a later generic banner, never "Same"');
+  });
+  await t('K4: a route-heading banner arriving AFTER an earlier generic banner still wins (overwrites it)', async () => {
+    const pdf = makeSyntheticPdf([
+      ...headerRow(HEADER_Y),
+      ...bannerRow(HEADER_Y - ROW_H * 1, 'SomeLabel'),
+      ...bannerRow(HEADER_Y - ROW_H * 2, 'Kandivali MORNING filler text Combined Route part 2 of 2'),
+      ...dataRow(HEADER_Y - ROW_H * 3, '1', 'Person One', 'Q', 'TCA-0001'),
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].cityLabel, 'Kandivali');
+  });
+  await t('K5: with no route-heading anywhere, the existing plain bare-banner fallback still works unchanged', async () => {
+    const pdf = makeSyntheticPdf([
+      ...headerRow(HEADER_Y),
+      ...bannerRow(HEADER_Y - ROW_H * 1, 'TestCityB'),
+      ...dataRow(HEADER_Y - ROW_H * 2, '1', 'Person One', 'Q', 'TCA-0001'),
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].cityLabel, 'TestCityB');
+    assert.equal(r.sections[0].cityConfidence, 'high');
+  });
+  await t('K6: an "On"/"Chance"/"OC" banner is never a city-label candidate, even though its shape alone would otherwise qualify', async () => {
+    const pdf = makeSyntheticPdf([
+      ...headerRow(HEADER_Y),
+      ...bannerRow(HEADER_Y - ROW_H * 1, 'OC'),
+      ...dataRow(HEADER_Y - ROW_H * 2, '1', 'Person One', 'Q', 'TCA-0001'),
+    ]);
+    const r = await _parse(pdf);
+    assert.notEqual(r.sections[0].cityLabel, 'OC');
+  });
+
+  // ═══════════════════ GROUP L — "Ask whether each On Chance visit took place". Confirmed
+  // directly against the real Kandivali reference PDFs' own two distinct physical shapes. ═══
+  console.log('=== GROUP L: On Chance / OC occurrence detection ===');
+  await t('L1: an embedded "On" (sharing a row with the Sharaf type) plus a separate "Chance" row flags the visit onChance (real Kandivali MORNING shape)', async () => {
+    const pdf = buildTable([
+      y => [{ text: '3', x: COL.no, y }], // bare Sr number
+      y => [{ text: 'On', x: COL.no, y }, { text: 'Person Three', x: centeredNameX('Person Three'), y }, { text: 'Z', x: COL.sharaf, y }, { text: 'TCA-0003', x: COL.code, y }],
+      y => [{ text: 'Chance', x: COL.no, y }],
+    ]);
+    const r = await _parse(pdf);
+    assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderName), ['03Z']);
+    assert.equal(r.sections[0].entries[0].onChance, true);
+  });
+  await t('L2: a bare "On" banner before, and bare "Chance" banner after, a fully self-contained numbered stop flags it onChance (real Kandivali EVENING shape)', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'On', x: COL.no + 60, y }],
+      y => dataRow(y, '18', 'Person Eighteen', 'Q', 'TCA-0018'),
+      y => [{ text: 'Chance', x: COL.no + 60, y }],
+    ]);
+    const r = await _parse(pdf);
+    assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderName), ['18Q']);
+    assert.equal(r.sections[0].entries[0].onChance, true);
+  });
+  await t('L3: a standalone "OC" banner adjacent to a numbered stop flags it onChance on its own, no "Chance" pairing needed', async () => {
+    const pdf = buildTable([
+      y => dataRow(y, '5', 'Person Five', 'M', 'TCA-0005'),
+      y => [{ text: 'OC', x: COL.no + 60, y }],
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].entries[0].onChance, true);
+  });
+  await t('L4: a legend sentence containing the words "On Chance" as flowing prose never flags anything', async () => {
+    const pdf = buildTable([
+      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+      y => [{ text: 'On Chance — not confirmed; may be visited or skipped', x: COL.no + 60, y }],
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].entries[0].onChance, false, 'a flowing legend sentence must never be mistaken for the bare "On"/"Chance" tokens');
+  });
+  await t('L5: the letters "oc" inside an unrelated word never flag anything', async () => {
+    const pdf = buildTable([
+      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+      y => [{ text: 'Location details here', x: COL.no + 60, y }],
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].entries[0].onChance, false);
+  });
+  await t('L6: a lone "On" with no matching "Chance" never flags anything on its own', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'On', x: COL.no + 60, y }],
+      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].entries[0].onChance, false, '"On" alone, with no paired "Chance", must never mark a visit conditional');
+  });
+
+  // ═══════════════════ GROUP M — "Identify the exact row behind every warning". Confirmed
+  // directly against the real Gandhinagar/Kandivali-evening PDFs' own "N-1" example. ═════════
+  console.log('=== GROUP M: enriched excluded-row context ===');
+  await t('M1: an unrecognized Sharaf value between two numbered stops reports page, code, and the nearest Sr on each side', async () => {
+    const pdf = buildTable([
+      y => dataRow(y, '28', 'Person TwentyEight', 'Z', 'TCA-0028'),
+      y => [{ text: 'Odd Person', x: centeredNameX('Odd Person'), y }, { text: 'N-1', x: COL.sharaf, y }, { text: 'KAN-0096', x: COL.code, y }],
+      y => dataRow(y, '29', 'Person TwentyNine', 'Q', 'TCA-0029'),
+    ]);
+    const r = await _parse(pdf);
+    const excluded = r.sections[0].excludedRows.find(x => x.sharaf === 'N-1');
+    assert.ok(excluded, 'the N-1 row must be reported');
+    assert.equal(excluded.codeText, 'KAN-0096');
+    assert.equal(excluded.sourcePage, 1);
+    assert.equal(excluded.nearSrBefore, 28);
+    assert.equal(excluded.nearSrAfter, 29);
   });
 
   console.log(`\n${passed} check(s) passed.`);

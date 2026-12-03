@@ -185,22 +185,36 @@ function isJunkFile(filename) {
 // still exactly "01Q"). Always lower-cased on the way out, regardless of how
 // it was cased on the way in, per the sequence-folder naming convention
 // (number, then lowercase suffix if any, then uppercase type — no separator).
-function formatCode(number, letter, suffix = '') {
-  return String(number).padStart(2, '0') + String(suffix || '').toLowerCase() + String(letter).toUpperCase();
+// `aqeeqaIncluded` (4th, optional param) appends the literal "-AQ" suffix — see
+// qmzSequenceFormat.js's own SEQ_RE comment for the full rationale. Never appended when
+// `letter` is itself "AQ" (an explicit Aqeeqa visit already IS Aqeeqa; appending would be
+// the nonsensical "AQ-AQ") — silently ignored here, exactly like a pure formatter ignores
+// any other input it can't sensibly apply; the authoritative REJECTION of that combination
+// lives in validateSequenceInput()/parseCode() below, which callers that need an error
+// message (rather than a best-effort format) should use instead.
+function formatCode(number, letter, suffix = '', aqeeqaIncluded = false) {
+  const upperLetter = String(letter).toUpperCase();
+  const aqSuffix = (aqeeqaIncluded && upperLetter !== 'AQ') ? '-AQ' : '';
+  return String(number).padStart(2, '0') + String(suffix || '').toLowerCase() + upperLetter + aqSuffix;
 }
 
-// Returns { number, suffix, letter, type, code, folderName } or null for
-// anything SEQ_RE doesn't recognize. `suffix` is '' (never undefined) for a
-// plain code like "01Q" — existing callers reading only .number/.letter/
-// .type/.code/.folderName are completely unaffected by its addition.
+// Returns { number, suffix, letter, type, code, folderName, aqeeqaIncluded } or null for
+// anything SEQ_RE doesn't recognize, OR for the one shape SEQ_RE's own regex cannot itself
+// reject: an explicit "AQ" primary type carrying the ALSO-redundant "-AQ" suffix
+// ("01AQ-AQ") — see qmzSequenceFormat.js's own SEQ_RE comment for why that combination is
+// nonsensical and must never be treated as a real sequence. `aqeeqaIncluded` is additive —
+// every existing caller reading only .number/.letter/.type/.code/.folderName (the pre-
+// "QMZ Included Aqeeqa" shape) is completely unaffected by its addition, same precedent as
+// `suffix` itself when IT was added.
 function parseCode(code) {
   if (typeof code !== 'string') return null;
   const m = SEQ_RE.exec(code);
   if (!m) return null;
-  const [, numStr, suffix, letter] = m;
+  const [, numStr, suffix, letter, aqSuffix] = m;
   const number = parseInt(numStr, 10);
   if (!LETTER_TYPE[letter]) return null; // defensive — SEQ_RE's own alternation already guarantees this
-  return { number, suffix, letter, type: LETTER_TYPE[letter], code, folderName: code };
+  if (aqSuffix && letter === 'AQ') return null; // "AQ-AQ" — never a real sequence, see this function's own comment
+  return { number, suffix, letter, type: LETTER_TYPE[letter], code, folderName: code, aqeeqaIncluded: !!aqSuffix };
 }
 
 function letterToType(letter) {
@@ -759,16 +773,21 @@ async function initRoot(qmzRoot) {
 // them. createSequence() now calls this first; this is a pure refactor, not a behavior change
 // — see test/qmzSuffixedCombinedTypeRegression.test.js's Group A/B, re-run unchanged after
 // this extraction, for the regression coverage proving that.
-function validateSequenceInput(number, letter, suffix = '') {
+// `aqeeqaIncluded` (5th, optional param) is the authoritative "QMZ Included Aqeeqa"
+// validation: rejects the one combination formatCode() itself only silently ignores — an
+// explicit AQ primary type that ALSO claims to include Aqeeqa ("AQ-AQ"). Every other rule
+// (letter/suffix/range) is completely unaffected and behaves exactly as before.
+function validateSequenceInput(number, letter, suffix = '', aqeeqaIncluded = false) {
   letter = String(letter ?? '').toUpperCase();
   if (!LETTER_TYPE[letter]) return { ok: false, error: `Invalid letter: ${letter}` };
+  if (aqeeqaIncluded && letter === 'AQ') return { ok: false, error: 'An explicit Aqeeqa (AQ) sequence cannot also include a confirmed Aqeeqa marker.' };
   suffix = String(suffix ?? '').toLowerCase();
   if (suffix && !/^[a-z]$/.test(suffix)) return { ok: false, error: `Invalid sequence suffix: ${suffix}` };
   const max = LETTER_MAX[letter] ?? MAX_SEQUENCE_NUMBER;
   if (!Number.isInteger(number) || number < 1 || number > max)
     return { ok: false, error: `Number out of range for ${letter}: ${number} (1–${max})` };
-  const code = formatCode(number, letter, suffix);
-  return { ok: true, code, number, letter, suffix, type: LETTER_TYPE[letter] };
+  const code = formatCode(number, letter, suffix, aqeeqaIncluded);
+  return { ok: true, code, number, letter, suffix, aqeeqaIncluded: !!aqeeqaIncluded, type: LETTER_TYPE[letter] };
 }
 
 // `suffix` is optional and backward-compatible — every existing caller omits
@@ -788,10 +807,10 @@ function validateSequenceInput(number, letter, suffix = '') {
 // (e.g. a PDF reimport) only ever ADDS Nikah when newly identified — it is never removed by
 // a later import that simply doesn't mention it (see this function's own `already` branch);
 // the only way to remove it is the operator's own explicit action (removeSequenceNikah).
-async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah = false } = {}) {
-  const v = validateSequenceInput(number, letter, suffix);
+async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah = false, aqeeqaIncluded = false } = {}) {
+  const v = validateSequenceInput(number, letter, suffix, aqeeqaIncluded);
   if (!v.ok) return v;
-  ({ number, letter, suffix } = v);
+  ({ number, letter, suffix, aqeeqaIncluded } = v);
   const code = v.code;
   const dir  = path.join(qmzRoot, code);
 
@@ -814,6 +833,28 @@ async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah =
     }
   }
 
+  // "QMZ Included Aqeeqa" (Gandhinagar Sr 01-style grouping) — a visit's base code
+  // ("01Q") and its Aqeeqa-included code ("01Q-AQ") are DIFFERENT folder names, so the
+  // exact-code `already` check further below would otherwise let BOTH exist side by side:
+  // a re-import that now resolves the same printed visit to the opposite Aqeeqa state would
+  // silently create a second folder for it, rather than recognizing it as the same real-world
+  // visit the operator already has photographs filed under. Checked here, before the mkdir,
+  // so this is surfaced as a `conflict` status (never a silent double-create, and never an
+  // automatic rename of a folder that may already contain photographs — per this feature's
+  // own explicit instruction) rather than ever reaching the filesystem.
+  const siblingCode = formatCode(number, letter, suffix, !aqeeqaIncluded);
+  if (siblingCode !== code) {
+    const sibling = state.sequences.find(s => s.code === siblingCode);
+    if (sibling) {
+      return {
+        ok: false, status: 'conflict',
+        error: aqeeqaIncluded
+          ? `${siblingCode} already exists for this visit. Confirming Aqeeqa would create a second, separate folder (${code}) for the same visit — resolve ${siblingCode} manually first (e.g. rename it) if Aqeeqa should now be included.`
+          : `${siblingCode} already exists for this visit (with Aqeeqa included). Creating ${code} would be a second, separate folder for the same visit.`,
+      };
+    }
+  }
+
   // Stage 4 ("PDF-Assisted QMZ Workspace Folder Generation") needs to tell an operator
   // whether this call actually created a new folder or found one already there (Phase 9's
   // per-folder creation report: "01Q — Created" vs "01Q — Already exists") — checked BEFORE
@@ -831,7 +872,13 @@ async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah =
   let stateChanged = false;
   if (!already) {
     const record = { code, number, letter, suffix, type: LETTER_TYPE[letter] };
-    if (hasNikah) record.additionalActivities = ['Nikah'];
+    const activities = [];
+    if (hasNikah) activities.push('Nikah');
+    // Aqeeqa is already part of `code` itself ("01Q-AQ") — recorded here too, mirroring
+    // Nikah's own `additionalActivities` precedent, so a consumer that only reads this field
+    // (rather than re-parsing the code string) still sees it, same as Nikah's own rationale.
+    if (aqeeqaIncluded) activities.push('Aqeeqa');
+    if (activities.length) record.additionalActivities = activities;
     state.sequences.push(record);
     state.sequences.sort((a, b) => (a.code < b.code ? -1 : 1));
     stateChanged = true;
@@ -945,7 +992,7 @@ async function ensureEnroute(qmzRoot) {
  */
 async function createReviewedSequences(qmzRoot, entries, { includeEnroute = false } = {}) {
   const prepared = (entries || []).map((e) => {
-    const v = validateSequenceInput(e.number, e.letter, e.suffix);
+    const v = validateSequenceInput(e.number, e.letter, e.suffix, e.aqeeqaIncluded);
     return { input: e, valid: v.ok, code: v.ok ? v.code : null, v };
   });
 
@@ -986,11 +1033,14 @@ async function createReviewedSequences(qmzRoot, entries, { includeEnroute = fals
       results.push({ number, letter, suffix, code: p.code, status: 'duplicate-in-request' });
       continue;
     }
-    const r = await createSequence(qmzRoot, p.v.number, p.v.letter, p.v.suffix, { hasNikah: !!p.input.hasNikah });
+    const r = await createSequence(qmzRoot, p.v.number, p.v.letter, p.v.suffix, { hasNikah: !!p.input.hasNikah, aqeeqaIncluded: !!p.v.aqeeqaIncluded });
     if (r.ok) {
       results.push({ number: p.v.number, letter: p.v.letter, suffix: p.v.suffix, code: r.code, status: r.status });
     } else {
-      results.push({ number: p.v.number, letter: p.v.letter, suffix: p.v.suffix, code: p.code, status: 'error', error: r.error });
+      // `status: 'conflict'` (the sibling-code check in createSequence()) is surfaced
+      // alongside its own distinct, actionable error message rather than the generic
+      // 'error' bucket — the renderer's preview must tell this apart from a plain failure.
+      results.push({ number: p.v.number, letter: p.v.letter, suffix: p.v.suffix, code: p.code, status: r.status === 'conflict' ? 'conflict' : 'error', error: r.error });
     }
   }
 
@@ -1029,12 +1079,18 @@ async function editSequenceType(qmzRoot, code, newLetter) {
     return { ok: false, error: 'Move files out of this sequence before changing its type.' };
   }
 
-  // The existing sequence's suffix (if any) is carried through unchanged —
-  // editSequenceType changes only the TYPE, never the number or suffix (there
-  // is no caller/UI need for that yet, and silently discarding a suffix on a
-  // type edit would be exactly the "silently discard suffixes" this
-  // extension must not do).
-  const newCode = formatCode(parsed.number, newLetter, parsed.suffix);
+  // "QMZ Included Aqeeqa" — rejects editing an Aqeeqa-included visit's TYPE to the explicit
+  // "AQ" type itself (would otherwise silently format as the nonsensical "AQ-AQ", caught
+  // instead here with the same authoritative message validateSequenceInput() already gives
+  // createSequence() for the equivalent case).
+  if (newLetter === 'AQ' && parsed.aqeeqaIncluded) {
+    return { ok: false, error: 'An explicit Aqeeqa (AQ) sequence cannot also include a confirmed Aqeeqa marker.' };
+  }
+  // The existing sequence's suffix (if any) is carried through unchanged — editSequenceType
+  // changes only the TYPE, never the number, suffix, or Aqeeqa-included state (there is no
+  // caller/UI need for changing those yet, and silently discarding either would be exactly
+  // the "silently discard suffixes"/information-loss this extension must not do).
+  const newCode = formatCode(parsed.number, newLetter, parsed.suffix, parsed.aqeeqaIncluded);
   const state   = await readState(qmzRoot);
   if (state.sequences.some(s => s.code === newCode)) {
     return { ok: false, error: `Sequence ${newCode} already exists.` };

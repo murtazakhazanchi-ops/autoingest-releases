@@ -75,8 +75,11 @@ async function mkQmzRoot() { return fsp.mkdtemp(path.join(os.tmpdir(), 'ai-qmz-s
       assert.equal(p.folderName, code);
       assert.equal(p.suffix, '', `${code}: suffix must be "" (not undefined) for a plain code`);
     }
-    assert.deepStrictEqual(parseCode('05Q'), { number: 5, suffix: '', letter: 'Q', type: 'Qadam', code: '05Q', folderName: '05Q' });
-    assert.deepStrictEqual(parseCode('27M'), { number: 27, suffix: '', letter: 'M', type: 'Majlis', code: '27M', folderName: '27M' });
+    // "QMZ Included Aqeeqa" added the additive `aqeeqaIncluded` field to every parseCode()
+    // result (see main/qmzService.js's own comment) — included here so this exact-shape
+    // assertion stays meaningful rather than silently losing coverage of the object's shape.
+    assert.deepStrictEqual(parseCode('05Q'), { number: 5, suffix: '', letter: 'Q', type: 'Qadam', code: '05Q', folderName: '05Q', aqeeqaIncluded: false });
+    assert.deepStrictEqual(parseCode('27M'), { number: 27, suffix: '', letter: 'M', type: 'Majlis', code: '27M', folderName: '27M', aqeeqaIncluded: false });
   });
 
   await t('A3: letterToType unchanged for Q/M/Z', () => {
@@ -126,7 +129,7 @@ async function mkQmzRoot() { return fsp.mkdtemp(path.join(os.tmpdir(), 'ai-qmz-s
     assert.ok(a);
     // "QMZ Sequence Enhancements" relabeled MZ's display type from "Majlis + Ziyafat" to
     // "Majmui Ziyafat" — MZ itself is unchanged, only this string.
-    assert.deepStrictEqual(a, { number: 5, suffix: 'a', letter: 'MZ', type: 'Majmui Ziyafat', code: '05aMZ', folderName: '05aMZ' });
+    assert.deepStrictEqual(a, { number: 5, suffix: 'a', letter: 'MZ', type: 'Majmui Ziyafat', code: '05aMZ', folderName: '05aMZ', aqeeqaIncluded: false });
     const b = parseCode('05bMZ');
     assert.ok(b);
     assert.equal(b.suffix, 'b');

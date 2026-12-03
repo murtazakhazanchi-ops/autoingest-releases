@@ -92,14 +92,87 @@ const SHARAF_TYPES = new Set(['Q', 'M', 'Z', 'MZ', 'O', 'AQ']);
 const SHARAF_NIKAH = 'N';
 // "A"/"A1"/"A2" (optionally hyphenated — "A-1"/"A-2" — the exact form confirmed directly
 // against the real Gandhinagar reference PDF's own Sharaf column) is a deliberately
-// ambiguous program shorthand some PDFs use instead of printing "AQ" outright. It is never
-// silently treated as Aqeeqa: _normalizeEntry still computes the AQ folder code (so the
-// operator can see exactly what confirming would create) but tags the entry
-// `needsConfirmation` so the renderer's review UI can require an explicit operator decision
-// before the row is selectable/created (see renderer.js's qpr* review code). Scoped to
-// exactly A/A1/A2 per the confirmed product decision — never widened to other letters or
-// higher digits without a new, separately confirmed decision.
+// ambiguous program shorthand some PDFs use instead of printing "AQ" outright. It is NEVER
+// itself a primary type (see SHARAF_TYPES) — a dedicated marker category classified
+// separately by _classifyRow (kind 'aq-marker-numbered'/'aq-marker-open') and merged by
+// _groupClassifiedRows into whichever visit is open when it appears, never competing with a
+// real Q/M/Z/MZ/O/explicit-AQ primary type for the same visit. Two real shapes, both
+// confirmed directly:
+//   - GROUPED ("QMZ Included Aqeeqa"): the real Gandhinagar reference PDF's own Sr 01 prints
+//     a primary "Q" (Qadam) on one physical row and "A-1"/"A-2" on other rows of the SAME
+//     merged Sr cell — one visit, one folder, confirming appends "-AQ" to the PRIMARY code
+//     (e.g. "01Q-AQ"); declining leaves the primary code eligible on its own ("01Q").
+//   - STANDALONE: a visit whose Sharaf is the marker ALONE, with no primary type anywhere in
+//     its own span (e.g. "Sequence 07 has Sharaf 'A-2'") — confirming makes the WHOLE code
+//     "AQ" (e.g. "07AQ"); declining excludes the entry entirely (no folder at all).
+// _normalizeEntry tells the two apart from whether the resolved visit also carries a real
+// primary type; see that function's own comment. Scoped to exactly A/A1/A2 per the confirmed
+// product decision — never widened to other letters or higher digits without a new,
+// separately confirmed decision.
 const AQ_CONFIRM_MARKER_RE = /^A(-?[12])?$/;
+
+// "On"/"Chance"/standalone "OC" (any case) — confirmed directly against the real Kandivali
+// evening reference PDF ("Mon Eve Kan.pdf"): "On" prints on the row immediately above a
+// fully self-contained numbered stop, "Chance" immediately below it, as PURE annotation —
+// unlike the real Kandivali MORNING reference PDF's own "On Chance" layout (where "On"
+// shares a row with the Sharaf type itself, as part of reconstructing a split Sr/type pair —
+// see _groupClassifiedRows's own comment), this never affects how the visit's own number/type
+// are read; it only flags the visit as conditional ("did it take place?") for the renderer's
+// own separate occurrence-confirmation question. Matched as an EXACT, whole-item, trimmed
+// token — never a substring — so a legend sentence ("On Chance — not confirmed; may be
+// visited or skipped") or the letters "oc" inside an unrelated word never match (see
+// _onChanceTokenFor's own comment).
+const ON_CHANCE_TOKENS = new Set(['on', 'chance', 'oc']);
+
+// Route-heading city detection ("Fetch the correct city for every PDF section") — confirmed
+// directly against THREE real reference PDFs' own title/route-heading line, in TWO distinct
+// physical shapes:
+//   - LEADING  (Kandivali/Gandhinagar morning PDFs): "<City> MORNING ... <A> → <B> –
+//     Combined Route · part N of M" — the governing city is the run of words immediately
+//     BEFORE the day-period word.
+//   - TRAILING (Kandivali evening PDF): "Monday - 22mi Raat, ... 1448H. - Kandivali -
+//     Evening Route · Version N" — the governing city sits between the last two hyphens,
+//     immediately BEFORE "<day-period> Route".
+// Either shape is a far stronger, more specific signal than the generic short-bare-banner
+// heuristic already used for a plain city label (e.g. a synthetic "TestCityB" fixture, or a
+// real PDF with no day-period wording at all) — seeing this pattern locks in the city for the
+// CURRENT section and is never overridden by a later, unrelated short banner like "Same
+// Building"/"On Chance"/"OC"/a column label (see _detectSections's own routeHeading-vs-
+// genericLabel priority). Neither regex hardcodes any city or file name — only the
+// structural day-period vocabulary, which is not a city name in any language this module
+// targets.
+const DAY_PERIOD_RE = '(?:MORNING|AFTERNOON|EVENING|NIGHT)';
+const ROUTE_HEADING_LEADING_RE  = new RegExp(`^([\\p{L}][\\p{L} .'-]*?)\\s+${DAY_PERIOD_RE}\\b`, 'iu');
+const ROUTE_HEADING_TRAILING_RE = new RegExp(`-\\s*([\\p{L}][\\p{L} .']*?)\\s*-\\s*${DAY_PERIOD_RE}\\s+ROUTE\\b`, 'iu');
+
+/** Returns the captured city text (trimmed) if `text` matches either route-heading shape,
+ *  else null. Tried LEADING first (both real morning PDFs use it); TRAILING is tried only
+ *  when LEADING doesn't match (the real evening PDF's own shape, confirmed directly — it has
+ *  no "<City> <period>" leading run at all, only the trailing "- City - period Route" one). */
+function _matchRouteHeading(text) {
+  if (!text) return null;
+  const leading = ROUTE_HEADING_LEADING_RE.exec(text);
+  if (leading) return leading[1].trim();
+  const trailing = ROUTE_HEADING_TRAILING_RE.exec(text);
+  if (trailing) return trailing[1].trim();
+  return null;
+}
+
+/** The exact (not substring) on-chance token this row's items carry, if any — checked across
+ *  EVERY item on the row (not just the one nearest the sequence column), since the real
+ *  Kandivali evening PDF's own bare "On"/"Chance" banner rows sometimes print noticeably
+ *  LEFT of the sequence column's own header X (a layout quirk of that specific annotation,
+ *  not a different column) while the real Kandivali MORNING PDF's own embedded "On" instead
+ *  shares a row with the Sharaf type. Whole-item exact match only (never a substring) is what
+ *  keeps a flowing legend sentence or the letters "oc" inside an unrelated word from ever
+ *  matching — see ON_CHANCE_TOKENS's own comment. */
+function _onChanceTokenFor(row) {
+  for (const item of row.items) {
+    const t = item.str.trim().toLowerCase();
+    if (ON_CHANCE_TOKENS.has(t)) return t;
+  }
+  return null;
+}
 
 // Row-clustering tolerance: sub-baseline fragments of one logical PDF row differ by well
 // under 1 unit in both reference documents; distinct rows differ by ~10+ units. A generous
@@ -281,12 +354,30 @@ function _classifyRow(row, cells, layout) {
   const sharaf       = (cells[layout.sharafIndex] || '').trim().toUpperCase();
   const addressText  = layout.addressIndex >= 0 ? (cells[layout.addressIndex] || '').trim() : '';
   const codeText      = layout.codeIndex >= 0 ? (cells[layout.codeIndex] || '').trim() : '';
+  // Computed for EVERY row regardless of kind — an on-chance token can land on a row that is
+  // ALSO a genuine data/sharaf-open/aq-marker row (the real Kandivali MORNING PDF's own
+  // embedded "On", sharing a row with the Sharaf type) or on a row that is otherwise a bare
+  // banner/continuation (the real Kandivali EVENING PDF's own separate "On"/"Chance" lines).
+  // _groupClassifiedRows propagates it into whichever visit absorbs this row; a bare-banner
+  // sighting that never gets absorbed is instead picked up by _attachBareOnChanceBanners
+  // after grouping. See ON_CHANCE_TOKENS's own comment for why this is a whole-item exact
+  // match, never a substring.
+  const onChanceToken = _onChanceTokenFor(row);
 
   const hasSeqShape  = SEQUENCE_RAW_RE.test(sequenceRaw);
-  const isPrimaryType = SHARAF_TYPES.has(sharaf) || AQ_CONFIRM_MARKER_RE.test(sharaf);
+  const isPrimaryType = SHARAF_TYPES.has(sharaf);
+  const isAqMarker    = AQ_CONFIRM_MARKER_RE.test(sharaf);
 
   if (hasSeqShape && isPrimaryType) {
-    return { kind: 'data', sequenceRaw, sharaf, addressText, codeText };
+    return { kind: 'data', sequenceRaw, sharaf, addressText, codeText, onChanceToken };
+  }
+  if (hasSeqShape && isAqMarker) {
+    // The real Gandhinagar reference PDF's own Sr 01: the merged Sr cell's number can print
+    // on the SAME physical row as an A/A1/A2 marker (e.g. Danyal's own row carries both "1"
+    // and "A-1") — never itself a competing primary type (see AQ_CONFIRM_MARKER_RE's own
+    // comment); _groupClassifiedRows merges it into whichever visit is open, or opens its own
+    // standalone one if none is.
+    return { kind: 'aq-marker-numbered', sequenceRaw, sharaf, addressText, codeText, onChanceToken };
   }
   if (sharaf === SHARAF_NIKAH) {
     // An "N" (Nikah) row — never excluded outright. _groupClassifiedRows associates it with
@@ -295,7 +386,7 @@ function _classifyRow(row, cells, layout) {
     // elsewhere). If no sequence is open at all, the caller reports it for operator review
     // instead (Phase 8's "Only N, no primary Sharaf" edge case) — this function itself never
     // makes that call, since it sees one row in isolation, not the surrounding group.
-    return { kind: 'nikah', sequenceRaw, sharaf, addressText, codeText };
+    return { kind: 'nikah', sequenceRaw, sharaf, addressText, codeText, onChanceToken };
   }
   if (isPrimaryType) {
     // A recognized primary type with NO sequence number on this specific row — confirmed
@@ -304,17 +395,22 @@ function _classifyRow(row, cells, layout) {
     // on a DIFFERENT physical row than the primary Sharaf type. This OPENS or continues a
     // logical sequence group (see _groupClassifiedRows) — never a plain itinerary banner,
     // even though its own leading text (a name, often) would otherwise look like one.
-    return { kind: 'sharaf-open', sequenceRaw: '', sharaf, addressText, codeText };
+    return { kind: 'sharaf-open', sequenceRaw: '', sharaf, addressText, codeText, onChanceToken };
+  }
+  if (isAqMarker) {
+    // The real Gandhinagar reference PDF's own Mulla Huzaifa row ("A-2", no number of its
+    // own) — the mirror of 'aq-marker-numbered' above, for a marker printed alone.
+    return { kind: 'aq-marker-open', sequenceRaw: '', sharaf, addressText, codeText, onChanceToken };
   }
   if (sharaf && !isPrimaryType) {
-    return { kind: 'excluded', reason: 'unrecognized-sharaf', sharaf, sequenceRaw };
+    return { kind: 'excluded', reason: 'unrecognized-sharaf', sharaf, sequenceRaw, codeText };
   }
   if (hasSeqShape && !sharaf) {
     // A numbered row with no Sharaf value of its own. Per the real reference PDF, this is
     // routinely the row supplying a MULTI-ROW sequence's number (see _groupClassifiedRows,
     // which consumes this to complete an already-open 'sharaf-open' group) — never assumed
     // to be an error here, where no surrounding-group context exists yet.
-    return { kind: 'sequence-only', sequenceRaw, sharaf: '', addressText, codeText };
+    return { kind: 'sequence-only', sequenceRaw, sharaf: '', addressText, codeText, onChanceToken };
   }
   // No sequence number and no Sharaf value. If the leading (sequence/sharaf/and anything
   // between them) region is otherwise non-blank, treat it as a section/activity banner —
@@ -323,8 +419,8 @@ function _classifyRow(row, cells, layout) {
   // Bs Incharge/Travel Time/Address populated) is an ordinary continuation row for the
   // person above — the common case, intentionally low-noise.
   const leadingText = cells.slice(0, layout.sharafIndex + 1).join(' ').trim();
-  if (leadingText) return { kind: 'banner', text: leadingText, ambiguous: _isAmbiguousBanner(leadingText) };
-  return { kind: 'continuation' };
+  if (leadingText) return { kind: 'banner', text: leadingText, ambiguous: _isAmbiguousBanner(leadingText), onChanceToken };
+  return { kind: 'continuation', onChanceToken };
 }
 
 // ── Multi-row sequence grouping ───────────────────────────────────────────────────────────
@@ -367,27 +463,42 @@ function _classifyRow(row, cells, layout) {
 // pending group here therefore has two independent, nullable halves — `sharaf` and
 // `sequenceRaw` — either of which may arrive first; closePending() reports whichever half
 // never arrived, exactly as before, and never guesses the missing one.
+//
+// "QMZ Included Aqeeqa" additionally gives every pending visit a THIRD, independent
+// accumulator — `aqMarkers` — for any A/A1/A2 marker encountered while it is open (see
+// AQ_CONFIRM_MARKER_RE's own comment for the two real shapes this covers: GROUPED, where the
+// visit already has a real primary type, and STANDALONE, where the marker IS the visit).
+// An 'aq-marker-numbered'/'aq-marker-open' row NEVER competes with or overwrites the
+// pending's own primary type/number — it only ever adds to `aqMarkers` and fills in
+// `sequenceRaw` if that is still empty. The one guard this requires: once a pending visit has
+// been opened BY a marker alone (no real primary type yet — the standalone case, `aqMarkers`
+// non-empty while `sharaf` is still ''), a later, unrelated real-type row must NOT be allowed
+// to silently "complete" it as if it were an ordinary number-first visit (see the `sharaf-
+// open`/`data` branch's own comment) — that would wrongly attach a real type to what was
+// already a self-contained standalone Aqeeqa visit.
 function _groupClassifiedRows(classifiedRows) {
   const resolved = [];
   let pending = null;
 
   function closePending() {
     if (!pending) return;
-    if (pending.sequenceRaw && pending.sharaf) {
+    const hasType = !!pending.sharaf || pending.aqMarkers.length > 0;
+    if (pending.sequenceRaw && hasType) {
       resolved.push({
         classified: {
           kind: 'data', sequenceRaw: pending.sequenceRaw, sharaf: pending.sharaf,
+          aqMarkers: pending.aqMarkers, onChance: pending.onChance,
           addressText: pending.addressText, codeText: pending.codeText, nikahCount: pending.nikahCount,
         },
         sourcePage: pending.sourcePage, sourceRow: pending.sourceRow,
       });
-    } else if (pending.sharaf) {
-      resolved.push({ classified: { kind: 'excluded', reason: 'no-sequence-number-in-group', sharaf: pending.sharaf, sequenceRaw: '' }, sourcePage: pending.sourcePage, sourceRow: pending.sourceRow });
+    } else if (hasType) {
+      resolved.push({ classified: { kind: 'excluded', reason: 'no-sequence-number-in-group', sharaf: pending.sharaf, aqMarkers: pending.aqMarkers, sequenceRaw: '', codeText: pending.codeText }, sourcePage: pending.sourcePage, sourceRow: pending.sourceRow });
     } else {
       // The mirror image of the case above: a bare Sr number that opened its own pending
       // group (see the 'sequence-only' branch below) but never had a type arrive before the
       // group closed — reported for review exactly like any other orphaned number.
-      resolved.push({ classified: { kind: 'excluded', reason: 'no-sequence-number', sharaf: '', sequenceRaw: pending.sequenceRaw }, sourcePage: pending.sourcePage, sourceRow: pending.sourceRow });
+      resolved.push({ classified: { kind: 'excluded', reason: 'no-sequence-number', sharaf: '', sequenceRaw: pending.sequenceRaw, codeText: pending.codeText }, sourcePage: pending.sourcePage, sourceRow: pending.sourceRow });
     }
     pending = null;
   }
@@ -396,6 +507,8 @@ function _groupClassifiedRows(classifiedRows) {
     pending = {
       sharaf: classified.sharaf || '',
       sequenceRaw: classified.sequenceRaw || '',
+      aqMarkers: [],
+      onChance: false,
       addressText: classified.addressText,
       codeText: classified.codeText,
       nikahCount: 0,
@@ -403,12 +516,21 @@ function _groupClassifiedRows(classifiedRows) {
     };
   }
 
+  // Shared by every branch below — an on-chance token sighted on ANY row that ends up
+  // absorbed into a visit (embedded case) marks the whole visit, regardless of which
+  // physical row within it carried the token.
+  function absorbOnChance(classified) {
+    if (pending && classified.onChanceToken) pending.onChance = true;
+  }
+
   for (const rec of classifiedRows) {
     const { classified, sourcePage, sourceRow } = rec;
 
     if (classified.kind === 'data' || classified.kind === 'sharaf-open') {
-      // Merge into the still-open pending group ONLY while it has no number of its own yet
-      // AND the type matches — once a group has its number, it is a fully resolved, CLOSED
+      // Merge into the still-open pending group ONLY while it has no number of its own yet,
+      // the type matches, AND it was not opened by a marker alone (see this function's own
+      // header comment for why a standalone-Aqeeqa pending must never silently absorb an
+      // unrelated real type) — once a group has its number, it is a fully resolved, CLOSED
       // unit in every way that matters here, and the next primary-type row always starts a
       // brand new group even if its type happens to be the same letter (two consecutive real
       // sequences are routinely both e.g. "Z" — confirmed directly: sequences 2 and 3 in the
@@ -417,22 +539,55 @@ function _groupClassifiedRows(classifiedRows) {
         if (classified.addressText && !pending.addressText) pending.addressText = classified.addressText;
         if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
         if (classified.sequenceRaw) pending.sequenceRaw = classified.sequenceRaw;
-      } else if (pending && pending.sequenceRaw && !pending.sharaf && classified.kind === 'sharaf-open') {
-        // NEW — the number-first case: a still-open, numberless-no-more... rather, typeless
-        // group (it already has its Sr number, just not yet a type) receiving its type.
+        absorbOnChance(classified);
+      } else if (pending && pending.sequenceRaw && !pending.sharaf && pending.aqMarkers.length === 0 && classified.kind === 'sharaf-open') {
+        // The number-first case: a still-open, typeless group (it already has its Sr number,
+        // just not yet a type) receiving its type. Excludes a marker-opened pending (see
+        // this function's own header comment) by requiring `aqMarkers.length === 0`.
         if (classified.addressText && !pending.addressText) pending.addressText = classified.addressText;
         if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
         pending.sharaf = classified.sharaf;
+        absorbOnChance(classified);
       } else {
-        closePending(); // a resolved, a differently-typed, or an absent pending group never silently merges
+        closePending(); // a resolved, a differently-typed, a marker-only, or an absent pending group never silently merges
         openPending(classified, sourcePage, sourceRow);
+        absorbOnChance(classified);
       }
       if (classified.kind === 'data') closePending(); // number + type together — self-contained, closes immediately
       continue;
     }
 
+    if (classified.kind === 'aq-marker-numbered' || classified.kind === 'aq-marker-open') {
+      // An A/A1/A2 marker is ALWAYS an annotation on whichever visit is currently open — the
+      // real Gandhinagar reference PDF's own Sr 01: a primary "Q" opens the visit, then
+      // "A-1" (carrying the visit's own number, if the pending doesn't have it yet) and
+      // "A-2" (bare) both merge into the SAME still-open visit as additional markers, never
+      // as competing primary types and never closing/reopening anything. With no visit open
+      // at all, the marker IS the whole visit on its own (the standalone case — e.g. "Sequence
+      // 07 has Sharaf 'A-2'"), opened here exactly like any other first row of a group — but
+      // `openPending()` itself is a generic helper that would otherwise copy the MARKER text
+      // into `pending.sharaf` (as if it were a real primary type, since it only ever expects
+      // a 'data'/'sharaf-open'/'sequence-only' row); cleared back to '' immediately so a
+      // standalone marker visit never looks like it already has a primary type.
+      if (pending && pending.sequenceRaw && classified.kind === 'aq-marker-numbered') {
+        // This marker carries its OWN Sr number, different from whatever is already pending
+        // (which already has its own number too — an 'aq-marker-open'/'sharaf-open' marker
+        // never does) — unambiguously a NEW, separate visit, never silently merged into the
+        // old one (which is closed/resolved here first, exactly like any other primary-type
+        // row would do in the branch above).
+        closePending();
+      }
+      if (!pending) { openPending(classified, sourcePage, sourceRow); pending.sharaf = ''; }
+      if (classified.sequenceRaw && !pending.sequenceRaw) pending.sequenceRaw = classified.sequenceRaw;
+      pending.aqMarkers.push(classified.sharaf);
+      if (classified.addressText && !pending.addressText) pending.addressText = classified.addressText;
+      if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
+      absorbOnChance(classified);
+      continue;
+    }
+
     if (classified.kind === 'sequence-only') {
-      if (pending && !pending.sequenceRaw) { pending.sequenceRaw = classified.sequenceRaw; continue; }
+      if (pending && !pending.sequenceRaw) { pending.sequenceRaw = classified.sequenceRaw; absorbOnChance(classified); continue; }
       // No type-first group is waiting on a number right now (whatever IS pending, if
       // anything, already has its own number — e.g. a still-open, fully resolved group
       // collecting trailing Nikah/address fragments). Rather than discard this bare number
@@ -443,6 +598,7 @@ function _groupClassifiedRows(classifiedRows) {
       // behavior did for the truly orphaned case — never silently dropped either way.
       closePending();
       openPending(classified, sourcePage, sourceRow);
+      absorbOnChance(classified);
       continue;
     }
 
@@ -451,19 +607,94 @@ function _groupClassifiedRows(classifiedRows) {
         pending.nikahCount += 1;
         if (classified.addressText && !pending.addressText) pending.addressText = classified.addressText;
         if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
+        absorbOnChance(classified);
         continue;
       }
       resolved.push({ classified: { kind: 'excluded', reason: 'nikah-without-primary-sharaf', sharaf: 'N', sequenceRaw: classified.sequenceRaw || '' }, sourcePage, sourceRow });
       continue;
     }
 
-    // banner / continuation / excluded(unrecognized-sharaf) — untouched passthrough. These
-    // commonly occur WHILE a group is open (address-label banners, blank continuation rows)
-    // and must never close it themselves.
+    // banner / continuation / excluded(unrecognized-sharaf) — untouched passthrough EXCEPT
+    // for an on-chance token (the real Kandivali EVENING PDF's own bare "On"/"Chance" banner
+    // rows, never otherwise part of a visit) — still absorbed into whatever visit is
+    // currently open, so a bare-banner sighting adjacent to an ALREADY-open/merging visit is
+    // not left for the separate post-grouping pass (_attachBareOnChanceBanners) to guess at;
+    // that pass only needs to handle a sighting with NO visit open at the moment it occurs.
+    absorbOnChance(classified);
     resolved.push({ classified, sourcePage, sourceRow });
   }
   closePending();
   return resolved;
+}
+
+// Second-pass companion to _groupClassifiedRows, for the one on-chance shape that function's
+// own absorbOnChance() cannot see: a bare "On"/"Chance"/"OC" banner row with NO visit open at
+// the moment it occurs (the real Kandivali EVENING PDF's own layout — "On" prints on the row
+// BEFORE a fully self-contained, already-closed numbered stop). Walks the page's own resolved
+// records once, in document order; for each unconsumed on-chance banner, looks at the
+// single NEAREST resolved 'data' record on either side (skipping only 'continuation' records,
+// which carry no evidence either way) and marks it onChance — "oc" alone is sufficient on
+// either side; "on" requires a later "chance" on the other side (or vice versa), the one
+// pairing rule a single linear scan cannot get backwards-compatible for free. Never crosses
+// a 'banner' (a real section boundary or itinerary note) or 'excluded' record — those mark
+// the edge of what "adjacent" means here, so an annotation is never misattributed across an
+// unrelated gap.
+function _attachBareOnChanceBanners(pageClassified) {
+  for (let i = 0; i < pageClassified.length; i++) {
+    const rec = pageClassified[i];
+    if (rec.classified.kind !== 'banner' || !rec.classified.onChanceToken) continue;
+    const token = rec.classified.onChanceToken;
+
+    const nextData = (from, dir) => {
+      for (let j = from; j >= 0 && j < pageClassified.length; j += dir) {
+        const k = pageClassified[j].classified.kind;
+        if (k === 'continuation') continue;
+        if (k === 'data') return pageClassified[j];
+        return null; // a banner/excluded/nikah/etc. in between — not genuinely adjacent
+      }
+      return null;
+    };
+
+    if (token === 'oc') {
+      const after = nextData(i + 1, 1);
+      const before = nextData(i - 1, -1);
+      if (after) after.classified.onChance = true;
+      else if (before) before.classified.onChance = true;
+      continue;
+    }
+    if (token === 'on') {
+      const after = nextData(i + 1, 1);
+      if (!after) continue;
+      // "On" must be followed (immediately after the data row itself) by a matching "Chance"
+      // banner — never marks the row conditional from "On" alone (see ON_CHANCE_TOKENS's own
+      // comment: the phrase, not either word alone, is the real signal).
+      const afterIdx = pageClassified.indexOf(after);
+      let chanceAfter = false;
+      for (let j = afterIdx + 1; j < pageClassified.length; j++) {
+        const k = pageClassified[j].classified.kind;
+        if (k === 'continuation') continue;
+        chanceAfter = (k === 'banner' && pageClassified[j].classified.onChanceToken === 'chance');
+        break;
+      }
+      if (chanceAfter) after.classified.onChance = true;
+      continue;
+    }
+    if (token === 'chance') {
+      const before = nextData(i - 1, -1);
+      if (!before) continue;
+      const beforeIdx = pageClassified.indexOf(before);
+      let onBefore = false;
+      for (let j = beforeIdx - 1; j >= 0; j--) {
+        const k = pageClassified[j].classified.kind;
+        if (k === 'continuation') continue;
+        if (k === 'banner' && pageClassified[j].classified.onChanceToken === 'on') onBefore = true;
+        break;
+      }
+      if (onBefore) before.classified.onChance = true;
+      continue;
+    }
+  }
+  return pageClassified;
 }
 
 // A banner is flagged ambiguous — reported to the operator rather than silently dropped —
@@ -497,31 +728,58 @@ function _parseSequenceRaw(raw) {
  * accepts a shape that createSequence() would later refuse; it mirrors the real model via
  * formatCode/parseCode rather than re-deriving the rules.
  */
+// "QMZ Included Aqeeqa" — a resolved visit's `dataRow.sharaf` is either a real primary type
+// (GROUPED: the visit also carries one or more AQ markers as an addition — e.g. the real
+// Gandhinagar reference PDF's own Sr 01, "Q" plus "A-1"/"A-2") or empty (STANDALONE: the
+// visit's ONLY content is one or more AQ markers themselves — e.g. "Sequence 07 has Sharaf
+// 'A-2'"). Either way `dataRow.aqMarkers` (never both empty and needing confirmation) is what
+// decides `needsAqConfirmation`; an explicit "AQ" already printed as the primary type, with
+// no markers at all, is unaffected (aqMarkers.length === 0 for it, same as any ordinary
+// Q/M/Z/MZ/O entry). The two outcomes genuinely differ, and the renderer's own review UI
+// needs to tell them apart (see `isGroupedAq` below):
+//   - GROUPED:     confirming appends "-AQ" to the real primary code ("01Q" -> "01Q-AQ");
+//                  declining leaves the primary code itself eligible ("01Q").
+//   - STANDALONE:  confirming makes the whole code "AQ" ("07" -> "07AQ"); declining excludes
+//                  the entry entirely (no folder at all) — there is no primary code to fall
+//                  back to.
+// `entry.folderName` always shows the CONFIRMED candidate (what an explicit "Yes" would
+// create) — the renderer gates everything else (default selection, Select All, preview,
+// creation) on `needsAqConfirmation` until the operator actually decides, exactly as the
+// standalone-only version of this feature already did.
 function _normalizeEntry(dataRow, sourcePage, sourceRow) {
   const parsedSeq = _parseSequenceRaw(dataRow.sequenceRaw);
   if (!parsedSeq) {
     return { entry: null, warning: { sourcePage, sourceRow, reason: 'malformed-sequence-number', sequenceRaw: dataRow.sequenceRaw, sharaf: dataRow.sharaf } };
   }
-  // An A/A1/A2 marker (see AQ_CONFIRM_MARKER_RE's own comment) still resolves to the real AQ
-  // folder code here — the digit, if any, belongs to the SOURCE LABEL only, never the
-  // sequence number/suffix — but is never treated as an ordinary, already-decided AQ entry:
-  // `needsConfirmation`/`sourceMarker` below are what keep it out of default
-  // selection/Select All/preview/creation until the operator explicitly confirms it.
-  const aqConfirmMarker = AQ_CONFIRM_MARKER_RE.test(dataRow.sharaf) ? dataRow.sharaf : null;
-  const letterForCode = aqConfirmMarker ? 'AQ' : dataRow.sharaf;
-  const folderName = formatCode(parsedSeq.number, letterForCode, parsedSeq.suffix);
-  const reparsed = parseCode(folderName); // round-trip through the real model — the single source of truth for validity
-  if (!reparsed) {
-    return { entry: null, warning: { sourcePage, sourceRow, reason: 'rejected-by-sequence-model', sequenceRaw: dataRow.sequenceRaw, sharaf: dataRow.sharaf, attemptedFolderName: folderName } };
+  const aqMarkers = dataRow.aqMarkers || [];
+  const isGroupedAq = !!dataRow.sharaf && aqMarkers.length > 0;
+  const isStandaloneAq = !dataRow.sharaf && aqMarkers.length > 0;
+  const needsAqConfirmation = isGroupedAq || isStandaloneAq;
+  const baseLetter = isStandaloneAq ? 'AQ' : dataRow.sharaf;
+
+  const declinedCode = formatCode(parsedSeq.number, baseLetter, parsedSeq.suffix, false);
+  const declinedParsed = parseCode(declinedCode); // round-trip through the real model — the single source of truth for validity
+  if (!declinedParsed) {
+    return { entry: null, warning: { sourcePage, sourceRow, reason: 'rejected-by-sequence-model', sequenceRaw: dataRow.sequenceRaw, sharaf: dataRow.sharaf, attemptedFolderName: declinedCode } };
   }
+  // GROUPED confirming appends "-AQ" to the real primary code; STANDALONE confirming is
+  // already fully expressed by baseLetter='AQ' alone (never a redundant "AQ-AQ" — see
+  // formatCode's own guard against that combination).
+  const confirmedCode = isGroupedAq ? formatCode(parsedSeq.number, baseLetter, parsedSeq.suffix, true) : declinedCode;
+  const folderName = needsAqConfirmation ? confirmedCode : declinedCode;
+  const reparsed = needsAqConfirmation ? parseCode(confirmedCode) : declinedParsed;
+  if (!reparsed) {
+    return { entry: null, warning: { sourcePage, sourceRow, reason: 'rejected-by-sequence-model', sequenceRaw: dataRow.sequenceRaw, sharaf: dataRow.sharaf, attemptedFolderName: confirmedCode } };
+  }
+
   return {
     entry: {
       sequence: parsedSeq.suffix ? `${parsedSeq.number}${parsedSeq.suffix}` : String(parsedSeq.number),
-      number: reparsed.number,
-      suffix: reparsed.suffix,
-      letter: reparsed.letter,
-      type: reparsed.type || letterToType(reparsed.letter),
-      folderName: reparsed.folderName,
+      number: declinedParsed.number,
+      suffix: declinedParsed.suffix,
+      letter: declinedParsed.letter,
+      type: declinedParsed.type || letterToType(declinedParsed.letter),
+      folderName,
       sourcePage,
       sourceRow,
       // Additive fields — every existing caller reading only .number/.letter/.type/
@@ -531,7 +789,13 @@ function _normalizeEntry(dataRow, sourcePage, sourceRow) {
       // above, via formatCode/parseCode, completely unchanged).
       nikahCount: dataRow.nikahCount || 0,
       hasNikah: !!dataRow.nikahCount,
-      ...(aqConfirmMarker ? { needsConfirmation: true, sourceMarker: aqConfirmMarker } : {}),
+      onChance: !!dataRow.onChance,
+      ...(needsAqConfirmation ? {
+        needsAqConfirmation: true,
+        isGroupedAq,
+        sourceMarkers: aqMarkers,
+        declinedFolderName: isGroupedAq ? declinedCode : null, // standalone decline has no fallback code — it is excluded entirely
+      } : {}),
       warnings: [],
     },
     warning: null,
@@ -543,12 +807,27 @@ function _normalizeEntry(dataRow, sourcePage, sourceRow) {
 /**
  * Partitions a document-ordered list of classified rows into sections, using (in order of
  * authority): a change in the Code-column's city prefix; failing that, a change in the
- * Address-column's city token; a bare, short banner row is used only to LABEL whichever
- * section it immediately precedes, never to itself decide a boundary; a sequence-number reset
- * is recorded only as supporting corroboration in a section's evidence, never as the sole
- * reason to split. A single-city document (no prefix/address change at all) correctly yields
- * exactly one section. This function never assigns a row to a section with unjustified
- * confidence — see each section's own `cityConfidence`.
+ * Address-column's city token; a ROUTE-HEADING banner (see _matchRouteHeading's own comment —
+ * "<City> MORNING ..." or "... - <City> - Evening Route") is the single highest-confidence
+ * LABEL signal and, once seen for a section, can never be overridden by a later unrelated
+ * bare banner within that same section; a plain bare/short banner is the weaker fallback
+ * label used only when no route-heading was ever seen; a sequence-number reset is recorded
+ * only as supporting corroboration in a section's evidence, never as the sole reason to
+ * split. A single-city document (no prefix/address change at all) correctly yields exactly
+ * one section. This function never assigns a row to a section with unjustified confidence —
+ * see each section's own `cityConfidence`.
+ *
+ * "Fetch the correct city for every PDF section" — confirmed directly against the real
+ * Gandhinagar reference PDF: a "Same" (building-grouping) annotation sits, in document
+ * order, between that section's own genuine route-heading banner ("Gandhinagar MORNING...")
+ * and the first row that actually opens the section — the OLD design let whichever bare
+ * banner was seen LAST before a section opened win, silently overwriting the real city with
+ * "Same". Tracking the route-heading and generic-fallback labels as two SEPARATE,
+ * independently-overwritable slots (only ever combined at the moment a section is finally
+ * created) fixes this generically — never a blocklist of specific banner words (a blocklist
+ * would still let some OTHER unrelated annotation win next time; see this feature's own
+ * instruction) — while leaving every already-passing synthetic fixture with no day-period
+ * wording at all (e.g. a plain "TestCityB" banner) exactly as well served by the fallback.
  */
 function _detectSections(rowRecords) {
   // Column-boundary estimation (derived purely from header-label gaps — see _locateColumns)
@@ -582,12 +861,16 @@ function _detectSections(rowRecords) {
 
   const sections = [];
   let current = null;
-  let lastPrefix = null, lastAddressCity = null, pendingLabel = null, prevNumber = null;
+  let lastPrefix = null, lastAddressCity = null, pendingRouteHeadingLabel = null, pendingGenericLabel = null, prevNumber = null;
 
   const startSection = () => {
-    current = { entries: [], excludedRows: [], prefixes: new Set(), addressCities: new Map(), bannerLabel: pendingLabel, numberResetAt: null };
+    current = {
+      entries: [], excludedRows: [], prefixes: new Set(), addressCities: new Map(),
+      bannerLabel: pendingRouteHeadingLabel || pendingGenericLabel, numberResetAt: null,
+    };
     sections.push(current);
-    pendingLabel = null;
+    pendingRouteHeadingLabel = null;
+    pendingGenericLabel = null;
   };
 
   for (const rec of rowRecords) {
@@ -598,8 +881,17 @@ function _detectSections(rowRecords) {
       if (rec.row.ambiguous) {
         if (!current) startSection();
         current.excludedRows.push({ sourcePage: rec.sourcePage, sourceRow: rec.sourceRow, reason: 'ambiguous-banner', text: rec.row.text });
-      } else if (isBareBannerLabel(rec.row.text)) {
-        pendingLabel = rec.row.text;
+      } else if (rec.row.onChanceToken) {
+        // "On"/"Chance"/"OC" is never a city-label candidate, bare or otherwise — it is pure
+        // occurrence annotation (see _attachBareOnChanceBanners, which already consumed it
+        // for that purpose before this function ever sees it).
+      } else {
+        const routeHeadingCity = rec.row.routeHeading ? rec.row.text : _matchRouteHeading(rec.row.text);
+        if (routeHeadingCity) {
+          pendingRouteHeadingLabel = routeHeadingCity; // highest-confidence — never overwritten by a later generic banner (see this function's own header comment)
+        } else if (isBareBannerLabel(rec.row.text)) {
+          pendingGenericLabel = rec.row.text;
+        }
       }
       continue;
     }
@@ -628,7 +920,11 @@ function _detectSections(rowRecords) {
       }
     } else if (rec.row.kind === 'excluded') {
       if (!current) startSection();
-      current.excludedRows.push({ sourcePage: rec.sourcePage, sourceRow: rec.sourceRow, reason: rec.row.reason, sharaf: rec.row.sharaf, sequenceRaw: rec.row.sequenceRaw });
+      // "Identify the exact row behind every warning" — page/codeText carried through so the
+      // renderer can show a specific, actionable line (not just a reason+count) for each
+      // affected row; nearSrBefore/nearSrAfter are filled in below, once this section's own
+      // entries are fully known.
+      current.excludedRows.push({ sourcePage: rec.sourcePage, sourceRow: rec.sourceRow, reason: rec.row.reason, sharaf: rec.row.sharaf, sequenceRaw: rec.row.sequenceRaw, codeText: rec.row.codeText || null });
     }
   }
 
@@ -664,13 +960,27 @@ function _detectSections(rowRecords) {
     }
     if (gaps.length) warnings.push({ reason: 'numbering-gap', missingNumbers: gaps });
 
+    // "Identify the exact row behind every warning" / "Use nearby printed sequence numbers
+    // as context when helpful" — for each excluded row, the nearest genuinely-resolved entry
+    // immediately before and after it IN DOCUMENT ORDER (s.entries is already built in that
+    // order), giving the operator the same "between Sr X and Sr Y" context a human reading
+    // the source PDF would use, without ever inventing a Sr for the excluded row itself.
+    const excludedRowsWithContext = s.excludedRows.map((row) => {
+      let nearSrBefore = null, nearSrAfter = null;
+      for (const e of s.entries) {
+        if (e.sourceRow < row.sourceRow) nearSrBefore = e.number;
+        else if (e.sourceRow > row.sourceRow && nearSrAfter === null) nearSrAfter = e.number;
+      }
+      return { ...row, nearSrBefore, nearSrAfter };
+    });
+
     return {
       id: `section-${idx + 1}`,
       cityLabel,
       cityConfidence,
       cityEvidence: { codePrefix: codePrefixLabel, addressCity: topAddressCity, bannerText: s.bannerLabel || null, numberResetAt: s.numberResetAt },
       entries: s.entries,
-      excludedRows: s.excludedRows,
+      excludedRows: excludedRowsWithContext,
       duplicates,
       numberingGaps: gaps,
       warnings,
@@ -759,19 +1069,36 @@ async function parseProgramPdf(input) {
     const pageClassified = [];
     let segmentBatch = [];
     for (let r = 0; r < rows.length; r++) {
+      // "Fetch the correct city for every PDF section" — a route-heading title line (see
+      // _matchRouteHeading's own comment) is checked FIRST, independent of whether a header
+      // has been located yet: confirmed directly against the real Kandivali EVENING PDF, the
+      // title line always precedes that page's own header, so the original design's "nothing
+      // seen before the first header is ever classified at all" rule silently discarded this
+      // evidence entirely on every page of that document. Pushed into segmentBatch (not
+      // straight into pageClassified) so its position in the eventual, correctly-ordered
+      // output is exactly where it occurred in the source document, regardless of whatever
+      // else is still accumulating in the batch. Never also a header or a data/Sharaf row —
+      // confirmed directly against all three real reference PDFs' own title lines, none of
+      // which contain a Sr-shaped leading token or a "Sharaf" cell.
+      const routeHeadingCity = _matchRouteHeading(rows[r].items.map(it => it.str).join(' ').trim());
+      if (routeHeadingCity) {
+        globalRowIndex++;
+        segmentBatch.push({ classified: { kind: 'banner', text: routeHeadingCity, routeHeading: true, ambiguous: false, onChanceToken: null }, sourcePage: p, sourceRow: globalRowIndex });
+        continue;
+      }
       const rowLayout = _locateColumns([rows[r]]);
       if (rowLayout) {
-        pageClassified.push(..._groupClassifiedRows(segmentBatch));
+        pageClassified.push(..._attachBareOnChanceBanners(_groupClassifiedRows(segmentBatch)));
         segmentBatch = [];
         layout = rowLayout; // this table segment's own columns, from here until the next header (or page end)
         continue; // the header row itself is never classified as data
       }
-      if (!layout) continue; // no header seen yet anywhere in the document — nothing to classify until one is
+      if (!layout) continue; // no header seen yet anywhere in the document, and not a route-heading row either — nothing to classify until one is
       globalRowIndex++;
       const cells = _bucketRow(rows[r], layout.columns);
       segmentBatch.push({ classified: _classifyRow(rows[r], cells, layout), sourcePage: p, sourceRow: globalRowIndex });
     }
-    pageClassified.push(..._groupClassifiedRows(segmentBatch));
+    pageClassified.push(..._attachBareOnChanceBanners(_groupClassifiedRows(segmentBatch)));
 
     for (const g of pageClassified) {
       if (g.classified.kind === 'data') {
@@ -810,6 +1137,8 @@ module.exports = {
   _bucketRow,
   _classifyRow,
   _groupClassifiedRows,
+  _attachBareOnChanceBanners,
   _detectSections,
   _normalizeEntry,
+  _matchRouteHeading,
 };

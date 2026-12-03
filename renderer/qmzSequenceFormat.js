@@ -26,7 +26,18 @@
   // purely for readability (matching the existing MZ convention); neither ordering nor
   // alternative shares a leading character that would make the other prefix-match first, so
   // this is not a correctness concern.
-  const SEQ_RE = /^(\d{2})([a-z]?)(MZ|AQ|Q|M|Z|O)$/;
+  // "QMZ Included Aqeeqa" — a 4th, optional trailing group for a primary Qadam/Majlis/
+  // Ziyafat/Majmui-Ziyafat/Olda visit that ALSO includes a confirmed Aqeeqa event (e.g. a
+  // Gandhinagar-style Sr printing a primary "Q" plus "A-1"/"A-2" markers within the SAME
+  // visit — see main/qmzProgramPdfParser.js's own AQ-grouping comment). Appended with a
+  // literal hyphen, never a second un-separated letter run, so "01Q-AQ" stays unambiguous
+  // from a combined two-letter PRIMARY type like "05aMZ". Never valid on an explicit AQ
+  // primary type itself ("01AQ-AQ" is nonsensical — would mean "Aqeeqa that also includes
+  // Aqeeqa") — SEQ_RE's own shape does not reject that combination (a single regex cannot
+  // express "this group excludes that alternative" cleanly); qmzService.js's parseCode()
+  // is the authoritative place that rejects it, exactly like it already is for every other
+  // semantic (not just shape) rule this module doesn't itself enforce.
+  const SEQ_RE = /^(\d{2})([a-z]?)(MZ|AQ|Q|M|Z|O)(-AQ)?$/;
 
   function isValidSequenceCode(code) {
     return typeof code === 'string' && SEQ_RE.test(code);

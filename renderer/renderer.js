@@ -379,12 +379,17 @@ let _qprSuggestedSectionId = null; // the one confidently city-matched section, 
 // Per-section, keyed by section.id — switching sections never merges or clears these.
 let _qprSelections   = new Map(); // sectionId -> Set<entryKey>  ("p{page}:r{row}")
 let _qprCorrections  = new Map(); // sectionId -> Map<entryKey, {number, letter, suffix, code, error}>
-// "QMZ A/A1/A2 Operator Confirmation" — keyed by the exact SOURCE MARKER text (e.g. "A-1"),
-// never by entry, because the fix brief's own worked example asks for ONE confirmation that
-// covers every Sr number printed with that same marker in this section, with each affected
-// row still individually selectable/deselectable afterward (see _qprAqGroupsForSection and
-// _qprIsAqGated below). sectionId -> Map<sourceMarker, 'confirmed'|'declined'>.
+// "QMZ Included Aqeeqa" — the parser now reconstructs each printed Sr's own MERGED visit
+// before this UI ever sees it (see main/qmzProgramPdfParser.js's own AQ-grouping comment), so
+// confirmation is keyed per ENTRY (one visit = one row = one question), never across several
+// entries sharing the same marker text — a visit's own `sourceMarkers` array already lists
+// every marker THAT visit carries. sectionId -> Map<entryKey, 'confirmed'|'declined'>.
 let _qprAqDecisions  = new Map();
+// "Ask whether each On Chance visit took place" — independent of (and orthogonal to) the AQ
+// decision above: a declined-Aqeeqa visit may still be created under its base code, but a
+// declined (skipped) On-Chance visit is never created at all, regardless of its AQ state.
+// sectionId -> Map<entryKey, 'took-place'|'skipped'>.
+let _qprOcDecisions  = new Map();
 let _qprWorkspaceCityAtOpen = null; // _qmzEventContext.component.city, captured at import time
 // Stage 4 ("PDF-Assisted QMZ Workspace Folder Generation") — the Enroute checkbox is
 // deliberately GLOBAL, not per-section: Phase 6's own instruction is explicit that it
@@ -10694,7 +10699,10 @@ function _qprActiveSection() {
 function _qprEffective(section, entry) {
   const key  = _qprEntryKey(entry);
   const corr = _qprCorrections.get(section.id)?.get(key);
-  if (!corr) return { number: entry.number, letter: entry.letter, suffix: entry.suffix, code: entry.folderName, edited: false, invalid: false, error: null };
+  // No manual correction — the code is the AQ-aware one (see _qprAqEffectiveCode's own
+  // comment: the confirmed/pending/standalone-declined candidate, or a GROUPED decline's own
+  // base code instead).
+  if (!corr) return { number: entry.number, letter: entry.letter, suffix: entry.suffix, code: _qprAqEffectiveCode(section, entry), edited: false, invalid: false, error: null };
   if (corr.error) return { number: corr.number, letter: corr.letter, suffix: corr.suffix, code: null, edited: true, invalid: true, error: corr.error };
   return { number: corr.number, letter: corr.letter, suffix: corr.suffix, code: corr.code, edited: corr.code !== entry.folderName, invalid: false, error: null };
 }
@@ -10713,41 +10721,86 @@ function _qprEffectiveDuplicates(section) {
   return counts;
 }
 
-// ── A/A1/A2 Aqeeqa-confirmation review (never applies to an explicit "AQ" already printed in
-// the PDF — that keeps behaving exactly as any other recognized type, see
+// ── "QMZ Included Aqeeqa" review (never applies to an explicit "AQ" already printed as the
+// primary type — that keeps behaving exactly as any other recognized type, see
 // qmzProgramPdfParser.js's own AQ_CONFIRM_MARKER_RE comment) ────────────────────────────────
+//
+// The parser already reconstructs each printed Sr's own MERGED visit — one marker-needing
+// ENTRY is one real-world visit, never several entries artificially grouped by shared marker
+// text — so confirmation here is keyed per entry (_qprEntryKey), not per marker string. Two
+// outcomes, told apart by `entry.isGroupedAq` (see _normalizeEntry's own comment):
+//   - GROUPED (a real primary type plus one or more markers, e.g. "Q" + "A-1"/"A-2"): Yes ->
+//     the confirmed code (`entry.folderName`, with "-AQ" appended); No -> the visit's own
+//     base code (`entry.declinedFolderName`) stays eligible — the visit is NEVER excluded by
+//     a decline, since its real primary type is unaffected either way.
+//   - STANDALONE (the marker alone, no primary type anywhere in the visit): Yes -> the whole
+//     code becomes AQ (`entry.folderName`); No -> excluded entirely, matching the pre-existing
+//     standalone-only behavior (there is no base code to fall back to).
 
-/** Every section's A/A1/A2-marked entries, grouped by their exact source marker text — ONE
- *  confirmation question covers every Sr number sharing that same marker (the fix brief's own
- *  worked example), and each affected row is still selected/deselected individually once
- *  confirmed. Preserves first-occurrence (source PDF) order, both across groups and within. */
-function _qprAqGroupsForSection(section) {
-  const byMarker = new Map();
-  for (const entry of section.entries) {
-    if (!entry.needsConfirmation) continue;
-    const list = byMarker.get(entry.sourceMarker) || [];
-    list.push(entry);
-    byMarker.set(entry.sourceMarker, list);
-  }
-  return [...byMarker.entries()].map(([marker, entries]) => ({ marker, entries }));
-}
-
-function _qprAqStateFor(sectionId, marker) {
-  return _qprAqDecisions.get(sectionId)?.get(marker) || 'pending';
+function _qprAqStateFor(sectionId, entryKey) {
+  return _qprAqDecisions.get(sectionId)?.get(entryKey) || 'pending';
 }
 
 /** True while this entry must be kept out of default selection, Select All, the creation
- *  preview, and folder creation — i.e. it needs confirmation and has not been confirmed yet
- *  (still pending, or explicitly declined). Never true for an entry without
- *  `needsConfirmation` at all (an explicit AQ, or any ordinary Q/M/Z/MZ/O type). */
+ *  preview, and folder creation for AQ reasons specifically (see _qprIsGated for the combined
+ *  gate, which also folds in the independent On-Chance occurrence check). A GROUPED entry
+ *  that has been explicitly DECLINED is never gated — its base code is fully eligible; only a
+ *  STANDALONE decline stays gated (permanently excluded for this review). Never true for an
+ *  entry without `needsAqConfirmation` at all. */
 function _qprIsAqGated(section, entry) {
-  return !!entry.needsConfirmation && _qprAqStateFor(section.id, entry.sourceMarker) !== 'confirmed';
+  if (!entry.needsAqConfirmation) return false;
+  const state = _qprAqStateFor(section.id, _qprEntryKey(entry));
+  if (state === 'confirmed') return false;
+  if (state === 'declined') return !entry.isGroupedAq;
+  return true; // pending
 }
 
-function _qprSetAqDecision(sectionId, marker, decision) {
+function _qprSetAqDecision(sectionId, entryKey, decision) {
   const bucket = _qprAqDecisions.get(sectionId) || new Map();
-  bucket.set(marker, decision);
+  bucket.set(entryKey, decision);
   _qprAqDecisions.set(sectionId, bucket);
+}
+
+/** The effective folder code for an entry's AQ state alone (before any manual seq/type
+ *  correction is layered on top — see _qprEffective, which calls this) — the confirmed/
+ *  pending/standalone-declined candidate (`entry.folderName`) for every case except a
+ *  GROUPED decline, which uses the visit's own base code instead. */
+function _qprAqEffectiveCode(section, entry) {
+  if (entry.needsAqConfirmation && entry.isGroupedAq && _qprAqStateFor(section.id, _qprEntryKey(entry)) === 'declined') {
+    return entry.declinedFolderName;
+  }
+  return entry.folderName;
+}
+
+// ── "Ask whether each On Chance visit took place" review — independent of (never decided by)
+// the AQ review above. Keyed per entry, exactly like AQ. ───────────────────────────────────
+
+function _qprOcStateFor(sectionId, entryKey) {
+  return _qprOcDecisions.get(sectionId)?.get(entryKey) || 'pending';
+}
+
+/** True while this entry is On-Chance and has not been confirmed as having taken place — a
+ *  SKIPPED visit is just as gated as a still-PENDING one (both exclude it from selection/
+ *  Select All/creation), but see _qprRenderEntryTable for how they're told apart visually. */
+function _qprIsOcGated(section, entry) {
+  if (!entry.onChance) return false;
+  return _qprOcStateFor(section.id, _qprEntryKey(entry)) !== 'took-place';
+}
+
+function _qprSetOcDecision(sectionId, entryKey, decision) {
+  const bucket = _qprOcDecisions.get(sectionId) || new Map();
+  bucket.set(entryKey, decision);
+  _qprOcDecisions.set(sectionId, bucket);
+}
+
+/** The combined selection gate — an entry is eligible for default selection/Select All/
+ *  creation only once BOTH the AQ and On-Chance dimensions (whichever apply to it) are
+ *  resolved in its favor. Mirrors this feature's own "keep visit occurrence and Sharaf
+ *  interpretation independent" instruction: a skipped On-Chance visit is excluded regardless
+ *  of its AQ answer, and a declined-but-GROUPED AQ visit is still eligible (under its base
+ *  code) regardless of its On-Chance answer. */
+function _qprIsGated(section, entry) {
+  return _qprIsOcGated(section, entry) || _qprIsAqGated(section, entry);
 }
 
 // ── City suggestion (Phase 5D) — conservative, exact-normalized match only ─────────────────
@@ -10789,6 +10842,7 @@ function _qprOpenReview(parsed) {
   _qprSelections   = new Map();
   _qprCorrections  = new Map();
   _qprAqDecisions  = new Map(); // a new import always starts a fresh A/A1/A2 review — nothing carries over
+  _qprOcDecisions  = new Map(); // ...and likewise for every On-Chance occurrence decision
   _qprWorkspaceCityAtOpen = _qmzEventContext?.component?.city || null;
   _qprSuggestedSectionId  = parsed.fatal ? null : _qprComputeSuggestion(parsed.sections, _qprWorkspaceCityAtOpen);
   // Stage 4 — every new import starts a fresh, clean creation flow: default-checked Enroute,
@@ -10826,8 +10880,9 @@ function _qprSelectDefaultsForSection(sectionId) {
   if (!section) return;
   // A pending or declined A/A1/A2 marker is never part of the default selection — only an
   // explicit operator confirmation (never a side effect of opening/navigating the review)
-  // makes it eligible (see _qprIsAqGated's own comment).
-  _qprSelections.set(sectionId, new Set(section.entries.filter(e => !_qprIsAqGated(section, e)).map(_qprEntryKey)));
+  // makes it eligible — same for a pending/skipped On-Chance occurrence (see _qprIsGated's
+  // own comment for the combined gate).
+  _qprSelections.set(sectionId, new Set(section.entries.filter(e => !_qprIsGated(section, e)).map(_qprEntryKey)));
 }
 
 function _qprCloseReview() {
@@ -10840,6 +10895,7 @@ function _qprCloseReview() {
   _qprSelections = new Map();
   _qprCorrections = new Map();
   _qprAqDecisions = new Map();
+  _qprOcDecisions = new Map();
   _qprWorkspaceCityAtOpen = null;
   _qprEnrouteChecked = true;
   _qprPreviewOpen    = false;
@@ -10983,17 +11039,14 @@ function _qprRenderWarnings() {
       rows.push(`<div class="qpr-warning-row qpr-info-row">${nikahCount} sequence${nikahCount === 1 ? '' : 's'} include Nikah.</div>`);
     }
   }
-  // Excluded rows (a recognized-but-not-created row, or a row this module could not
-  // confidently classify) were previously computed by the parser but never shown anywhere —
-  // silently invisible to the operator even though the data existed. Surfaced here, grouped
-  // by reason so a real anomaly (an ambiguous row that might be lost data, a malformed
-  // number) is never mistaken for one of the routine, already-expected exclusions (an
-  // unrecognized Sharaf value).
+  // "Identify the exact row behind every warning" — one line PER AFFECTED ROW (never a
+  // count-only aggregate by reason) showing the page, the printed code when available, the
+  // original Sharaf text, and the nearest printed Sr on each side — exactly the context a
+  // human reading the source PDF would use, confirmed directly against the real Kandivali
+  // EVENING PDF's own "N-1"/KAN-0096 example (see _qprExcludedRowDetailMessage's own comment).
   if (section && section.excludedRows.length) {
-    const byReason = new Map();
-    for (const r of section.excludedRows) byReason.set(r.reason, (byReason.get(r.reason) || 0) + 1);
-    for (const [reason, count] of byReason) {
-      rows.push(`<div class="qpr-warning-row">⚠ ${_qprEsc(_qprExcludedRowMessage(reason, count))}</div>`);
+    for (const row of section.excludedRows) {
+      rows.push(`<div class="qpr-warning-row">⚠ ${_qprEsc(_qprExcludedRowDetailMessage(row))}</div>`);
     }
   }
   el.innerHTML = rows.join('');
@@ -11010,80 +11063,162 @@ function _qprWarningMessage(w) {
   return w.message || known[w.reason] || 'This PDF has an uncertain or unsupported structure in one area.';
 }
 
-function _qprExcludedRowMessage(reason, count) {
-  const n = count === 1 ? '1 row' : `${count} rows`;
-  const known = {
-    'ambiguous-banner':          `${n} could not be confidently classified and may contain an unrecognized sequence — please check the source PDF.`,
-    'malformed-sequence-number': `${n} had a sequence number this module could not parse.`,
-    'rejected-by-sequence-model': `${n} had a sequence number/type combination that is not a valid QMZ code.`,
-    'unrecognized-sharaf':       `${n} had a Sharaf value that is not a recognized QMZ type (Q/M/Z/MZ/O/AQ).`,
-    'no-sequence-number':        `${n} had a sequence number but no recognized Sharaf type nearby.`,
-    // "N" means Nikah, never "Not Applicable" — these two reasons are genuine edge cases
-    // (no primary Sharaf could be associated with the sequence at all), not the normal,
-    // expected case of a Nikah correctly attached to a numbered sequence (see the separate,
-    // informational — not warning — Nikah count in _qprRenderWarnings).
-    'no-sequence-number-in-group': `${n} had a recognized Sharaf type (Q/M/Z/MZ/O/AQ) but no sequence number could be found for it — please check the source PDF.`,
-    'nikah-without-primary-sharaf': `${n} marked Nikah ("N") with no associated primary Sharaf type (Q/M/Z/MZ/O/AQ) nearby — please review; a Nikah-only row is never turned into its own sequence.`,
+/** "Page 3 · Code KAN-0096 · Sharaf 'N-1' is unrecognized. This line appears between Sr 28
+ *  and Sr 29 and has no separate printed Sr." — the exact wording this feature's own worked
+ *  example asks for, built generically from whatever fields the parser actually supplied for
+ *  THIS row (never invented): page always, code only when the row itself printed one, and
+ *  the nearest Sr on each side only when at least one exists (a row at the very start/end of
+ *  a section may have only one side, or neither). Check for merged Sr cells is already done
+ *  by the parser itself (see qmzProgramPdfParser.js's own AQ/visit-reconstruction comment) —
+ *  a row only ever reaches here once the parser has already failed to associate it with any
+ *  numbered visit, so "has no separate printed Sr" is never asserted ahead of that check. */
+function _qprExcludedRowDetailMessage(row) {
+  const srLabel = (n) => String(n).padStart(2, '0');
+  const parts = [`Page ${row.sourcePage}`];
+  if (row.codeText) parts.push(`Code ${row.codeText}`);
+
+  if (row.reason === 'no-sequence-number' && row.sequenceRaw) {
+    // The orphaned Sr is already known directly (never inferred from neighbors) — no "between
+    // X and Y" phrasing needed, since there is nothing nearby to triangulate.
+    parts.push(`Sr ${row.sequenceRaw} has no recognized Sharaf type nearby.`);
+    return parts.join(' · ');
+  }
+
+  const bodies = {
+    'unrecognized-sharaf':          `Sharaf '${row.sharaf}' is unrecognized.`,
+    'no-sequence-number-in-group':  `Sharaf '${row.sharaf}' has a recognized type but no printed Sr number.`,
+    // "N" means Nikah, never "Not Applicable" — this is the genuine edge case (no primary
+    // Sharaf could be associated with it at all), not the normal, expected case of a Nikah
+    // correctly attached to a numbered sequence (see the separate, informational Nikah count
+    // in _qprRenderWarnings).
+    'nikah-without-primary-sharaf': `Nikah ("N") has no associated primary Sharaf type nearby.`,
+    'malformed-sequence-number':    `Sequence number "${row.sequenceRaw}" could not be parsed.`,
+    'rejected-by-sequence-model':   `The combination "${row.sequenceRaw}${row.sharaf}" is not a valid QMZ code.`,
+    'ambiguous-banner':             `"${row.text}" could not be confidently classified and may contain an unrecognized sequence.`,
   };
-  return known[reason] || `${n} excluded for an unrecognized reason ("${reason}") — please review the source PDF.`;
+  parts.push(bodies[row.reason] || `excluded for an unrecognized reason ("${row.reason}").`);
+
+  const positionPhrase = (row.nearSrBefore != null && row.nearSrAfter != null)
+    ? `This line appears between Sr ${srLabel(row.nearSrBefore)} and Sr ${srLabel(row.nearSrAfter)} and has no separate printed Sr.`
+    : row.nearSrBefore != null
+      ? `This line appears after Sr ${srLabel(row.nearSrBefore)} and has no separate printed Sr.`
+      : row.nearSrAfter != null
+        ? `This line appears before Sr ${srLabel(row.nearSrAfter)} and has no separate printed Sr.`
+        : null;
+  if (positionPhrase) parts[parts.length - 1] = `${parts[parts.length - 1]} ${positionPhrase}`;
+
+  return parts.join(' · ');
 }
 
-// "QMZ A/A1/A2 Operator Confirmation" — one block per distinct source marker in the active
-// section, each naming every affected Sr number, exactly as the fix brief's own worked
-// example asks ("Sequence 07 has Sharaf 'A2'. Does this mean Aqeeqa (AQ)?"). Confirming or
-// declining writes nothing to disk by itself — it only changes which rows below are
-// selectable (see _qprIsAqGated) — and the decision stays scoped to this section of this
-// review; a new import (or even just leaving and re-entering a different PDF) always starts
-// fresh (_qprOpenReview resets _qprAqDecisions).
+/** A visit's own confirmation question text — GROUPED names the primary type and every
+ *  marker it includes ("Sequence 01 is Qadam (Q) and includes A-1 and A-2. Do these markers
+ *  mean Aqeeqa (AQ)?"); STANDALONE names just the marker(s), matching the pre-existing
+ *  worked example exactly ("Sequence 07 has Sharaf 'A-2'. Does this mean Aqeeqa (AQ)?"). */
+function _qprAqQuestionFor(entry) {
+  const sr = String(entry.number).padStart(2, '0') + (entry.suffix || '');
+  const markerList = entry.sourceMarkers.map(m => `'${m}'`).join(' and ');
+  if (entry.isGroupedAq) {
+    return `Sequence ${sr} is ${entry.type} (${entry.letter}) and includes ${entry.sourceMarkers.join(' and ')}. Do these markers mean Aqeeqa (AQ)?`;
+  }
+  const plural = entry.sourceMarkers.length > 1;
+  return `Sequence ${sr} has Sharaf ${markerList}. Does ${plural ? 'these mean' : 'this mean'} Aqeeqa (AQ)?`;
+}
+
+/** "Sequence 18Q is marked 'On Chance'. Did it take place?" — the exact worked-example
+ *  wording, using the visit's own EFFECTIVE (AQ-aware) code so the question always reflects
+ *  what the operator would actually be creating. */
+function _qprOcQuestionFor(section, entry) {
+  const code = _qprAqEffectiveCode(section, entry);
+  return `Sequence ${code} is marked 'On Chance'. Did it take place?`;
+}
+
+// "QMZ Included Aqeeqa" / "Ask whether each On Chance visit took place" — one block per
+// entry that needs EITHER (or both) kind of confirmation, in source-PDF order. Confirming,
+// declining, or resolving an occurrence writes nothing to disk by itself — it only changes
+// which rows below are selectable (see _qprIsGated) — and every decision stays scoped to
+// this section of this review; a new import (or even just leaving and re-entering the same
+// PDF) always starts fresh (_qprOpenReview resets both decision maps).
 function _qprRenderAqConfirmations() {
   const el = document.getElementById('qprAqConfirmations');
   if (!el) return;
   const section = _qprActiveSection();
   if (!section) { el.innerHTML = ''; return; }
 
-  const groups = _qprAqGroupsForSection(section);
-  if (!groups.length) { el.innerHTML = ''; return; }
+  const needsAny = section.entries.filter(e => e.needsAqConfirmation || e.onChance);
+  if (!needsAny.length) { el.innerHTML = ''; return; }
 
-  el.innerHTML = groups.map(({ marker, entries }) => {
-    const state = _qprAqStateFor(section.id, marker);
-    const srList = entries.map(e => String(e.number).padStart(2, '0') + (e.suffix || '')).join(', ');
-    const plural = entries.length > 1;
-    const question = `Sequence${plural ? 's' : ''} ${srList} ${plural ? 'have' : 'has'} Sharaf '${_qprEsc(marker)}'. Does this mean Aqeeqa (AQ)?`;
-    const statusHtml = state === 'confirmed'
-      ? `<span class="qpr-aq-status confirmed">Confirmed — Aqeeqa (AQ)</span>`
-      : state === 'declined'
-        ? `<span class="qpr-aq-status declined">Declined — not eligible for creation</span>`
-        : `<span class="qpr-aq-status pending">Awaiting confirmation</span>`;
-    return `
-      <div class="qpr-aq-group" data-marker="${_qprEsc(marker)}">
-        <div class="qpr-aq-question">${question}</div>
+  el.innerHTML = needsAny.map((entry) => {
+    const key = _qprEntryKey(entry);
+    const blocks = [];
+    if (entry.needsAqConfirmation) {
+      const state = _qprAqStateFor(section.id, key);
+      const statusHtml = state === 'confirmed'
+        ? `<span class="qpr-aq-status confirmed">Confirmed — Aqeeqa (AQ)</span>`
+        : state === 'declined'
+          ? (entry.isGroupedAq
+            ? `<span class="qpr-aq-status confirmed">Declined — ${_qprEsc(entry.declinedFolderName)} stays eligible</span>`
+            : `<span class="qpr-aq-status declined">Declined — not eligible for creation</span>`)
+          : `<span class="qpr-aq-status pending">Awaiting confirmation</span>`;
+      blocks.push(`
+        <div class="qpr-aq-question">${_qprEsc(_qprAqQuestionFor(entry))}</div>
         <div class="qpr-aq-controls">
-          <button class="qmz-action-btn qpr-aq-confirm-btn" data-marker="${_qprEsc(marker)}" data-decision="confirmed">Yes — Aqeeqa (AQ)</button>
-          <button class="qmz-action-btn qpr-aq-decline-btn" data-marker="${_qprEsc(marker)}" data-decision="declined">No</button>
+          <button class="qmz-action-btn qpr-aq-confirm-btn" data-key="${_qprEsc(key)}" data-decision="confirmed">Yes — Aqeeqa (AQ)</button>
+          <button class="qmz-action-btn qpr-aq-decline-btn" data-key="${_qprEsc(key)}" data-decision="declined">No</button>
           ${statusHtml}
-        </div>
-      </div>`;
+        </div>`);
+    }
+    if (entry.onChance) {
+      const ocState = _qprOcStateFor(section.id, key);
+      const ocStatusHtml = ocState === 'took-place'
+        ? `<span class="qpr-aq-status confirmed">Took place</span>`
+        : ocState === 'skipped'
+          ? `<span class="qpr-aq-status declined">Skipped — not eligible for creation</span>`
+          : `<span class="qpr-aq-status pending">Awaiting occurrence confirmation</span>`;
+      blocks.push(`
+        <div class="qpr-aq-question">${_qprEsc(_qprOcQuestionFor(section, entry))}</div>
+        <div class="qpr-aq-controls">
+          <button class="qmz-action-btn qpr-oc-confirm-btn" data-key="${_qprEsc(key)}" data-decision="took-place">Yes, it took place</button>
+          <button class="qmz-action-btn qpr-oc-decline-btn" data-key="${_qprEsc(key)}" data-decision="skipped">No, skip it</button>
+          ${ocStatusHtml}
+        </div>`);
+    }
+    return `<div class="qpr-aq-group" data-key="${_qprEsc(key)}">${blocks.join('')}</div>`;
   }).join('');
 }
 
+/** A row just leaving the gated state is never auto-selected (and one just entering it is
+ *  always force-deselected) — selection after a decision stays an explicit, individual
+ *  operator action on each row, same as every other entry (see _qprIsGated's own comment). */
+function _qprDeselectIfGated(section, entry) {
+  const selected = _qprSelections.get(section.id) || new Set();
+  if (_qprIsGated(section, entry)) selected.delete(_qprEntryKey(entry));
+  _qprSelections.set(section.id, selected);
+}
+
 function _qprHandleAqConfirmationClick(e) {
-  const btn = e.target.closest('.qpr-aq-confirm-btn, .qpr-aq-decline-btn');
-  if (!btn) return;
   const section = _qprActiveSection();
   if (!section) return;
-  const marker = btn.dataset.marker;
-  const decision = btn.dataset.decision; // 'confirmed' | 'declined'
-  _qprSetAqDecision(section.id, marker, decision);
-  // A row just leaving the gated state is never auto-selected (and one just entering it is
-  // always force-deselected) — selection after confirmation stays an explicit, individual
-  // operator action on each row, same as every other entry (see _qprIsAqGated's own comment).
-  const selected = _qprSelections.get(section.id) || new Set();
-  for (const entry of section.entries) {
-    if (entry.sourceMarker !== marker) continue;
-    if (_qprIsAqGated(section, entry)) selected.delete(_qprEntryKey(entry));
+
+  const aqBtn = e.target.closest('.qpr-aq-confirm-btn, .qpr-aq-decline-btn');
+  if (aqBtn) {
+    const key = aqBtn.dataset.key;
+    const entry = section.entries.find(x => _qprEntryKey(x) === key);
+    if (!entry) return;
+    _qprSetAqDecision(section.id, key, aqBtn.dataset.decision);
+    _qprDeselectIfGated(section, entry);
+    _qprRender();
+    return;
   }
-  _qprSelections.set(section.id, selected);
-  _qprRender();
+
+  const ocBtn = e.target.closest('.qpr-oc-confirm-btn, .qpr-oc-decline-btn');
+  if (ocBtn) {
+    const key = ocBtn.dataset.key;
+    const entry = section.entries.find(x => _qprEntryKey(x) === key);
+    if (!entry) return;
+    _qprSetOcDecision(section.id, key, ocBtn.dataset.decision);
+    _qprDeselectIfGated(section, entry);
+    _qprRender();
+  }
 }
 
 function _qprRenderEntryTable() {
@@ -11110,20 +11245,29 @@ function _qprRenderEntryTable() {
     const key = _qprEntryKey(entry);
     const eff = _qprEffective(section, entry);
     const isDuplicate = !eff.invalid && eff.code && (duplicateCounts.get(eff.code) || 0) > 1;
-    // A pending or declined A/A1/A2 marker is never selectable — same unconditional "never
-    // trust eff.invalid alone" discipline this row already applies, just for the new gate.
-    const gated = _qprIsAqGated(section, entry);
+    // A pending/declined AQ marker or a pending/skipped On-Chance occurrence is never
+    // selectable — same unconditional "never trust eff.invalid alone" discipline this row
+    // already applies, just for the new combined gate (see _qprIsGated's own comment).
+    const gated = _qprIsGated(section, entry);
     const checked = selected.has(key) && !eff.invalid && !gated;
-    const aqDeclined = !!entry.needsConfirmation && _qprAqStateFor(section.id, entry.sourceMarker) === 'declined';
+    const aqState = entry.needsAqConfirmation ? _qprAqStateFor(section.id, key) : null;
+    const ocState = entry.onChance ? _qprOcStateFor(section.id, key) : null;
+    // A GROUPED decline is never "Declined" in the row's own status pill — its base code is
+    // fully eligible (see _qprIsAqGated's own comment) — only a STANDALONE decline, or a
+    // skipped On-Chance occurrence, permanently excludes the row for this review.
+    const standaloneAqDeclined = aqState === 'declined' && !entry.isGroupedAq;
+    const ocSkipped = ocState === 'skipped';
     const statusHtml = eff.invalid
       ? `<span class="qpr-status-pill invalid" title="${_qprEsc(eff.error || 'Invalid')}">Invalid</span>`
-      : aqDeclined
-        ? `<span class="qpr-status-pill declined" title="Declined — not eligible for creation">Declined</span>`
-        : gated
-          ? `<span class="qpr-status-pill pending" title="Awaiting Aqeeqa (AQ) confirmation above">Needs Confirmation</span>`
-          : isDuplicate
-            ? `<span class="qpr-status-pill duplicate" title="Duplicate folder name within this section">Duplicate</span>`
-            : `<span class="qpr-status-pill valid">Valid</span>`;
+      : ocSkipped
+        ? `<span class="qpr-status-pill declined" title="On-Chance visit skipped — not eligible for creation">Skipped</span>`
+        : standaloneAqDeclined
+          ? `<span class="qpr-status-pill declined" title="Declined — not eligible for creation">Declined</span>`
+          : gated
+            ? `<span class="qpr-status-pill pending" title="Awaiting confirmation above">${entry.onChance && ocState !== 'took-place' ? 'Needs Occurrence' : 'Needs Confirmation'}</span>`
+            : isDuplicate
+              ? `<span class="qpr-status-pill duplicate" title="Duplicate folder name within this section">Duplicate</span>`
+              : `<span class="qpr-status-pill valid">Valid</span>`;
     // Nikah is additional information about this sequence, never part of its folder code
     // (the primary Sharaf alone always determines that) and never its own column — a
     // compact text-only indicator inside the already-flexible folder-name cell, per the fix
@@ -11132,13 +11276,14 @@ function _qprRenderEntryTable() {
     // `hasNikah`/`nikahCount`, set once at parse time) is never replaced by a correction —
     // only the overlaid `eff` values change — so there is nothing extra to wire up here.
     const nikahHtml = entry.hasNikah ? ` <span class="qpr-nikah-badge" title="Nikah will also take place during this sequence">Nikah</span>` : '';
-    // Preserves the EXACT source marker text ("A-1", "A2", bare "A", …) in Review Sequences,
-    // even after confirmation — the operator can always see which printed value this AQ came
-    // from, never just the resolved AQ code alone.
-    const aqMarkerHtml = entry.needsConfirmation ? ` <span class="qpr-aq-marker-badge" title="Source Sharaf value in the PDF">Sharaf: ${_qprEsc(entry.sourceMarker)}</span>` : '';
+    // Preserves the EXACT source marker text(s) ("A-1", "A2", bare "A", …) in Review
+    // Sequences, even after confirmation — the operator can always see which printed value(s)
+    // this AQ came from, never just the resolved AQ code alone.
+    const aqMarkerHtml = entry.needsAqConfirmation ? ` <span class="qpr-aq-marker-badge" title="Source Sharaf value(s) in the PDF">Sharaf: ${_qprEsc(entry.sourceMarkers.join(', '))}</span>` : '';
+    const ocHtml = entry.onChance ? ` <span class="qpr-aq-marker-badge" title="Marked On Chance in the PDF">On Chance</span>` : '';
     const folderHtml = eff.invalid
       ? `<span class="qpr-folder-name">—</span>`
-      : `<span class="qpr-folder-name">${eff.edited ? `<span class="orig">${_qprEsc(entry.folderName)}</span>` : ''}${_qprEsc(eff.code)}${nikahHtml}${aqMarkerHtml}</span>`;
+      : `<span class="qpr-folder-name">${eff.edited ? `<span class="orig">${_qprEsc(entry.folderName)}</span>` : ''}${_qprEsc(eff.code)}${nikahHtml}${aqMarkerHtml}${ocHtml}</span>`;
     return `
       <div class="qpr-entry-row${eff.invalid ? ' invalid' : ''}${gated ? ' aq-gated' : ''}" data-key="${_qprEsc(key)}">
         <input type="checkbox" class="qpr-entry-check" data-key="${_qprEsc(key)}" ${checked ? 'checked' : ''} ${(eff.invalid || gated) ? 'disabled' : ''} aria-label="Select ${_qprEsc(eff.code || entry.folderName)}">
@@ -11155,10 +11300,10 @@ function _qprRenderEntryTable() {
   }).join('');
   listEl.innerHTML = rows;
 
-  const eligibleCount = section.entries.filter(e => !_qprEffective(section, e).invalid && !_qprIsAqGated(section, e)).length;
+  const eligibleCount = section.entries.filter(e => !_qprEffective(section, e).invalid && !_qprIsGated(section, e)).length;
   const selectedCount = [...selected].filter(k => {
     const entry = section.entries.find(e => _qprEntryKey(e) === k);
-    return entry && !_qprEffective(section, entry).invalid && !_qprIsAqGated(section, entry);
+    return entry && !_qprEffective(section, entry).invalid && !_qprIsGated(section, entry);
   }).length;
   if (selCountEl) selCountEl.textContent = `Selected: ${selectedCount} of ${eligibleCount}`;
 }
@@ -11222,7 +11367,7 @@ function _qprSelectAll() {
   if (!section) return;
   const set = new Set();
   for (const entry of section.entries) {
-    if (!_qprEffective(section, entry).invalid && !_qprIsAqGated(section, entry)) set.add(_qprEntryKey(entry));
+    if (!_qprEffective(section, entry).invalid && !_qprIsGated(section, entry)) set.add(_qprEntryKey(entry));
   }
   _qprSelections.set(section.id, set);
   _qprRenderEntryTable();
@@ -11276,8 +11421,14 @@ function _qprSelectedCreatableEntries() {
     if (!selected.has(key)) continue;
     const eff = _qprEffective(section, entry);
     if (eff.invalid) continue; // defensive — should already be unselected, never trust that alone
-    if (_qprIsAqGated(section, entry)) continue; // same defense-in-depth for a pending/declined A/A1/A2 marker
-    out.push({ number: eff.number, letter: eff.letter, suffix: eff.suffix, code: eff.code, hasNikah: !!entry.hasNikah });
+    if (_qprIsGated(section, entry)) continue; // same defense-in-depth for a pending/declined AQ marker or a pending/skipped On-Chance occurrence
+    // Derived straight from the effective code string itself (never from entry.isGroupedAq
+    // alone) so a manual seq/type correction on an AQ-confirmed row is still represented
+    // correctly either way — "-AQ" is never possible on an explicit AQ entry (eff.letter
+    // itself would be 'AQ', which qmzService.js's own formatCode/parseCode already refuse to
+    // combine with it).
+    const aqeeqaIncluded = eff.letter !== 'AQ' && /-AQ$/.test(eff.code || '');
+    out.push({ number: eff.number, letter: eff.letter, suffix: eff.suffix, code: eff.code, hasNikah: !!entry.hasNikah, aqeeqaIncluded });
   }
   return out;
 }
@@ -11302,6 +11453,17 @@ function _qprBuildPreview() {
   for (const e of entries) {
     if (codeCounts.get(e.code) > 1) {
       if (!seen.has(e.code)) { blocked.push({ code: e.code, reason: 'duplicate selection' }); seen.add(e.code); }
+      continue;
+    }
+    // "QMZ Included Aqeeqa" re-import conflict — surfaced HERE, in the preview, rather than
+    // only discovered at actual creation time, so the operator sees it before confirming at
+    // all. The sibling check mirrors createSequence()'s own authoritative one exactly (same
+    // "-AQ" suffix semantics) — never a silent double-create, and never an automatic rename
+    // of a folder that may already contain photographs (per this feature's own instruction).
+    const siblingCode = /-AQ$/.test(e.code) ? e.code.slice(0, -3) : (e.letter !== 'AQ' ? `${e.code}-AQ` : null);
+    const siblingExists = siblingCode && (_qmzData?.sequences || []).some(s => s.code === siblingCode);
+    if (siblingExists) {
+      blocked.push({ code: e.code, reason: `${siblingCode} already exists for this visit — would create a second, separate folder` });
       continue;
     }
     // _qmzData is the ALREADY-open workspace's own live scan — reused here rather than a fresh
@@ -11427,7 +11589,7 @@ async function _qprConfirmCreate() {
   try {
     resp = await window.api.qmzCreateReviewedSequences({
       qmzRoot: _qmzRoot, // read fresh at call time, not captured when the PDF was imported
-      entries: entries.map(e => ({ number: e.number, letter: e.letter, suffix: e.suffix, hasNikah: !!e.hasNikah })),
+      entries: entries.map(e => ({ number: e.number, letter: e.letter, suffix: e.suffix, hasNikah: !!e.hasNikah, aqeeqaIncluded: !!e.aqeeqaIncluded })),
       includeEnroute: _qprEnrouteChecked,
     });
   } catch (err) {

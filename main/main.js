@@ -6202,8 +6202,8 @@ ipcMain.handle('qmz:bulkCreate', async (_e, { qmzRoot, items }) => {
 // qmzRoot, no filesystem access) for the PDF-review correction fields, so the renderer never
 // re-implements qmzService.js's own sequence-code rules. See that function's own comment:
 // createSequence() itself calls this first, so this is the exact same authoritative check.
-ipcMain.handle('qmz:validateSequenceInput', async (_e, { number, letter, suffix }) => {
-  return qmzService.validateSequenceInput(number, letter, suffix);
+ipcMain.handle('qmz:validateSequenceInput', async (_e, { number, letter, suffix, aqeeqaIncluded }) => {
+  return qmzService.validateSequenceInput(number, letter, suffix, aqeeqaIncluded);
 });
 
 // PDF-Assisted QMZ Workspace Folder Generation, Stage 3 — one controlled operation that opens
