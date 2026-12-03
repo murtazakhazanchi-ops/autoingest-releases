@@ -7360,10 +7360,30 @@
   .qpr-status-pill.valid      { background: var(--green-dim, rgba(52,199,89,0.12)); color: var(--green); }
   .qpr-status-pill.invalid    { background: var(--red-dim, rgba(255,59,48,0.12)); color: var(--red); }
   .qpr-status-pill.duplicate  { background: var(--yellow-dim, rgba(255,204,0,0.12)); color: var(--yellow); }
+  .qpr-status-pill.pending    { background: var(--blue-dim); color: var(--blue); }
+  .qpr-status-pill.declined   { background: var(--red-dim, rgba(255,59,48,0.12)); color: var(--red); }
   .qpr-nikah-badge {
     display: inline-block; font-size: 0.64rem; font-weight: 700; border-radius: 6px; padding: 1px 6px;
     background: var(--blue-dim); color: var(--blue); vertical-align: middle;
   }
+  .qpr-aq-marker-badge {
+    display: inline-block; font-size: 0.64rem; font-weight: 600; border-radius: 6px; padding: 1px 6px;
+    background: var(--border-subtle); color: var(--subtext); vertical-align: middle;
+  }
+  .qpr-entry-row.aq-gated { opacity: 0.85; }
+  /* "QMZ A/A1/A2 Operator Confirmation" — one block per distinct source marker, shown above
+     the entry table for the active section only (see _qprRenderAqConfirmations). */
+  .qpr-aq-confirmations { display: flex; flex-direction: column; gap: 6px; }
+  .qpr-aq-group {
+    border: 1px solid var(--border-subtle); border-radius: 10px; padding: 8px 12px;
+    background: var(--blue-dim); display: flex; flex-direction: column; gap: 6px;
+  }
+  .qpr-aq-question { font-size: 0.8rem; color: var(--text); }
+  .qpr-aq-controls { display: flex; align-items: center; gap: 8px; }
+  .qpr-aq-status { font-size: 0.68rem; font-weight: 700; border-radius: 6px; padding: 2px 7px; margin-left: auto; }
+  .qpr-aq-status.pending   { background: var(--yellow-dim, rgba(255,204,0,0.12)); color: var(--yellow); }
+  .qpr-aq-status.confirmed { background: var(--green-dim, rgba(52,199,89,0.12)); color: var(--green); }
+  .qpr-aq-status.declined  { background: var(--red-dim, rgba(255,59,48,0.12)); color: var(--red); }
   .qpr-empty-state { padding: 24px 12px; font-size: 0.8rem; color: var(--subtext); text-align: center; line-height: 1.7; }
   .qpr-actions {
     display: flex; align-items: center; gap: 10px; padding: 14px 20px; flex-shrink: 0;
@@ -9236,6 +9256,12 @@
 
         <!-- Document/section-level warnings -->
         <div id="qprWarnings" class="qpr-warnings"></div>
+
+        <!-- "QMZ A/A1/A2 Operator Confirmation" — one Yes/No decision per distinct A/A1/A2
+             source marker, covering every Sr number that printed it in this section. Never
+             shown for an explicit "AQ" already printed in the PDF (that needs no confirmation
+             at all — see qmzProgramPdfParser.js's own AQ_CONFIRM_MARKER_RE comment). -->
+        <div id="qprAqConfirmations" class="qpr-aq-confirmations"></div>
 
         <!-- E. Sequence review table -->
         <div class="qpr-table-toolbar">

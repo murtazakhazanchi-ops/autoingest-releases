@@ -379,6 +379,12 @@ let _qprSuggestedSectionId = null; // the one confidently city-matched section, 
 // Per-section, keyed by section.id — switching sections never merges or clears these.
 let _qprSelections   = new Map(); // sectionId -> Set<entryKey>  ("p{page}:r{row}")
 let _qprCorrections  = new Map(); // sectionId -> Map<entryKey, {number, letter, suffix, code, error}>
+// "QMZ A/A1/A2 Operator Confirmation" — keyed by the exact SOURCE MARKER text (e.g. "A-1"),
+// never by entry, because the fix brief's own worked example asks for ONE confirmation that
+// covers every Sr number printed with that same marker in this section, with each affected
+// row still individually selectable/deselectable afterward (see _qprAqGroupsForSection and
+// _qprIsAqGated below). sectionId -> Map<sourceMarker, 'confirmed'|'declined'>.
+let _qprAqDecisions  = new Map();
 let _qprWorkspaceCityAtOpen = null; // _qmzEventContext.component.city, captured at import time
 // Stage 4 ("PDF-Assisted QMZ Workspace Folder Generation") — the Enroute checkbox is
 // deliberately GLOBAL, not per-section: Phase 6's own instruction is explicit that it
@@ -10707,6 +10713,43 @@ function _qprEffectiveDuplicates(section) {
   return counts;
 }
 
+// ── A/A1/A2 Aqeeqa-confirmation review (never applies to an explicit "AQ" already printed in
+// the PDF — that keeps behaving exactly as any other recognized type, see
+// qmzProgramPdfParser.js's own AQ_CONFIRM_MARKER_RE comment) ────────────────────────────────
+
+/** Every section's A/A1/A2-marked entries, grouped by their exact source marker text — ONE
+ *  confirmation question covers every Sr number sharing that same marker (the fix brief's own
+ *  worked example), and each affected row is still selected/deselected individually once
+ *  confirmed. Preserves first-occurrence (source PDF) order, both across groups and within. */
+function _qprAqGroupsForSection(section) {
+  const byMarker = new Map();
+  for (const entry of section.entries) {
+    if (!entry.needsConfirmation) continue;
+    const list = byMarker.get(entry.sourceMarker) || [];
+    list.push(entry);
+    byMarker.set(entry.sourceMarker, list);
+  }
+  return [...byMarker.entries()].map(([marker, entries]) => ({ marker, entries }));
+}
+
+function _qprAqStateFor(sectionId, marker) {
+  return _qprAqDecisions.get(sectionId)?.get(marker) || 'pending';
+}
+
+/** True while this entry must be kept out of default selection, Select All, the creation
+ *  preview, and folder creation — i.e. it needs confirmation and has not been confirmed yet
+ *  (still pending, or explicitly declined). Never true for an entry without
+ *  `needsConfirmation` at all (an explicit AQ, or any ordinary Q/M/Z/MZ/O type). */
+function _qprIsAqGated(section, entry) {
+  return !!entry.needsConfirmation && _qprAqStateFor(section.id, entry.sourceMarker) !== 'confirmed';
+}
+
+function _qprSetAqDecision(sectionId, marker, decision) {
+  const bucket = _qprAqDecisions.get(sectionId) || new Map();
+  bucket.set(marker, decision);
+  _qprAqDecisions.set(sectionId, bucket);
+}
+
 // ── City suggestion (Phase 5D) — conservative, exact-normalized match only ─────────────────
 function _qprComputeSuggestion(sections, workspaceCity) {
   if (!workspaceCity) return null;
@@ -10745,6 +10788,7 @@ function _qprOpenReview(parsed) {
   _qprParsed       = parsed;
   _qprSelections   = new Map();
   _qprCorrections  = new Map();
+  _qprAqDecisions  = new Map(); // a new import always starts a fresh A/A1/A2 review — nothing carries over
   _qprWorkspaceCityAtOpen = _qmzEventContext?.component?.city || null;
   _qprSuggestedSectionId  = parsed.fatal ? null : _qprComputeSuggestion(parsed.sections, _qprWorkspaceCityAtOpen);
   // Stage 4 — every new import starts a fresh, clean creation flow: default-checked Enroute,
@@ -10780,7 +10824,10 @@ function _qprOpenReview(parsed) {
 function _qprSelectDefaultsForSection(sectionId) {
   const section = _qprParsed.sections.find(s => s.id === sectionId);
   if (!section) return;
-  _qprSelections.set(sectionId, new Set(section.entries.map(_qprEntryKey)));
+  // A pending or declined A/A1/A2 marker is never part of the default selection — only an
+  // explicit operator confirmation (never a side effect of opening/navigating the review)
+  // makes it eligible (see _qprIsAqGated's own comment).
+  _qprSelections.set(sectionId, new Set(section.entries.filter(e => !_qprIsAqGated(section, e)).map(_qprEntryKey)));
 }
 
 function _qprCloseReview() {
@@ -10792,6 +10839,7 @@ function _qprCloseReview() {
   _qprSuggestedSectionId = null;
   _qprSelections = new Map();
   _qprCorrections = new Map();
+  _qprAqDecisions = new Map();
   _qprWorkspaceCityAtOpen = null;
   _qprEnrouteChecked = true;
   _qprPreviewOpen    = false;
@@ -10825,6 +10873,7 @@ function _qprRender() {
   _qprRenderWorkspaceBanner();
   _qprRenderSectionSelector();
   _qprRenderWarnings();
+  _qprRenderAqConfirmations();
   _qprRenderEntryTable();
   _qprRenderEnrouteSection();
   _qprUpdateCreateButtonState();
@@ -10979,6 +11028,64 @@ function _qprExcludedRowMessage(reason, count) {
   return known[reason] || `${n} excluded for an unrecognized reason ("${reason}") — please review the source PDF.`;
 }
 
+// "QMZ A/A1/A2 Operator Confirmation" — one block per distinct source marker in the active
+// section, each naming every affected Sr number, exactly as the fix brief's own worked
+// example asks ("Sequence 07 has Sharaf 'A2'. Does this mean Aqeeqa (AQ)?"). Confirming or
+// declining writes nothing to disk by itself — it only changes which rows below are
+// selectable (see _qprIsAqGated) — and the decision stays scoped to this section of this
+// review; a new import (or even just leaving and re-entering a different PDF) always starts
+// fresh (_qprOpenReview resets _qprAqDecisions).
+function _qprRenderAqConfirmations() {
+  const el = document.getElementById('qprAqConfirmations');
+  if (!el) return;
+  const section = _qprActiveSection();
+  if (!section) { el.innerHTML = ''; return; }
+
+  const groups = _qprAqGroupsForSection(section);
+  if (!groups.length) { el.innerHTML = ''; return; }
+
+  el.innerHTML = groups.map(({ marker, entries }) => {
+    const state = _qprAqStateFor(section.id, marker);
+    const srList = entries.map(e => String(e.number).padStart(2, '0') + (e.suffix || '')).join(', ');
+    const plural = entries.length > 1;
+    const question = `Sequence${plural ? 's' : ''} ${srList} ${plural ? 'have' : 'has'} Sharaf '${_qprEsc(marker)}'. Does this mean Aqeeqa (AQ)?`;
+    const statusHtml = state === 'confirmed'
+      ? `<span class="qpr-aq-status confirmed">Confirmed — Aqeeqa (AQ)</span>`
+      : state === 'declined'
+        ? `<span class="qpr-aq-status declined">Declined — not eligible for creation</span>`
+        : `<span class="qpr-aq-status pending">Awaiting confirmation</span>`;
+    return `
+      <div class="qpr-aq-group" data-marker="${_qprEsc(marker)}">
+        <div class="qpr-aq-question">${question}</div>
+        <div class="qpr-aq-controls">
+          <button class="qmz-action-btn qpr-aq-confirm-btn" data-marker="${_qprEsc(marker)}" data-decision="confirmed">Yes — Aqeeqa (AQ)</button>
+          <button class="qmz-action-btn qpr-aq-decline-btn" data-marker="${_qprEsc(marker)}" data-decision="declined">No</button>
+          ${statusHtml}
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function _qprHandleAqConfirmationClick(e) {
+  const btn = e.target.closest('.qpr-aq-confirm-btn, .qpr-aq-decline-btn');
+  if (!btn) return;
+  const section = _qprActiveSection();
+  if (!section) return;
+  const marker = btn.dataset.marker;
+  const decision = btn.dataset.decision; // 'confirmed' | 'declined'
+  _qprSetAqDecision(section.id, marker, decision);
+  // A row just leaving the gated state is never auto-selected (and one just entering it is
+  // always force-deselected) — selection after confirmation stays an explicit, individual
+  // operator action on each row, same as every other entry (see _qprIsAqGated's own comment).
+  const selected = _qprSelections.get(section.id) || new Set();
+  for (const entry of section.entries) {
+    if (entry.sourceMarker !== marker) continue;
+    if (_qprIsAqGated(section, entry)) selected.delete(_qprEntryKey(entry));
+  }
+  _qprSelections.set(section.id, selected);
+  _qprRender();
+}
+
 function _qprRenderEntryTable() {
   const listEl = document.getElementById('qprEntryList');
   const selCountEl = document.getElementById('qprSelCount');
@@ -11003,12 +11110,20 @@ function _qprRenderEntryTable() {
     const key = _qprEntryKey(entry);
     const eff = _qprEffective(section, entry);
     const isDuplicate = !eff.invalid && eff.code && (duplicateCounts.get(eff.code) || 0) > 1;
-    const checked = selected.has(key) && !eff.invalid;
+    // A pending or declined A/A1/A2 marker is never selectable — same unconditional "never
+    // trust eff.invalid alone" discipline this row already applies, just for the new gate.
+    const gated = _qprIsAqGated(section, entry);
+    const checked = selected.has(key) && !eff.invalid && !gated;
+    const aqDeclined = !!entry.needsConfirmation && _qprAqStateFor(section.id, entry.sourceMarker) === 'declined';
     const statusHtml = eff.invalid
       ? `<span class="qpr-status-pill invalid" title="${_qprEsc(eff.error || 'Invalid')}">Invalid</span>`
-      : isDuplicate
-        ? `<span class="qpr-status-pill duplicate" title="Duplicate folder name within this section">Duplicate</span>`
-        : `<span class="qpr-status-pill valid">Valid</span>`;
+      : aqDeclined
+        ? `<span class="qpr-status-pill declined" title="Declined — not eligible for creation">Declined</span>`
+        : gated
+          ? `<span class="qpr-status-pill pending" title="Awaiting Aqeeqa (AQ) confirmation above">Needs Confirmation</span>`
+          : isDuplicate
+            ? `<span class="qpr-status-pill duplicate" title="Duplicate folder name within this section">Duplicate</span>`
+            : `<span class="qpr-status-pill valid">Valid</span>`;
     // Nikah is additional information about this sequence, never part of its folder code
     // (the primary Sharaf alone always determines that) and never its own column — a
     // compact text-only indicator inside the already-flexible folder-name cell, per the fix
@@ -11017,12 +11132,16 @@ function _qprRenderEntryTable() {
     // `hasNikah`/`nikahCount`, set once at parse time) is never replaced by a correction —
     // only the overlaid `eff` values change — so there is nothing extra to wire up here.
     const nikahHtml = entry.hasNikah ? ` <span class="qpr-nikah-badge" title="Nikah will also take place during this sequence">Nikah</span>` : '';
+    // Preserves the EXACT source marker text ("A-1", "A2", bare "A", …) in Review Sequences,
+    // even after confirmation — the operator can always see which printed value this AQ came
+    // from, never just the resolved AQ code alone.
+    const aqMarkerHtml = entry.needsConfirmation ? ` <span class="qpr-aq-marker-badge" title="Source Sharaf value in the PDF">Sharaf: ${_qprEsc(entry.sourceMarker)}</span>` : '';
     const folderHtml = eff.invalid
       ? `<span class="qpr-folder-name">—</span>`
-      : `<span class="qpr-folder-name">${eff.edited ? `<span class="orig">${_qprEsc(entry.folderName)}</span>` : ''}${_qprEsc(eff.code)}${nikahHtml}</span>`;
+      : `<span class="qpr-folder-name">${eff.edited ? `<span class="orig">${_qprEsc(entry.folderName)}</span>` : ''}${_qprEsc(eff.code)}${nikahHtml}${aqMarkerHtml}</span>`;
     return `
-      <div class="qpr-entry-row${eff.invalid ? ' invalid' : ''}" data-key="${_qprEsc(key)}">
-        <input type="checkbox" class="qpr-entry-check" data-key="${_qprEsc(key)}" ${checked ? 'checked' : ''} ${eff.invalid ? 'disabled' : ''} aria-label="Select ${_qprEsc(eff.code || entry.folderName)}">
+      <div class="qpr-entry-row${eff.invalid ? ' invalid' : ''}${gated ? ' aq-gated' : ''}" data-key="${_qprEsc(key)}">
+        <input type="checkbox" class="qpr-entry-check" data-key="${_qprEsc(key)}" ${checked ? 'checked' : ''} ${(eff.invalid || gated) ? 'disabled' : ''} aria-label="Select ${_qprEsc(eff.code || entry.folderName)}">
         <input type="text" class="qpr-seq-field${eff.edited ? ' edited' : ''}" data-key="${_qprEsc(key)}" data-field="seq" value="${_qprEsc(eff.suffix ? `${eff.number}${eff.suffix}` : String(eff.number))}" maxlength="4" aria-label="Sequence number">
         <select class="qpr-type-field${eff.edited ? ' edited' : ''}" data-key="${_qprEsc(key)}" data-field="type" aria-label="QMZ type">
           ${/* "QMZ Sequence Enhancements" — O/AQ added alongside Q/M/Z/MZ so a PDF-detected
@@ -11036,10 +11155,10 @@ function _qprRenderEntryTable() {
   }).join('');
   listEl.innerHTML = rows;
 
-  const eligibleCount = section.entries.filter(e => !_qprEffective(section, e).invalid).length;
+  const eligibleCount = section.entries.filter(e => !_qprEffective(section, e).invalid && !_qprIsAqGated(section, e)).length;
   const selectedCount = [...selected].filter(k => {
     const entry = section.entries.find(e => _qprEntryKey(e) === k);
-    return entry && !_qprEffective(section, entry).invalid;
+    return entry && !_qprEffective(section, entry).invalid && !_qprIsAqGated(section, entry);
   }).length;
   if (selCountEl) selCountEl.textContent = `Selected: ${selectedCount} of ${eligibleCount}`;
 }
@@ -11103,7 +11222,7 @@ function _qprSelectAll() {
   if (!section) return;
   const set = new Set();
   for (const entry of section.entries) {
-    if (!_qprEffective(section, entry).invalid) set.add(_qprEntryKey(entry));
+    if (!_qprEffective(section, entry).invalid && !_qprIsAqGated(section, entry)) set.add(_qprEntryKey(entry));
   }
   _qprSelections.set(section.id, set);
   _qprRenderEntryTable();
@@ -11157,6 +11276,7 @@ function _qprSelectedCreatableEntries() {
     if (!selected.has(key)) continue;
     const eff = _qprEffective(section, entry);
     if (eff.invalid) continue; // defensive — should already be unselected, never trust that alone
+    if (_qprIsAqGated(section, entry)) continue; // same defense-in-depth for a pending/declined A/A1/A2 marker
     out.push({ number: eff.number, letter: eff.letter, suffix: eff.suffix, code: eff.code, hasNikah: !!entry.hasNikah });
   }
   return out;
@@ -11533,6 +11653,9 @@ function _qprRenderCreateResults(resp, section) {
   // change, so binding per-row listeners would leak; delegation also means the DOM doesn't
   // need to be re-queried after _qprRenderEntryTable() replaces its innerHTML.
   document.getElementById('qprEntryList')?.addEventListener('change', _qprHandleEntryListChange);
+  // Delegated for the same leak-avoiding reason — the confirmation block is re-rendered on
+  // every decision (and on every section switch).
+  document.getElementById('qprAqConfirmations')?.addEventListener('click', _qprHandleAqConfirmationClick);
 
   // ── QMZ PDF Program Review — Stage 4 listener wiring (validated folder creation) ───────
   document.getElementById('qprEnrouteCheckbox')?.addEventListener('change', (e) => {

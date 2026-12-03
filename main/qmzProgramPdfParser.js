@@ -90,6 +90,16 @@ const SHARAF_TYPES = new Set(['Q', 'M', 'Z', 'MZ', 'O', 'AQ']);
 // sequence already has; it never becomes its own folder and never changes the primary code.
 // See _groupClassifiedRows for how an "N" row is associated with its sequence's primary row.
 const SHARAF_NIKAH = 'N';
+// "A"/"A1"/"A2" (optionally hyphenated — "A-1"/"A-2" — the exact form confirmed directly
+// against the real Gandhinagar reference PDF's own Sharaf column) is a deliberately
+// ambiguous program shorthand some PDFs use instead of printing "AQ" outright. It is never
+// silently treated as Aqeeqa: _normalizeEntry still computes the AQ folder code (so the
+// operator can see exactly what confirming would create) but tags the entry
+// `needsConfirmation` so the renderer's review UI can require an explicit operator decision
+// before the row is selectable/created (see renderer.js's qpr* review code). Scoped to
+// exactly A/A1/A2 per the confirmed product decision — never widened to other letters or
+// higher digits without a new, separately confirmed decision.
+const AQ_CONFIRM_MARKER_RE = /^A(-?[12])?$/;
 
 // Row-clustering tolerance: sub-baseline fragments of one logical PDF row differ by well
 // under 1 unit in both reference documents; distinct rows differ by ~10+ units. A generous
@@ -273,7 +283,7 @@ function _classifyRow(row, cells, layout) {
   const codeText      = layout.codeIndex >= 0 ? (cells[layout.codeIndex] || '').trim() : '';
 
   const hasSeqShape  = SEQUENCE_RAW_RE.test(sequenceRaw);
-  const isPrimaryType = SHARAF_TYPES.has(sharaf);
+  const isPrimaryType = SHARAF_TYPES.has(sharaf) || AQ_CONFIRM_MARKER_RE.test(sharaf);
 
   if (hasSeqShape && isPrimaryType) {
     return { kind: 'data', sequenceRaw, sharaf, addressText, codeText };
@@ -348,15 +358,22 @@ function _classifyRow(row, cells, layout) {
 // is never guessed. A bare 'sequence-only' or 'nikah' row with NO group open at all (Phase 8's
 // "only N, no primary Sharaf") is likewise reported, never silently dropped and never
 // mistaken for an invented primary type.
+// Handles BOTH physical orderings a multi-row sequence can print its number and its primary
+// type in: "type first, number later" (the original, Coimbatore-reference-PDF-derived rule —
+// a vertically-merged Sr cell whose number lands on a later row) AND, symmetrically, "number
+// first, type later" — confirmed directly against the real Kandivali reference PDF's own "On
+// Chance" stops, where the bare Sr number prints on its OWN line, with the Sharaf value only
+// arriving on the NEXT physical row (which also carries the stop's name/address/etc.). Every
+// pending group here therefore has two independent, nullable halves — `sharaf` and
+// `sequenceRaw` — either of which may arrive first; closePending() reports whichever half
+// never arrived, exactly as before, and never guesses the missing one.
 function _groupClassifiedRows(classifiedRows) {
   const resolved = [];
   let pending = null;
 
   function closePending() {
     if (!pending) return;
-    if (!pending.sequenceRaw) {
-      resolved.push({ classified: { kind: 'excluded', reason: 'no-sequence-number-in-group', sharaf: pending.sharaf, sequenceRaw: '' }, sourcePage: pending.sourcePage, sourceRow: pending.sourceRow });
-    } else {
+    if (pending.sequenceRaw && pending.sharaf) {
       resolved.push({
         classified: {
           kind: 'data', sequenceRaw: pending.sequenceRaw, sharaf: pending.sharaf,
@@ -364,13 +381,20 @@ function _groupClassifiedRows(classifiedRows) {
         },
         sourcePage: pending.sourcePage, sourceRow: pending.sourceRow,
       });
+    } else if (pending.sharaf) {
+      resolved.push({ classified: { kind: 'excluded', reason: 'no-sequence-number-in-group', sharaf: pending.sharaf, sequenceRaw: '' }, sourcePage: pending.sourcePage, sourceRow: pending.sourceRow });
+    } else {
+      // The mirror image of the case above: a bare Sr number that opened its own pending
+      // group (see the 'sequence-only' branch below) but never had a type arrive before the
+      // group closed — reported for review exactly like any other orphaned number.
+      resolved.push({ classified: { kind: 'excluded', reason: 'no-sequence-number', sharaf: '', sequenceRaw: pending.sequenceRaw }, sourcePage: pending.sourcePage, sourceRow: pending.sourceRow });
     }
     pending = null;
   }
 
   function openPending(classified, sourcePage, sourceRow) {
     pending = {
-      sharaf: classified.sharaf,
+      sharaf: classified.sharaf || '',
       sequenceRaw: classified.sequenceRaw || '',
       addressText: classified.addressText,
       codeText: classified.codeText,
@@ -389,12 +413,18 @@ function _groupClassifiedRows(classifiedRows) {
       // brand new group even if its type happens to be the same letter (two consecutive real
       // sequences are routinely both e.g. "Z" — confirmed directly: sequences 2 and 3 in the
       // Coimbatore reference PDF are both Z, immediately adjacent, each with its own Nikah).
-      if (pending && !pending.sequenceRaw && pending.sharaf === classified.sharaf) {
+      if (pending && !pending.sequenceRaw && pending.sharaf && pending.sharaf === classified.sharaf) {
         if (classified.addressText && !pending.addressText) pending.addressText = classified.addressText;
         if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
         if (classified.sequenceRaw) pending.sequenceRaw = classified.sequenceRaw;
+      } else if (pending && pending.sequenceRaw && !pending.sharaf && classified.kind === 'sharaf-open') {
+        // NEW — the number-first case: a still-open, numberless-no-more... rather, typeless
+        // group (it already has its Sr number, just not yet a type) receiving its type.
+        if (classified.addressText && !pending.addressText) pending.addressText = classified.addressText;
+        if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
+        pending.sharaf = classified.sharaf;
       } else {
-        closePending(); // a numbered, a differently-typed, or an absent pending group never silently merges
+        closePending(); // a resolved, a differently-typed, or an absent pending group never silently merges
         openPending(classified, sourcePage, sourceRow);
       }
       if (classified.kind === 'data') closePending(); // number + type together — self-contained, closes immediately
@@ -403,11 +433,16 @@ function _groupClassifiedRows(classifiedRows) {
 
     if (classified.kind === 'sequence-only') {
       if (pending && !pending.sequenceRaw) { pending.sequenceRaw = classified.sequenceRaw; continue; }
-      if (!pending) { resolved.push({ classified: { kind: 'excluded', reason: 'no-sequence-number', sharaf: '', sequenceRaw: classified.sequenceRaw }, sourcePage, sourceRow }); continue; }
-      // A pending group that ALREADY has a number getting a second, different lone-number
-      // row is not expected from any evidence seen — kept, not silently dropped, but never
-      // overwrites the first number (first one wins; this one is reported for review).
-      resolved.push({ classified: { kind: 'excluded', reason: 'no-sequence-number', sharaf: '', sequenceRaw: classified.sequenceRaw }, sourcePage, sourceRow });
+      // No type-first group is waiting on a number right now (whatever IS pending, if
+      // anything, already has its own number — e.g. a still-open, fully resolved group
+      // collecting trailing Nikah/address fragments). Rather than discard this bare number
+      // outright, close that unrelated pending and open THIS number as its own new group —
+      // the number-first mirror of the type-first case above — so a type arriving on a LATER
+      // row (the real Kandivali "On Chance" layout) can still complete it. If no type ever
+      // follows, closePending() reports it for review exactly as the old immediate-exclude
+      // behavior did for the truly orphaned case — never silently dropped either way.
+      closePending();
+      openPending(classified, sourcePage, sourceRow);
       continue;
     }
 
@@ -467,7 +502,14 @@ function _normalizeEntry(dataRow, sourcePage, sourceRow) {
   if (!parsedSeq) {
     return { entry: null, warning: { sourcePage, sourceRow, reason: 'malformed-sequence-number', sequenceRaw: dataRow.sequenceRaw, sharaf: dataRow.sharaf } };
   }
-  const folderName = formatCode(parsedSeq.number, dataRow.sharaf, parsedSeq.suffix);
+  // An A/A1/A2 marker (see AQ_CONFIRM_MARKER_RE's own comment) still resolves to the real AQ
+  // folder code here — the digit, if any, belongs to the SOURCE LABEL only, never the
+  // sequence number/suffix — but is never treated as an ordinary, already-decided AQ entry:
+  // `needsConfirmation`/`sourceMarker` below are what keep it out of default
+  // selection/Select All/preview/creation until the operator explicitly confirms it.
+  const aqConfirmMarker = AQ_CONFIRM_MARKER_RE.test(dataRow.sharaf) ? dataRow.sharaf : null;
+  const letterForCode = aqConfirmMarker ? 'AQ' : dataRow.sharaf;
+  const folderName = formatCode(parsedSeq.number, letterForCode, parsedSeq.suffix);
   const reparsed = parseCode(folderName); // round-trip through the real model — the single source of truth for validity
   if (!reparsed) {
     return { entry: null, warning: { sourcePage, sourceRow, reason: 'rejected-by-sequence-model', sequenceRaw: dataRow.sequenceRaw, sharaf: dataRow.sharaf, attemptedFolderName: folderName } };
@@ -489,6 +531,7 @@ function _normalizeEntry(dataRow, sourcePage, sourceRow) {
       // above, via formatCode/parseCode, completely unchanged).
       nikahCount: dataRow.nikahCount || 0,
       hasNikah: !!dataRow.nikahCount,
+      ...(aqConfirmMarker ? { needsConfirmation: true, sourceMarker: aqConfirmMarker } : {}),
       warnings: [],
     },
     warning: null,
@@ -693,32 +736,44 @@ async function parseProgramPdf(input) {
     const rows = await _extractPageRows(page);
     totalTextItems += rows.reduce((n, r) => n + r.items.length, 0);
 
-    const pageLayout = _locateColumns(rows);
-    if (pageLayout && !layout) layout = pageLayout; // first page carrying the header defines the columns for the whole document
-
-    if (!layout) continue; // header not found on this page yet — nothing to classify until it is
-
-    // Classified per this page only, then grouped per this page only — a multi-row sequence
-    // group is never assumed to span a page break (Phase 4: "handle page-boundary
-    // continuation only when supported by reliable evidence"; no such evidence exists in
-    // either reference PDF — every group that opens on a page is also fully resolved,
-    // closed, or flagged for review before that same page ends).
+    // A combined-route PDF can print MORE THAN ONE table on the same page, each with its own
+    // repeated header row at DIFFERENT column X-positions — confirmed directly against the
+    // real Kandivali reference PDF: a "Mumbai departure" table's header precedes a "Kandivali
+    // appointment" table's own header, further down the SAME page, at visibly different X
+    // coordinates for the very same column names (and even a different column SET — the
+    // Kandivali header adds "Bs Incharge 1/2", absent from Mumbai's). The original design
+    // located columns ONCE per page (locking in whichever header was found FIRST for the rest
+    // of the page, and the rest of the document) — every later table's rows, INCLUDING that
+    // later table's own header row, then got bucketed against the wrong X-positions, since a
+    // header word's own X can land closer to an adjacent WRONG column than to its own real
+    // one at the stale positions (verified directly: the real Kandivali header row itself was
+    // misclassified as an "unrecognized Sharaf" data row reading "Sharaf Floor", Floor's own
+    // X having bucketed into Sharaf under the Mumbai table's stale anchors). Re-locating
+    // columns at EVERY header-shaped row fixes this while staying harmless for every
+    // already-supported single-header-per-page/document PDF, including one that repeats its
+    // header on later pages at the SAME positions (Sr/Dhrangadhra-Lakhtar, Coimbatore, and
+    // this real Kandivali PDF's own later pages) — re-detecting an identical layout is a
+    // no-op. A multi-row sequence group is still never assumed to span a page break (Phase 4:
+    // "handle page-boundary continuation only when supported by reliable evidence") — each
+    // table SEGMENT (bounded by its own header, or the page edge) is grouped independently.
     const pageClassified = [];
+    let segmentBatch = [];
     for (let r = 0; r < rows.length; r++) {
-      // Skip the header row itself AND anything above it on the page where it was actually
-      // found (e.g. a document title line like "14 Sep 2026 (Monday Evening) - Surendranagar"
-      // — verified directly: its leading "14" otherwise false-matches the sequence-number
-      // pattern and is misclassified as an excluded row rather than recognized as not part of
-      // the table at all). Pages without their own repeated header (pageLayout null here)
-      // have nothing to skip — every row on them is real table content under the
-      // already-established, page-spanning `layout`.
-      if (pageLayout && r <= pageLayout.headerRowIndex) continue;
+      const rowLayout = _locateColumns([rows[r]]);
+      if (rowLayout) {
+        pageClassified.push(..._groupClassifiedRows(segmentBatch));
+        segmentBatch = [];
+        layout = rowLayout; // this table segment's own columns, from here until the next header (or page end)
+        continue; // the header row itself is never classified as data
+      }
+      if (!layout) continue; // no header seen yet anywhere in the document — nothing to classify until one is
       globalRowIndex++;
       const cells = _bucketRow(rows[r], layout.columns);
-      pageClassified.push({ classified: _classifyRow(rows[r], cells, layout), sourcePage: p, sourceRow: globalRowIndex });
+      segmentBatch.push({ classified: _classifyRow(rows[r], cells, layout), sourcePage: p, sourceRow: globalRowIndex });
     }
+    pageClassified.push(..._groupClassifiedRows(segmentBatch));
 
-    for (const g of _groupClassifiedRows(pageClassified)) {
+    for (const g of pageClassified) {
       if (g.classified.kind === 'data') {
         const { entry, warning } = _normalizeEntry(g.classified, g.sourcePage, g.sourceRow);
         rowRecords.push({ row: g.classified, entry, warning, sourcePage: g.sourcePage, sourceRow: g.sourceRow });

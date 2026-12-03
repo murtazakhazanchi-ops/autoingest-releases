@@ -539,6 +539,137 @@ let _parse;
     assert.ok(r.sections[0].entries.some(e => e.folderName === '02Q'), 'the following row must also be unaffected');
   });
 
+  // ═══════════════════ GROUP H — combined-route layout: more than one table on the SAME
+  // page, each with its own repeated header at DIFFERENT column X-positions (real Kandivali
+  // reference PDF: "Monday Kandivali Morning.pdf" — a Mumbai departure table precedes the
+  // Kandivali appointment table further down page 1, with "Bs Incharge 1/2" columns the first
+  // table doesn't have at all). Fixtures use raw cells (not buildTable, which assumes a
+  // single page-wide header) so two independently-positioned headers can share one page. ═══
+  console.log('=== GROUP H: combined-route layout — multiple tables with their own header on one page ===');
+  // Shifted +20 from COL but with the SAME relative gaps (already proven collision-free above)
+  // — simulating "different column positions" without pdf.js merging two adjacent header
+  // words into one text run (a too-tight gap, e.g. only 30 units between Sharaf and Floor,
+  // reproduces exactly that unrelated merging artifact, not the real column-reassignment bug
+  // this group targets — verified directly while authoring this fixture).
+  const COL2 = { no: 70, name: 170, sharaf: 340, floor: 380, code: 480 };
+  function header2(y) {
+    return [{ text: 'No', x: COL2.no, y }, { text: 'Name', x: COL2.name, y }, { text: 'Sharaf', x: COL2.sharaf, y }, { text: 'Floor', x: COL2.floor, y }, { text: 'Code', x: COL2.code, y }];
+  }
+  function row2(y, seq, sharaf, code) {
+    return [{ text: seq, x: COL2.no, y }, { text: 'Person', x: COL2.name, y }, { text: sharaf, x: COL2.sharaf, y }, { text: 'G', x: COL2.floor, y }, { text: code, x: COL2.code, y }];
+  }
+  await t('H1: a second table\'s own header, at DIFFERENT column X-positions, is re-detected rather than inheriting the first table\'s stale columns', async () => {
+    const y0 = HEADER_Y;
+    const cells = [
+      ...headerRow(y0), // table 1 ("Mumbai departure") header, at the ORIGINAL column positions
+      { text: 'MUMBAI', x: COL.no, y: y0 - ROW_H }, { text: 'Towards TestCity (Car - 75 mins)', x: COL.code - 80, y: y0 - ROW_H }, // departure line — no Sr/Sharaf, must create no entry
+      ...header2(y0 - ROW_H * 2), // table 2 ("Kandivali appointment") header — its own, SHIFTED positions
+      ...row2(y0 - ROW_H * 3, '1', 'Z', 'TCB-0001'),
+      ...row2(y0 - ROW_H * 4, '2', 'M', 'TCB-0002'),
+    ];
+    const r = await _parse(makeSyntheticPdf(cells));
+    assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderName), ['01Z', '02M'],
+      'both rows of the SECOND table must be correctly extracted using its own column positions, not the first table\'s');
+    assert.equal(r.sections[0].excludedRows.length, 0,
+      'the Mumbai departure line must create no entry, and the second table\'s own header must never be misread as an unrecognized-Sharaf data row');
+  });
+  await t('H2: a repeated, IDENTICAL header further down the page is a safe no-op (matches the real PDF\'s own later-page header repeats)', async () => {
+    const y0 = HEADER_Y;
+    const cells = [
+      ...header2(y0),
+      ...row2(y0 - ROW_H * 1, '1', 'Q', 'TCB-0001'),
+      ...header2(y0 - ROW_H * 2), // identical repeat — never changes the result
+      ...row2(y0 - ROW_H * 3, '2', 'M', 'TCB-0002'),
+    ];
+    const r = await _parse(makeSyntheticPdf(cells));
+    assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderName), ['01Q', '02M']);
+    assert.equal(r.sections[0].excludedRows.length, 0);
+  });
+
+  // ═══════════════════ GROUP I — the Sr number prints on its OWN row, with the Sharaf type
+  // only arriving on a LATER row (real Kandivali reference PDF's "On Chance" stops — the
+  // mirror image of the already-supported "type first, number later" layout). ═══════════════
+  console.log('=== GROUP I: Sr number before the Sharaf value ("On Chance" split rows) ===');
+  await t('I1: a bare Sr number on its own row, followed by the Sharaf type on a LATER row, still resolves to one sequence', async () => {
+    const pdf = buildTable([
+      y => dataRow(y, '1', 'Person One', 'Q', 'TCA-0001'),
+      y => [{ text: '2', x: COL.no, y }], // bare Sr number, no type yet
+      y => [{ text: 'On Chance Person', x: centeredNameX('On Chance Person'), y }, { text: 'Z', x: COL.sharaf, y }, { text: 'TCA-0002', x: COL.code, y }], // type arrives on the NEXT row
+    ]);
+    const r = await _parse(pdf);
+    assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderName), ['01Q', '02Z']);
+    assert.equal(r.sections[0].excludedRows.length, 0);
+  });
+  await t('I2: a bare Sr number that NEVER gets a type is still reported for review, not silently dropped', async () => {
+    const pdf = buildTable([
+      y => [{ text: '7', x: COL.no, y }], // nothing ever supplies its type
+      y => dataRow(y, '8', 'Person Eight', 'Q', 'TCA-0008'), // unrelated, self-contained, different type
+    ]);
+    const r = await _parse(pdf);
+    assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderName), ['08Q']);
+    assert.ok(r.sections[0].excludedRows.some(x => x.reason === 'no-sequence-number' && x.sequenceRaw === '7'),
+      'an orphaned bare number must be flagged for review, never guessed or silently dropped');
+  });
+  await t('I3: the existing "type first, number later" ordering (Coimbatore-style) still works unchanged', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'Person Nine', x: centeredNameX('Person Nine'), y }, { text: 'M', x: COL.sharaf, y }, { text: 'TCA-0009', x: COL.code, y }], // type first, no number
+      y => [{ text: '9', x: COL.no, y }], // number arrives later
+    ]);
+    const r = await _parse(pdf);
+    assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderName), ['09M']);
+    assert.equal(r.sections[0].excludedRows.length, 0);
+  });
+
+  // ═══════════════════ GROUP J — "QMZ A/A1/A2 Operator Confirmation" marker (real
+  // Gandhinagar reference PDF: "Combined_Gandhinagar_Vatwa...pdf" prints "A-1"/"A-2" in its
+  // Sharaf column). Scoped to exactly A/A1/A2 (optionally hyphenated) — never silently
+  // treated as Aqeeqa; only tags the entry for the renderer's own confirmation UI. ═══════════
+  console.log('=== GROUP J: A/A1/A2 Aqeeqa-confirmation marker ===');
+  await t('J1: "A1" is recognized as a candidate AQ entry needing confirmation, with the exact source marker preserved', async () => {
+    const pdf = buildTable([y => dataRow(y, '7', 'Person Seven', 'A1', 'TCA-0007')]);
+    const r = await _parse(pdf);
+    const entry = r.sections[0].entries[0];
+    assert.equal(entry.folderName, '07AQ');
+    assert.equal(entry.needsConfirmation, true);
+    assert.equal(entry.sourceMarker, 'A1');
+  });
+  await t('J2: the hyphenated real-world form "A-1"/"A-2" is recognized the same way', async () => {
+    const pdf = buildTable([y => dataRow(y, '1', 'Person One', 'A-1', 'TCA-0001')]);
+    const r = await _parse(pdf);
+    const entry = r.sections[0].entries[0];
+    assert.equal(entry.folderName, '01AQ');
+    assert.equal(entry.needsConfirmation, true);
+    assert.equal(entry.sourceMarker, 'A-1');
+  });
+  await t('J3: bare "A" is also recognized, scoped to exactly A/A1/A2 — "A3" is NOT', async () => {
+    const pdf = buildTable([
+      y => dataRow(y, '1', 'Person One', 'A', 'TCA-0001'),
+      y => dataRow(y, '2', 'Person Two', 'A3', 'TCA-0002'),
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].entries.length, 1);
+    assert.equal(r.sections[0].entries[0].folderName, '01AQ');
+    assert.ok(r.sections[0].excludedRows.some(x => x.reason === 'unrecognized-sharaf' && x.sharaf === 'A3'),
+      'A3 must never be silently treated as Aqeeqa — the marker handling is scoped to exactly A/A1/A2');
+  });
+  await t('J4: an explicit "AQ" already printed in the PDF is never marked needsConfirmation (existing behavior preserved)', async () => {
+    const pdf = buildTable([y => dataRow(y, '1', 'Person One', 'AQ', 'TCA-0001')]);
+    const r = await _parse(pdf);
+    const entry = r.sections[0].entries[0];
+    assert.equal(entry.folderName, '01AQ');
+    assert.equal(entry.needsConfirmation, undefined, 'an explicit AQ must never require operator confirmation');
+  });
+  await t('J5: two different Sr numbers sharing the SAME marker text are both tagged, independently of each other', async () => {
+    const pdf = buildTable([
+      y => dataRow(y, '3', 'Person Three', 'A1', 'TCA-0003'),
+      y => dataRow(y, '9', 'Person Nine', 'A1', 'TCA-0009'),
+    ]);
+    const r = await _parse(pdf);
+    const entries = r.sections[0].entries;
+    assert.deepStrictEqual(entries.map(e => e.folderName), ['03AQ', '09AQ']);
+    assert.ok(entries.every(e => e.needsConfirmation && e.sourceMarker === 'A1'));
+  });
+
   console.log(`\n${passed} check(s) passed.`);
   if (process.exitCode) console.log('SOME CHECKS FAILED');
   process.exit(process.exitCode || 0);
