@@ -18,6 +18,11 @@
 //   D. Creation — only a confirmed-AND-selected AQ entry is ever created; a declined or still-
 //      pending one is not, even if somehow present in the selection set.
 //   E. Fresh review — closing and re-importing resets every confirmation decision.
+//   F. Sr 07 / "A-2" (the exact hyphenated spelling the real Gandhinagar PDF prints), driven
+//      through two FRESH temporary workspaces with Create Enroute Folder off — pending then
+//      declined in the first, confirmed then created in the second, with an explicit guard
+//      that the resulting folder number comes from Sr 07 and never from the digit embedded in
+//      the marker text itself ("02AQ" must never appear).
 //
 // Run: node_modules/electron/dist/Electron.app/Contents/MacOS/Electron --no-sandbox \
 //        --user-data-dir=<isolated tmp dir> test/qmzAqConfirmationLiveE2E.test.js
@@ -290,6 +295,114 @@ function buildSingleCityPdf(cityLabel, rows) {
   check(groupsOnReopen.every(g => g.status.includes('Awaiting')), 'E1: re-importing the SAME PDF resets every A/A1/A2 confirmation decision to pending');
   const row02OnReopen = await rowState('02');
   check(row02OnReopen.disabled === true, 'E2: a previously-confirmed row is gated again after a fresh import');
+
+  // ═══════════════ GROUP F — Sr 07 / "A-2" (exact hyphenated Gandhinagar spelling), two
+  // FRESH temporary workspaces, Enroute off. The real Gandhinagar reference PDF has no
+  // identifiable Sr for its own "A-2" row (see the fix's own implementation report), so this
+  // uses a minimal synthetic PDF instead: 06Q (control) + 07/"A-2". Explicitly guards against
+  // the folder number ever coming from a digit embedded in the MARKER text itself (e.g. the
+  // "2" in "A-2") rather than from the real Sr column — "02AQ" must never appear. ═══════════
+  log('=== GROUP F: Sr 07 / "A-2" exact-spelling, two fresh workspaces, Enroute off ===');
+  const aq07PdfPath = path.join(fixturesDir, 'testcity-sr07.pdf');
+  await fsp.writeFile(aq07PdfPath, buildSingleCityPdf('TestCityAQ07', [
+    y => dataRow(y, '6', 'Person Six', 'Q', 'TCD-0006'),
+    y => dataRow(y, '7', 'Person Seven', 'A-2', 'TCD-0007'),
+  ]));
+
+  async function openQmzAt(root, ctx) {
+    await window.evaluate(({ r, c }) => window.openQMZManager(r, c), { r: root, c: ctx });
+    await window.waitForTimeout(500);
+  }
+  async function uncheckEnroute() {
+    await window.evaluate(() => {
+      const cb = document.getElementById('qprEnrouteCheckbox');
+      if (cb && cb.checked) { cb.checked = false; cb.dispatchEvent(new Event('change', { bubbles: true })); }
+    });
+  }
+  async function previewToCreateList() {
+    return window.evaluate(() => Array.from(document.querySelectorAll('#qprPreviewToCreate li')).map(li => li.textContent));
+  }
+  async function numberedFolders(root) {
+    const entries = await fsp.readdir(root, { withFileTypes: true }).catch(() => []);
+    return entries.filter(e => e.isDirectory() && e.name !== '_Unsequenced' && e.name !== 'Enroute').map(e => e.name).sort();
+  }
+
+  // Close out whatever the prior groups left open before starting two brand-new workspaces.
+  await domClick('#qprCancelBtn');
+  await window.waitForTimeout(200);
+  await window.evaluate(() => window._closeQMZManager());
+  await window.waitForTimeout(200);
+
+  // ── Run 1 — pending, then declined ──────────────────────────────────────────────────────
+  log('--- Run 1: pending and declined ---');
+  const run1Root = await mkTmp('ai-qmz-aq-e2e-run1-root-');
+  await openQmzAt(run1Root, { component: { location: 'Hall A', city: 'TestCityAQ07', country: 'India' }, isMulti: false, eventTitle: 'Waaz Mubarak', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null });
+  await setNextDialog(aq07PdfPath);
+  await domClick('#qmzImportPdfBtn');
+  await window.waitForTimeout(1200);
+  await uncheckEnroute();
+
+  const run1Groups = await aqGroups();
+  check(run1Groups.length === 1 && run1Groups[0].marker === 'A-2', `F1: exactly one confirmation group, marker is the exact hyphenated "A-2" (got ${JSON.stringify(run1Groups)})`);
+  check(/07/.test(run1Groups[0]?.question || '') && /Sequence /.test(run1Groups[0]?.question || '') && /Aqeeqa \(AQ\)/.test(run1Groups[0]?.question || ''), `F2: the prompt identifies Sr 07 and asks whether "A-2" means Aqeeqa (AQ) (got: "${run1Groups[0]?.question}")`);
+  check(run1Groups[0].status.includes('Awaiting'), 'F3: the question starts pending/unanswered');
+
+  // Leave the question unanswered — Select All and open the creation preview.
+  await domClick('#qprSelectAllBtn');
+  await window.waitForTimeout(200);
+  await domClick('#qprCreateBtn');
+  await window.waitForTimeout(300);
+  const run1PendingPreview = await previewToCreateList();
+  check(JSON.stringify(run1PendingPreview) === JSON.stringify(['06Q']), `F4: with the question still unanswered, the creation preview includes 06Q only (got ${JSON.stringify(run1PendingPreview)})`);
+
+  // Return to review, answer No, Select All again, complete creation.
+  await domClick('#qprBackToReviewBtn');
+  await window.waitForTimeout(200);
+  await clickAqDecision('A-2', 'declined');
+  await window.waitForTimeout(200);
+  await domClick('#qprSelectAllBtn');
+  await window.waitForTimeout(200);
+  await domClick('#qprCreateBtn');
+  await window.waitForTimeout(300);
+  await domClick('#qprConfirmCreateBtn');
+  await window.waitForTimeout(800);
+  const run1Folders = await numberedFolders(run1Root);
+  check(JSON.stringify(run1Folders) === JSON.stringify(['06Q']), `F5: after declining, the only numbered folder on disk is 06Q (got ${JSON.stringify(run1Folders)})`);
+
+  await domClick('#qprDoneBtn');
+  await window.waitForTimeout(200);
+  await window.evaluate(() => window._closeQMZManager());
+  await window.waitForTimeout(200);
+
+  // ── Run 2 — confirmed ────────────────────────────────────────────────────────────────────
+  log('--- Run 2: confirmed ---');
+  const run2Root = await mkTmp('ai-qmz-aq-e2e-run2-root-');
+  await openQmzAt(run2Root, { component: { location: 'Hall A', city: 'TestCityAQ07', country: 'India' }, isMulti: false, eventTitle: 'Waaz Mubarak', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null });
+  await setNextDialog(aq07PdfPath);
+  await domClick('#qmzImportPdfBtn');
+  await window.waitForTimeout(1200);
+  await uncheckEnroute();
+
+  const run2GroupsBefore = await aqGroups();
+  check(run2GroupsBefore.length === 1 && run2GroupsBefore[0].marker === 'A-2' && run2GroupsBefore[0].status.includes('Awaiting'), `F6: in the second, fresh workspace the "A-2" question is pending again (got ${JSON.stringify(run2GroupsBefore)})`);
+
+  await clickAqDecision('A-2', 'confirmed');
+  await window.waitForTimeout(300);
+  const run2FoldersAfterConfirmOnly = await numberedFolders(run2Root);
+  check(run2FoldersAfterConfirmOnly.length === 0, `F7: confirming alone, before any selection or creation, creates no numbered folders (got ${JSON.stringify(run2FoldersAfterConfirmOnly)})`);
+
+  await domClick('#qprSelectAllBtn');
+  await window.waitForTimeout(200);
+  await domClick('#qprCreateBtn');
+  await window.waitForTimeout(300);
+  const run2Preview = await previewToCreateList();
+  check(JSON.stringify([...run2Preview].sort()) === JSON.stringify(['06Q', '07AQ']), `F8: after Select All, the preview lists exactly 06Q and 07AQ (got ${JSON.stringify(run2Preview)})`);
+
+  await domClick('#qprConfirmCreateBtn');
+  await window.waitForTimeout(800);
+  const run2Folders = await numberedFolders(run2Root);
+  check(JSON.stringify(run2Folders) === JSON.stringify(['06Q', '07AQ']), `F9: the numbered folders on disk are exactly 06Q and 07AQ (got ${JSON.stringify(run2Folders)})`);
+  check(!run2Folders.includes('02AQ'), 'F10: "02AQ" is explicitly absent — the folder number came from Sr 07, never from the digit embedded in the marker "A-2" itself');
 
   await electronApp.close();
 
