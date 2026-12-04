@@ -86,6 +86,8 @@ async function launchAndImport(pdfPath) {
   async function setNextDialog(filePath) { await electronApp.evaluate(async ({ dialog }, p) => { dialog.__qprNextPath = p; }, filePath); }
 
   let window = await electronApp.firstWindow({ timeout: 60000 });
+  window.on('pageerror', (err) => console.error('[page-error]', err));
+  window.on('console', (msg) => { if (msg.type() === 'error') console.error('[page-console-error]', msg.text()); });
   await window.waitForLoadState('domcontentloaded');
   await window.waitForTimeout(1500);
   const splashState = await window.evaluate(() => {
@@ -136,7 +138,17 @@ function nameChoiceGroup(window, srText) {
     for (const g of groups) {
       const q = g.querySelector('.qpr-aq-question');
       if (q && q.textContent.includes(sr)) {
-        return { key: g.dataset.key, question: q.textContent, buttons: Array.from(g.querySelectorAll('.qpr-name-choice-btn')).map(b => ({ text: b.textContent, choice: b.dataset.choice })) };
+        return {
+          key: g.dataset.key,
+          question: q.textContent,
+          groupRole: g.querySelector('.qpr-choice-group')?.getAttribute('role'),
+          buttons: Array.from(g.querySelectorAll('.qpr-choice-option')).map(b => ({
+            text: b.textContent.replace(/\s+/g, ' ').trim(),
+            choice: b.dataset.choice,
+            role: b.getAttribute('role'),
+            checked: b.getAttribute('aria-checked'),
+          })),
+        };
       }
     }
     return null;
@@ -145,11 +157,33 @@ function nameChoiceGroup(window, srText) {
 function clickNameChoice(window, key, choice) {
   return window.evaluate(({ k, c }) => {
     const g = document.querySelector(`.qpr-aq-group[data-key="${k}"]`);
-    const btn = g && Array.from(g.querySelectorAll('.qpr-name-choice-btn')).find(b => b.dataset.choice === c);
+    const btn = g && Array.from(g.querySelectorAll('.qpr-choice-option')).find(b => b.dataset.choice === c);
     if (!btn) return false;
     btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     return true;
   }, { k: key, c: choice });
+}
+function typeSelectInfo(window, sv) {
+  return window.evaluate((v) => {
+    const row = Array.from(document.querySelectorAll('#qprEntryList .qpr-entry-row')).find(r => r.querySelector('.qpr-seq-field')?.value === v);
+    const sel = row && row.querySelector('.qpr-type-field');
+    if (!sel) return null;
+    return {
+      value: sel.value,
+      selectedOptionText: sel.options[sel.selectedIndex]?.textContent,
+      allOptions: Array.from(sel.options).map(o => ({ value: o.value, selected: o.selected, disabled: o.disabled })),
+    };
+  }, sv);
+}
+function setTypeSelect(window, sv, value) {
+  return window.evaluate(({ v, val }) => {
+    const row = Array.from(document.querySelectorAll('#qprEntryList .qpr-entry-row')).find(r => r.querySelector('.qpr-seq-field')?.value === v);
+    const sel = row && row.querySelector('.qpr-type-field');
+    if (!sel) return false;
+    sel.value = val;
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }, { v: sv, val: value });
 }
 async function ackMismatchIfShown(window) {
   const shown = await window.evaluate(() => !document.getElementById('qprPreviewMismatchAck')?.classList.contains('hidden'));
@@ -174,13 +208,23 @@ async function numberedFolders(root) {
   const group = await nameChoiceGroup(window, 'sequence 01');
   check(!!group, 'S1a: Sr 01 shows a folder-name-choice question');
   check(group && group.question === 'Which folder name should be used for sequence 01?', `S1b: exact question text (got: "${group?.question}")`);
+  check(group && group.groupRole === 'radiogroup', `S1b2: the choice group has role="radiogroup" (got: "${group?.groupRole}")`);
   const buttonTexts = group ? group.buttons.map(b => b.text) : [];
   check(JSON.stringify(buttonTexts) === JSON.stringify(['01MZ — Majmui Ziyafat', '01N — Nikah', '01MZ-N — Majmui Ziyafat and Nikah']), `S1c: exact three button labels (got ${JSON.stringify(buttonTexts)})`);
+  check(group && group.buttons.every(b => b.role === 'radio' && b.checked === 'false'), `S1c2: every option is role="radio" and aria-checked="false" before any choice (got ${JSON.stringify(group?.buttons.map(b => ({ role: b.role, checked: b.checked })))})`);
 
   const row01Before = await rowState(window, '1');
-  check(row01Before.disabled === true, 'S1d: Sr 01 checkbox disabled before any choice is made');
+  check(row01Before && row01Before.disabled === true, 'S1d: Sr 01 checkbox disabled before any choice is made');
   const row06 = await rowState(window, '6');
   check(row06.folderText.includes('06Q') && row06.folderText.includes('Nikah 1') && !row06.folderText.includes('MZ'), `S1e: Sr 06 stays "06Q" with a "Nikah 1" chip, never gated by the standing rule (got: "${row06?.folderText}")`);
+
+  // Root cause reproduction (before the fix, below): the Sharaf dropdown on row 01 had no
+  // option matching "" and no option at all for the eventual choice, so the native <select>
+  // silently fell back to its own first real option. Confirmed here, BEFORE any choice: an
+  // explicit placeholder is selected, never a real type.
+  const typeBefore = await typeSelectInfo(window, '1');
+  check(typeBefore && typeBefore.value === '', `S1h: row 01's Sharaf dropdown value is the empty placeholder before any choice (got: "${typeBefore?.value}")`);
+  check(typeBefore && JSON.stringify(typeBefore.allOptions.map(o => o.value)) === JSON.stringify(['', 'MZ', 'N', 'MZ-N']), `S1i: row 01's Sharaf dropdown offers exactly its own applicable options, in order (got ${JSON.stringify(typeBefore?.allOptions)})`);
 
   await domClick('#qprSelectAllBtn');
   await window.waitForTimeout(300);
@@ -189,7 +233,8 @@ async function numberedFolders(root) {
   const row06AfterSelectAll = await rowState(window, '6');
   check(row06AfterSelectAll.checked === true, 'S1g: Select All still includes Sr 06 (unaffected by Sr 01 being pending)');
 
-  // ═══════════ Scenario 2 — choosing "01MZ-N" auto-selects immediately, all 4 chips shown ═══════════
+  // ═══════════ Scenario 2 — choosing "01MZ-N" auto-selects immediately, all 4 chips shown,
+  // AND the Sharaf dropdown now correctly shows/checks "MZ-N" (the root-cause fix) ═══════════
   log('=== Scenario 2: choosing 01MZ-N ===');
   await clickNameChoice(window, group.key, 'MZ-N');
   await window.waitForTimeout(300);
@@ -199,6 +244,33 @@ async function numberedFolders(root) {
   for (const chip of ['Nikah 1', 'Nikah 2', 'Nikah 3', 'Majmui Ziyafat']) {
     check(row01After.folderText.includes(chip), `S2c: chip "${chip}" present (got: "${row01After?.folderText}")`);
   }
+  const groupAfterChoice = await nameChoiceGroup(window, 'sequence 01');
+  const checkedStates = groupAfterChoice ? groupAfterChoice.buttons.map(b => [b.choice, b.checked]) : [];
+  check(JSON.stringify(checkedStates) === JSON.stringify([['MZ', 'false'], ['N', 'false'], ['MZ-N', 'true']]), `S2f: only the "MZ-N" option carries aria-checked="true" (got ${JSON.stringify(checkedStates)})`);
+
+  const typeAfter = await typeSelectInfo(window, '1');
+  check(typeAfter && typeAfter.value === 'MZ-N', `S2g: root-cause fix — row 01's Sharaf dropdown value is "MZ-N", never falls back to "Q" (got: "${typeAfter?.value}")`);
+  check(typeAfter && typeAfter.allOptions.find(o => o.value === 'MZ-N')?.selected === true, `S2h: opening the dropdown shows "MZ-N" actually checked (got ${JSON.stringify(typeAfter?.allOptions)})`);
+
+  // ═══════════ Scenario 2b — changing the row's OWN dropdown to "N" immediately re-syncs the
+  // question/radio group AND the folder preview (bidirectional sync), and a manual label
+  // survives the change intact with its own code swapped in. ═══════════
+  log('=== Scenario 2b: changing the Sharaf dropdown to N re-syncs the question + label survives ===');
+  const labelField = `#qprEntryList .qpr-entry-row:has(.qpr-seq-field[value="1"]) .qpr-folder-label-field`;
+  await window.click(labelField);
+  await window.type(labelField, 'Evening Bethak', { delay: 10 });
+  await window.waitForTimeout(150);
+  const row01WithLabel = await rowState(window, '1');
+  check(row01WithLabel.folderText.includes('01MZ-N-Evening Bethak'), `S2i: label applied on top of "01MZ-N" (got: "${row01WithLabel?.folderText}")`);
+
+  await setTypeSelect(window, '1', 'N');
+  await window.waitForTimeout(300);
+  const groupAfterDropdownChange = await nameChoiceGroup(window, 'sequence 01');
+  const checkedAfterDropdown = groupAfterDropdownChange ? groupAfterDropdownChange.buttons.map(b => [b.choice, b.checked]) : [];
+  check(JSON.stringify(checkedAfterDropdown) === JSON.stringify([['MZ', 'false'], ['N', 'true'], ['MZ-N', 'false']]), `S2j: changing the dropdown to N immediately re-selects "01N" in the question's own radio group (got ${JSON.stringify(checkedAfterDropdown)})`);
+  const row01AfterDropdownChange = await rowState(window, '1');
+  check(row01AfterDropdownChange.folderText.includes('01N-Evening Bethak') && !row01AfterDropdownChange.folderText.includes('MZ'), `S2k: folder preview updates to "01N-Evening Bethak" — the label survives the choice change (got: "${row01AfterDropdownChange?.folderText}")`);
+  check(row01AfterDropdownChange.checked === true, 'S2l: still auto-selected after switching via the dropdown');
 
   await domClick('#qprCreateBtn');
   await window.waitForTimeout(400);
@@ -206,8 +278,9 @@ async function numberedFolders(root) {
   await domClick('#qprConfirmCreateBtn');
   await window.waitForTimeout(1200);
   const folders1 = await numberedFolders(root);
-  check(folders1.includes('01MZ-N'), `S2d: "01MZ-N" created on disk (got ${JSON.stringify(folders1)})`);
-  check(folders1.includes('06Q'), 'S2e: "06Q" also created on disk, unaffected');
+  check(folders1.includes('01N-Evening Bethak'), `S2m: the exact final name "01N-Evening Bethak" is what was actually created (got ${JSON.stringify(folders1)})`);
+  check(!folders1.some(f => f.startsWith('01') && f !== '01N-Evening Bethak'), `S2n: exactly ONE folder exists for Sr 01 — no leftover "01MZ-N..." from before the dropdown change (got ${JSON.stringify(folders1.filter(f => f.startsWith('01')))})`);
+  check(folders1.includes('06Q'), 'S2o: "06Q" also created on disk, unaffected');
   await electronApp.close();
 
   // ═══════════ Scenario 3 — a single-option MZ-only visit still requires explicit confirmation ═══════════

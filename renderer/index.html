@@ -7338,25 +7338,47 @@
     border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--bg-secondary);
     max-height: 320px; overflow-y: auto;
   }
+  /* Select | Sr | Sharaf | Folder name + event chips | Folder label | Status — one explicit
+     horizontal row for every entry, ordinary (02Q) or four-chip (01MZ-N) alike. The modal's
+     own fixed width (`.qpr-modal`'s `min(760px, ...)`, reached at this app's 1100px minimum
+     window width and above — verified live) means this track list is never squeezed; a row
+     never wraps to a second line regardless of how many event chips a visit carries (see the
+     chip-summary collapse in _qprRenderEntryTable for how that's kept true). */
   .qpr-entry-row {
-    display: grid; grid-template-columns: 24px 110px 110px 1fr 90px; align-items: center; gap: 10px;
+    display: grid; grid-template-columns: 22px 46px 68px minmax(150px, 1fr) 150px 98px;
+    align-items: center; gap: 10px;
     padding: 7px 10px; font-size: 0.78rem; color: var(--text); border-bottom: 1px solid var(--border-subtle);
   }
   .qpr-entry-row:last-child { border-bottom: none; }
   .qpr-entry-row.invalid { opacity: 0.75; }
-  .qpr-entry-row input[type="checkbox"] { cursor: pointer; accent-color: var(--blue); }
+  .qpr-entry-row input[type="checkbox"] { cursor: pointer; accent-color: var(--blue); width: 16px; height: 16px; }
   .qpr-entry-row input[type="checkbox"]:disabled { cursor: default; }
   .qpr-seq-field, .qpr-type-field {
-    height: 26px; padding: 0 6px; border-radius: 6px; font-size: 0.76rem;
+    height: 26px; padding: 0 4px; border-radius: 6px; font-size: 0.76rem;
     border: 1px solid var(--border-subtle); background: var(--card-bg); color: var(--text);
-    font-family: monospace;
+    font-family: monospace; width: 100%; box-sizing: border-box;
   }
-  .qpr-seq-field { width: 48px; }
-  .qpr-type-field { width: 64px; }
   .qpr-seq-field.edited, .qpr-type-field.edited { border-color: var(--blue); }
-  .qpr-folder-name { font-family: monospace; font-weight: 700; }
+  .qpr-type-field:disabled, .qpr-type-field option:disabled { color: var(--subtext); }
+  .qpr-folder-name { font-family: monospace; font-weight: 700; min-width: 0; overflow: hidden; }
   .qpr-folder-name .orig { font-weight: 400; color: var(--subtext); text-decoration: line-through; margin-right: 6px; font-family: monospace; }
-  .qpr-status-pill { font-size: 0.68rem; font-weight: 700; border-radius: 6px; padding: 2px 7px; text-align: center; }
+  .qpr-folder-name-code.qpr-awaiting { font-weight: 600; color: var(--subtext); font-style: italic; }
+  /* "Give it enough width for useful typing" — a plain-text (not monospace) field, matching
+     the rest of this review table's own input recipe (same height/radius/border as the
+     seq/type fields just above), sized to its own dedicated column. */
+  .qpr-folder-label-field {
+    height: 26px; padding: 0 8px; border-radius: 6px; font-size: 0.76rem;
+    border: 1px solid var(--border-subtle); background: var(--card-bg); color: var(--text);
+    font-family: inherit; width: 100%; box-sizing: border-box;
+  }
+  .qpr-folder-label-field::placeholder { color: var(--subtext); opacity: 0.7; }
+  .qpr-folder-label-field:focus { outline: none; border-color: var(--blue); }
+  .qpr-folder-label-field:disabled { opacity: 0.45; cursor: not-allowed; }
+  .qpr-folder-label-field.invalid { border-color: var(--red); }
+  /* Keeps the grid's own column alignment when a row has no label field at all (an invalid
+     seq/type correction) — an empty cell of the same track width, never a collapsed/shifted row. */
+  .qpr-folder-label-placeholder { display: block; width: 100%; height: 26px; }
+  .qpr-status-pill { font-size: 0.68rem; font-weight: 700; border-radius: 6px; padding: 2px 7px; text-align: center; white-space: nowrap; }
   .qpr-status-pill.valid      { background: var(--green-dim, rgba(52,199,89,0.12)); color: var(--green); }
   .qpr-status-pill.invalid    { background: var(--red-dim, rgba(255,59,48,0.12)); color: var(--red); }
   .qpr-status-pill.duplicate  { background: var(--yellow-dim, rgba(255,204,0,0.12)); color: var(--yellow); }
@@ -7371,6 +7393,31 @@
     background: var(--border-subtle); color: var(--subtext); vertical-align: middle;
   }
   .qpr-entry-row.aq-gated { opacity: 0.85; }
+  /* "Compact the event chips into an accessible summary whose full list can be opened by
+     mouse or keyboard" — collapses to this instead of inline badges once a row has more than
+     2 event chips (see _qprRenderEntryTable's own INLINE_CHIP_LIMIT). A real <button>, so
+     Enter/Space/click all already work; the popover anchors to it and floats ABOVE
+     surrounding rows (z-index below the modal's own close button, above the row grid) so it
+     never pushes the row's own height or any neighboring row out of place. */
+  .qpr-chip-summary { display: inline-block; }
+  .qpr-chip-summary-btn {
+    height: 20px; padding: 0 7px; border-radius: 6px; font-size: 0.66rem; font-weight: 700;
+    border: 1px solid var(--border-subtle); background: var(--bg-secondary); color: var(--subtext);
+    cursor: pointer; transition: border-color 0.12s, color 0.12s; vertical-align: middle;
+  }
+  .qpr-chip-summary-btn:hover,
+  .qpr-chip-summary-btn[aria-expanded="true"] { border-color: var(--blue); color: var(--blue); }
+  /* position: fixed, top/left set from JS at open time (see _qprHandleEntryListClick) — never
+     CSS-anchored `absolute`, which `.qpr-entry-list`'s own internal scroll would clip the
+     moment the row scrolls anywhere but the very top. z-index above the modal body/table but
+     below the modal's own close affordance — it never needs to compete with that. */
+  .qpr-chip-popover {
+    position: fixed; z-index: 310; min-width: 160px;
+    display: flex; flex-wrap: wrap; gap: 4px; padding: 8px; border-radius: 8px;
+    background: var(--card-bg); border: 1px solid var(--border-strong);
+    box-shadow: 0 10px 28px rgba(0,0,0,0.35);
+  }
+  .qpr-chip-popover.hidden { display: none; }
   /* "QMZ A/A1/A2 Operator Confirmation" — one block per distinct source marker, shown above
      the entry table for the active section only (see _qprRenderAqConfirmations). */
   .qpr-aq-confirmations { display: flex; flex-direction: column; gap: 6px; }
@@ -7384,6 +7431,40 @@
   .qpr-aq-status.pending   { background: var(--yellow-dim, rgba(255,204,0,0.12)); color: var(--yellow); }
   .qpr-aq-status.confirmed { background: var(--green-dim, rgba(52,199,89,0.12)); color: var(--green); }
   .qpr-aq-status.declined  { background: var(--red-dim, rgba(255,59,48,0.12)); color: var(--red); }
+  /* "Make the chosen folder name obvious" — a real radio group of selectable cards, styled
+     like this app's other button/card surfaces (.card-bg / .border-subtle / .blue). The
+     selected option is the ONLY place this confirmation lives now — a visible checkmark plus
+     a distinct border/fill, driven purely by the [aria-checked="true"] state this app's own
+     JS already sets, so the visual state can never drift from the accessible one. */
+  .qpr-choice-group { display: flex; flex-wrap: wrap; gap: 6px; }
+  .qpr-choice-option {
+    display: flex; align-items: center; gap: 6px; text-align: left;
+    padding: 6px 10px; border-radius: 9px; border: 1px solid var(--border-subtle);
+    background: var(--card-bg); color: var(--text); cursor: pointer; font-family: inherit;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .qpr-choice-option:hover { border-color: var(--blue); }
+  .qpr-choice-option[aria-checked="true"] {
+    border-color: var(--blue); background: var(--blue-dim);
+  }
+  .qpr-choice-check {
+    width: 15px; height: 15px; border-radius: 50%; flex-shrink: 0;
+    border: 1.5px solid var(--border-strong); background: transparent;
+    display: flex; align-items: center; justify-content: center;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .qpr-choice-option[aria-checked="true"] .qpr-choice-check {
+    border-color: var(--blue); background: var(--blue);
+  }
+  .qpr-choice-check::after {
+    content: ''; width: 7px; height: 7px; border-radius: 50%; background: #fff; opacity: 0;
+    transition: opacity 0.1s;
+  }
+  .qpr-choice-option[aria-checked="true"] .qpr-choice-check::after { opacity: 1; }
+  .qpr-choice-text { font-size: 0.78rem; white-space: nowrap; }
+  .qpr-choice-code { font-family: monospace; font-weight: 700; }
+  .qpr-choice-label { color: var(--subtext); }
+  .qpr-choice-option[aria-checked="true"] .qpr-choice-label { color: var(--text); }
   .qpr-empty-state { padding: 24px 12px; font-size: 0.8rem; color: var(--subtext); text-align: center; line-height: 1.7; }
   .qpr-actions {
     display: flex; align-items: center; gap: 10px; padding: 14px 20px; flex-shrink: 0;
@@ -7397,6 +7478,29 @@
   .qpr-btn-create:hover:not(:disabled) { opacity: 0.85; }
   .qpr-btn-create:disabled {
     background: var(--border-subtle); color: var(--subtext); cursor: not-allowed; opacity: 1;
+  }
+  /* "Bring the whole modal into the app's visual design" — Select All/Clear All and every
+     Yes/No decision button in this review modal reuse `.qmz-action-btn`'s markup, but that
+     class is only ever DEFINED scoped to `#qmzOverlay` (the SORT workspace) elsewhere in this
+     file; `#qmzPdfReviewOverlay` is that overlay's SIBLING, never its descendant, so none of
+     those rules ever matched here at all — every one of these buttons was rendering with the
+     browser's own unstyled default appearance. Re-declared here, scoped to `.qpr-modal`
+     instead, with the exact same recipe, so this modal's buttons finally look like the rest
+     of the app (and like the Sort workspace's own identical buttons) rather than drifting
+     into two independently-themed button styles by accident. */
+  .qpr-modal .qmz-action-btn {
+    height: 28px; padding: 0 12px; border-radius: 7px; font-size: 0.75rem; font-weight: 600;
+    border: 1px solid var(--border); background: transparent; color: var(--subtext);
+    cursor: pointer; transition: border-color 0.12s, color 0.12s; font-family: inherit;
+  }
+  .qpr-modal .qmz-action-btn:hover:not(:disabled) { border-color: var(--text); color: var(--text); }
+  .qpr-modal .qmz-action-btn:disabled { opacity: 0.35; cursor: default; }
+  /* Stage 4 — "Additional Sorting Folders" section label, matching the preview panel's own
+     `.qpr-preview-col h4` treatment (same uppercase/tracked small-caps recipe) for visual
+     consistency across this one modal. */
+  .qpr-section-header {
+    font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+    color: var(--subtext); margin-top: 4px;
   }
 
   /* Stage 4 — "Additional Sorting Folders" (Enroute checkbox), part of the Stage 3 review modal */

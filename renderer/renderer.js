@@ -11302,20 +11302,26 @@ function _qprRenderAqConfirmations() {
       const corrected = _qprCorrections.get(section.id)?.get(key);
       if (!corrected) {
         const chosenKey = _qprNameChoiceFor(section.id, key);
-        const chosenOpt = _qprNameChoiceOption(entry, chosenKey);
-        const statusHtml = chosenOpt
-          ? `<span class="qpr-aq-status confirmed">Chosen — ${_qprEsc(chosenOpt.folderName)}</span>`
-          : `<span class="qpr-aq-status pending">Awaiting folder name</span>`;
         const srDisplay = String(entry.number).padStart(2, '0') + (entry.suffix || '');
-        const buttons = (entry.folderNameOptions || []).map(opt =>
-          `<button class="qmz-action-btn qpr-name-choice-btn${chosenKey === opt.key ? ' chosen' : ''}" data-key="${_qprEsc(key)}" data-choice="${_qprEsc(opt.key)}">${_qprEsc(opt.folderName)} — ${_qprEsc(opt.label)}</button>`
-        ).join('');
+        // "Make the chosen folder name obvious" — a real radio group (role="radiogroup" of
+        // role="radio" options), each one its own card showing the exact folder code AND
+        // its meaning. The selected option carries its own visible checkmark, border, and
+        // fill (via the [aria-checked="true"] CSS hook) — the confirmation now lives IN the
+        // selected card itself, not in a separate status pill off to the side (see this
+        // block's own prior design, which this replaces). Every option stays clickable so
+        // the operator can change their mind at any time — the same radio group this
+        // renders also drives (and is driven by) the row's own Sharaf dropdown; see
+        // _qprRenderEntryTable's own comment on typeOptionsHtml for how the two stay synced.
+        const options = (entry.folderNameOptions || []).map(opt => {
+          const isChosen = chosenKey === opt.key;
+          return `<button type="button" class="qpr-choice-option" role="radio" aria-checked="${isChosen}" data-key="${_qprEsc(key)}" data-choice="${_qprEsc(opt.key)}">
+              <span class="qpr-choice-check" aria-hidden="true"></span>
+              <span class="qpr-choice-text"><span class="qpr-choice-code">${_qprEsc(opt.folderName)}</span> — <span class="qpr-choice-label">${_qprEsc(opt.label)}</span></span>
+            </button>`;
+        }).join('');
         blocks.push(`
           <div class="qpr-aq-question">Which folder name should be used for sequence ${_qprEsc(srDisplay)}?</div>
-          <div class="qpr-aq-controls">
-            ${buttons}
-            ${statusHtml}
-          </div>`);
+          <div class="qpr-choice-group" role="radiogroup" aria-label="Folder name for sequence ${_qprEsc(srDisplay)}">${options}</div>`);
       }
     }
     if (entry.needsAqConfirmation) {
@@ -11378,7 +11384,7 @@ function _qprHandleAqConfirmationClick(e) {
   const section = _qprActiveSection();
   if (!section) return;
 
-  const nameBtn = e.target.closest('.qpr-name-choice-btn');
+  const nameBtn = e.target.closest('.qpr-choice-option');
   if (nameBtn) {
     const key = nameBtn.dataset.key;
     const entry = section.entries.find(x => _qprEntryKey(x) === key);
@@ -11439,6 +11445,7 @@ function _qprRenderEntryTable() {
     const key = _qprEntryKey(entry);
     const eff = _qprEffective(section, entry);
     const finalName = _qprFinalFolderName(section, entry);
+    const srDisplay = eff.suffix ? `${eff.number}${eff.suffix}` : String(eff.number);
     const isDuplicate = !eff.invalid && finalName && (duplicateCounts.get(finalName) || 0) > 1;
     // A pending/declined AQ marker, a pending/skipped On-Chance occurrence, or an unresolved
     // folder-name choice is never selectable — same unconditional "never trust eff.invalid
@@ -11455,16 +11462,21 @@ function _qprRenderEntryTable() {
     // skipped On-Chance occurrence, permanently excludes the row for this review.
     const standaloneAqDeclined = aqState === 'declined' && !entry.isGroupedAq;
     const ocSkipped = ocState === 'skipped';
+    // Kept short and consistent (never more than ~10 characters) — this is a dedicated,
+    // narrow trailing column (see .qpr-status-pill's own CSS comment on the overflow a
+    // longer phrase like "Needs Confirmation" caused in a live screenshot this feature's own
+    // visual-verification pass took); the full reason always lives in this span's own
+    // `title` tooltip and in the dedicated question/controls above the table.
     const statusHtml = eff.invalid
       ? `<span class="qpr-status-pill invalid" title="${_qprEsc(eff.error || 'Invalid')}">Invalid</span>`
       : !labelValidation.ok
-        ? `<span class="qpr-status-pill invalid" title="${_qprEsc(labelValidation.error)}">Invalid Label</span>`
+        ? `<span class="qpr-status-pill invalid" title="${_qprEsc(labelValidation.error)}">Bad Label</span>`
       : ocSkipped
         ? `<span class="qpr-status-pill declined" title="On-Chance visit skipped — not eligible for creation">Skipped</span>`
         : standaloneAqDeclined
           ? `<span class="qpr-status-pill declined" title="Declined — not eligible for creation">Declined</span>`
           : gated
-            ? `<span class="qpr-status-pill pending" title="Awaiting confirmation above">${nameChoiceGated ? 'Needs Folder Name' : (entry.onChance && ocState !== 'took-place' ? 'Needs Occurrence' : 'Needs Confirmation')}</span>`
+            ? `<span class="qpr-status-pill pending" title="Awaiting confirmation above">${nameChoiceGated ? 'Needs Name' : 'Needs Answer'}</span>`
             : isDuplicate
               ? `<span class="qpr-status-pill duplicate" title="Duplicate folder name within this section">Duplicate</span>`
               : `<span class="qpr-status-pill valid">Valid</span>`;
@@ -11475,37 +11487,59 @@ function _qprRenderEntryTable() {
     // instruction. Survives any Sharaf-type edit untouched: `entry` itself (and its
     // `hasNikah`/`nikahCount`/`nikahMarkers`, set once at parse time) is never replaced by a
     // correction — only the overlaid `eff` values change — so there is nothing extra to wire
-    // up here. One chip PER DISTINCT marker — a bare "N" reads "Nikah", a numbered one
-    // ("N1"/"N-1"/...) reads "Nikah <n>" (real Kandivali evening Sr 28's own "N-1" shape).
-    const nikahHtml = (entry.nikahMarkers || []).map(n =>
-      ` <span class="qpr-nikah-badge" title="Nikah will also take place during this sequence">${n != null ? `Nikah ${n}` : 'Nikah'}</span>`
-    ).join('');
-    // Mirrors nikahHtml exactly, for numbered Majmui Ziyafat occurrences (see MZ_RE's own
-    // comment in main/qmzProgramPdfParser.js) — present unconditionally, same as Nikah's own
-    // chip, regardless of whether THIS visit's folder name happens to be named after it.
-    const mzHtml = (entry.mzMarkers || []).map(n =>
-      ` <span class="qpr-nikah-badge" title="Majmui Ziyafat will also take place during this sequence">${n != null ? `Majmui Ziyafat ${n}` : 'Majmui Ziyafat'}</span>`
-    ).join('');
+    // up here. Collected as data (not HTML strings) so a row with MANY of these ("01MZ-N"'s
+    // own four — three Nikahs plus one Majmui Ziyafat) can be collapsed into a single
+    // accessible summary instead of forcing the row onto a second line — see the
+    // INLINE_CHIP_LIMIT branch below.
+    const eventChips = [];
+    for (const n of (entry.nikahMarkers || [])) {
+      eventChips.push({ text: n != null ? `Nikah ${n}` : 'Nikah', title: 'Nikah will also take place during this sequence' });
+    }
+    // Mirrors the Nikah loop exactly, for numbered Majmui Ziyafat occurrences (see MZ_RE's
+    // own comment in main/qmzProgramPdfParser.js) — present unconditionally, same as Nikah's
+    // own chip, regardless of whether THIS visit's folder name happens to be named after it.
+    for (const n of (entry.mzMarkers || [])) {
+      eventChips.push({ text: n != null ? `Majmui Ziyafat ${n}` : 'Majmui Ziyafat', title: 'Majmui Ziyafat will also take place during this sequence' });
+    }
     // "Show one chip per confirmed Aqeeqa" — ONLY for a GROUPED visit whose AQ question has
     // actually been CONFIRMED (never standalone — "01AQ" already fully expresses that on its
     // own — and never while pending/declined, where the generic "Sharaf: ..." badge below
     // still carries the traceability instead). One chip per source marker, numbered by
     // whatever digit it printed ("A-1"->"Aqeeqa 1") or bare "Aqeeqa" for an unnumbered "A".
-    const aqConfirmedChips = (entry.needsAqConfirmation && entry.isGroupedAq && aqState === 'confirmed')
-      ? entry.sourceMarkers.map(m => {
-          const num = /^A-?([12])$/.exec(m)?.[1];
-          return ` <span class="qpr-nikah-badge qpr-aq-chip" title="Confirmed Aqeeqa — source: ${_qprEsc(m)}">${num ? `Aqeeqa ${num}` : 'Aqeeqa'}</span>`;
-        }).join('')
-      : '';
+    const showAqConfirmedChips = entry.needsAqConfirmation && entry.isGroupedAq && aqState === 'confirmed';
+    if (showAqConfirmedChips) {
+      for (const m of entry.sourceMarkers) {
+        const num = /^A-?([12])$/.exec(m)?.[1];
+        eventChips.push({ text: num ? `Aqeeqa ${num}` : 'Aqeeqa', title: `Confirmed Aqeeqa — source: ${m}`, aq: true });
+      }
+    }
+    // Space-tight rows (anything past 2 event chips) collapse into one focusable, keyboard-
+    // operable disclosure button showing the count — opened/closed via
+    // _qprHandleEntryListChange's own click handler — rather than ever wrapping the row onto
+    // a second line. Two or fewer stay inline exactly as before (the common case).
+    const INLINE_CHIP_LIMIT = 2;
+    let chipsHtml;
+    if (eventChips.length === 0) {
+      chipsHtml = '';
+    } else if (eventChips.length <= INLINE_CHIP_LIMIT) {
+      chipsHtml = eventChips.map(c => ` <span class="qpr-nikah-badge${c.aq ? ' qpr-aq-chip' : ''}" title="${_qprEsc(c.title)}">${_qprEsc(c.text)}</span>`).join('');
+    } else {
+      const popId = `qpr-chips-${_qprEsc(key).replace(/[^a-zA-Z0-9]/g, '')}`;
+      chipsHtml = ` <span class="qpr-chip-summary">
+          <button type="button" class="qpr-chip-summary-btn" data-key="${_qprEsc(key)}" aria-haspopup="true" aria-expanded="false" aria-controls="${popId}">${eventChips.length} events ▾</button>
+          <div class="qpr-chip-popover hidden" id="${popId}" role="group" aria-label="Events for sequence ${_qprEsc(srDisplay)}">
+            ${eventChips.map(c => `<span class="qpr-nikah-badge${c.aq ? ' qpr-aq-chip' : ''}" title="${_qprEsc(c.title)}">${_qprEsc(c.text)}</span>`).join('')}
+          </div>
+        </span>`;
+    }
     // Preserves the EXACT source marker text(s) ("A-1", "A2", bare "A", …) in Review
     // Sequences while the interpretation is pending or declined — the operator can always see
     // which printed value(s) this AQ came from. Once confirmed-and-grouped, the chips above
     // already show this (numbered) more usefully, so this generic badge steps aside rather
     // than duplicating the same information two different ways on the same row.
-    const aqMarkerHtml = (entry.needsAqConfirmation && !aqConfirmedChips) ? ` <span class="qpr-aq-marker-badge" title="Source Sharaf value(s) in the PDF">Sharaf: ${_qprEsc(entry.sourceMarkers.join(', '))}</span>` : '';
+    const aqMarkerHtml = (entry.needsAqConfirmation && !showAqConfirmedChips) ? ` <span class="qpr-aq-marker-badge" title="Source Sharaf value(s) in the PDF">Sharaf: ${_qprEsc(entry.sourceMarkers.join(', '))}</span>` : '';
     const ocHtml = entry.onChance ? ` <span class="qpr-aq-marker-badge" title="Marked On Chance in the PDF">On Chance</span>` : '';
-    const chipsHtml = `${nikahHtml}${mzHtml}${aqConfirmedChips}${aqMarkerHtml}${ocHtml}`;
-    const srDisplay = eff.suffix ? `${eff.number}${eff.suffix}` : String(eff.number);
+    chipsHtml = `${chipsHtml}${aqMarkerHtml}${ocHtml}`;
     // The code portion lives in its OWN span (`.qpr-folder-name-code`) so the folder-label
     // input's own `input` handler can update just this text node directly — never
     // re-rendering the whole list (which would destroy the input's focus/caret mid-keystroke;
@@ -11525,20 +11559,42 @@ function _qprRenderEntryTable() {
     // (see `checked`/the checkbox's own `disabled` just below) until corrected — the operator
     // can always see and fix it in place; nothing is silently reverted or stripped.
     const labelFieldHtml = eff.invalid
-      ? ''
+      ? '<span class="qpr-folder-label-placeholder" aria-hidden="true"></span>'
       : `<input type="text" class="qpr-folder-label-field${labelValidation.ok ? '' : ' invalid'}" data-key="${_qprEsc(key)}" value="${_qprEsc(_qprFolderLabelFor(section.id, key))}" placeholder="Folder label (optional)" ${!eff.code ? 'disabled' : ''} ${labelValidation.ok ? '' : `title="${_qprEsc(labelValidation.error)}"`} aria-label="Folder label for sequence ${_qprEsc(srDisplay)}">`;
+    // "Synchronize the question, Sharaf dropdown, and folder preview" — for a visit under the
+    // standing rule's own folder-name-choice gate (and not already overridden by a manual seq/
+    // type correction — see this row's own `hasManualCorrection` check), this dropdown's own
+    // option set is narrowed to EXACTLY this visit's own applicable choices (never the fixed
+    // Q/M/Z/MZ/O/AQ list — none of those are valid names for a visit with no default
+    // primary), bound to whichever option is actually resolved right now (the dedicated
+    // choice buttons above, or a prior selection through this very dropdown — both write to
+    // the SAME _qprNameChoices state, so either path stays in sync with the other). Before
+    // any choice, an explicit disabled placeholder option is marked `selected` — the root
+    // cause this replaces: leaving NO option matching eff.letter (e.g. 'MZ-N', never in the
+    // old fixed list at all) let the native <select> fall back to visually/programmatically
+    // selecting its own first real option ("Q") with nothing in this code ever having chosen
+    // that, exactly the same class of bug _qprOpenReview's own fixed first-open issue was.
+    const hasManualCorrection = !!_qprCorrections.get(section.id)?.get(key);
+    let typeOptionsHtml, typeSelectValue;
+    if (entry.needsFolderNameChoice && !hasManualCorrection) {
+      const chosenKey = _qprNameChoiceFor(section.id, key);
+      const chosenOpt = _qprNameChoiceOption(entry, chosenKey);
+      typeSelectValue = chosenOpt ? chosenOpt.letters : '';
+      typeOptionsHtml = `<option value="" disabled${chosenOpt ? '' : ' selected'}>—</option>`
+        + (entry.folderNameOptions || []).map(o => `<option value="${_qprEsc(o.letters)}"${o.letters === typeSelectValue ? ' selected' : ''}>${_qprEsc(o.letters)}</option>`).join('');
+    } else {
+      // "QMZ Sequence Enhancements" — O/AQ added alongside Q/M/Z/MZ so a PDF-detected O/AQ
+      // entry has a matching <option> to select, and so a manual correction can choose
+      // either new type too, same as any existing one.
+      typeSelectValue = eff.letter;
+      typeOptionsHtml = ['Q', 'M', 'Z', 'MZ', 'O', 'AQ'].map(t => `<option value="${t}"${t === eff.letter ? ' selected' : ''}>${t}</option>`).join('');
+    }
     return `
       <div class="qpr-entry-row${eff.invalid ? ' invalid' : ''}${gated ? ' aq-gated' : ''}" data-key="${_qprEsc(key)}">
         <input type="checkbox" class="qpr-entry-check" data-key="${_qprEsc(key)}" ${checked ? 'checked' : ''} ${(eff.invalid || gated || !labelValidation.ok) ? 'disabled' : ''} aria-label="Select ${_qprEsc(finalName || eff.code || entry.folderName || ('sequence ' + srDisplay))}">
         <input type="text" class="qpr-seq-field${eff.edited ? ' edited' : ''}" data-key="${_qprEsc(key)}" data-field="seq" value="${_qprEsc(srDisplay)}" maxlength="4" aria-label="Sequence number">
-        <select class="qpr-type-field${eff.edited ? ' edited' : ''}" data-key="${_qprEsc(key)}" data-field="type" aria-label="QMZ type">
-          ${/* "QMZ Sequence Enhancements" — O/AQ added alongside Q/M/Z/MZ so a PDF-detected
-               O/AQ entry has a matching <option> to select, and so a manual correction can
-               choose either new type too, same as any existing one. "N"/"MZ-N" are
-               deliberately NOT offered here — the standing rule's own dedicated choice
-               buttons (_qprRenderAqConfirmations) are the only way to reach those two, never
-               this generic correction field. */ ''}
-          ${['Q', 'M', 'Z', 'MZ', 'O', 'AQ'].map(t => `<option value="${t}"${t === eff.letter ? ' selected' : ''}>${t}</option>`).join('')}
+        <select class="qpr-type-field${eff.edited ? ' edited' : ''}" data-key="${_qprEsc(key)}" data-field="type" aria-label="QMZ type for sequence ${_qprEsc(srDisplay)}">
+          ${typeOptionsHtml}
         </select>
         ${folderHtml}
         ${labelFieldHtml}
@@ -11575,9 +11631,72 @@ function _qprHandleEntryListChange(e) {
     return;
   }
 
+  if (e.target.matches('.qpr-type-field')) {
+    const key = e.target.dataset.key;
+    const entry = section.entries.find(x => _qprEntryKey(x) === key);
+    // "Changing the row dropdown to N must immediately select 01N in the question and update
+    // the folder preview" — for a standing-rule entry with no manual correction yet, this
+    // dropdown IS one of the two ways to make the folder-name choice (the dedicated buttons
+    // above are the other) — both write to the exact same _qprNameChoices state, so this
+    // never drifts from the question/buttons the way the type-select used to (see
+    // _qprRenderEntryTable's own comment on typeOptionsHtml for the bug this replaces).
+    if (entry && entry.needsFolderNameChoice && !_qprCorrections.get(section.id)?.get(key)) {
+      const opt = (entry.folderNameOptions || []).find(o => o.letters === e.target.value);
+      if (opt) {
+        _qprSetNameChoice(section.id, key, opt.key);
+        _qprApplyGateTransition(section, entry);
+        _qprRender(); // the dedicated choice buttons above must reflect this too, not just the row
+      }
+      return;
+    }
+  }
+
   if (e.target.matches('.qpr-seq-field, .qpr-type-field')) {
     _qprHandleEntryCorrection(section, e.target);
   }
+}
+
+// "Compact the event chips into an accessible summary whose full list can be opened by mouse
+// or keyboard" — a plain <button>, so Enter/Space already toggle it for free (native click
+// behavior); bound to 'click' (not the 'change' delegate above, which a button never fires)
+// and closed on an outside click or Escape, the same dismissal convention this app's other
+// popovers/dropdowns already use. Only ever flips its own open/closed state — never a full
+// re-render, which would needlessly reset every OTHER row's own popover too.
+/** Closes every currently-open chip-events popover (there is at most one in practice, but
+ *  this is defensive against more). Also called on scroll (the entry list itself scrolls
+ *  internally — see its own `overflow-y: auto` — and a position:fixed popover anchored to a
+ *  button that just scrolled out from under it would otherwise float disconnected). */
+function _qprCloseChipPopovers() {
+  document.querySelectorAll('#qprEntryList .qpr-chip-summary-btn[aria-expanded="true"]').forEach(btn => {
+    btn.setAttribute('aria-expanded', 'false');
+    document.getElementById(btn.getAttribute('aria-controls'))?.classList.add('hidden');
+  });
+}
+
+function _qprHandleEntryListClick(e) {
+  const btn = e.target.closest('.qpr-chip-summary-btn');
+  if (btn) {
+    const pop = document.getElementById(btn.getAttribute('aria-controls'));
+    const nowOpen = btn.getAttribute('aria-expanded') !== 'true';
+    _qprCloseChipPopovers();
+    btn.setAttribute('aria-expanded', String(nowOpen));
+    if (pop) {
+      pop.classList.toggle('hidden', !nowOpen);
+      // `position: fixed`, positioned here (not in CSS) from the button's own live
+      // viewport rect — `.qpr-entry-list` scrolls internally (`overflow-y: auto`), which
+      // would otherwise clip a CSS-anchored `position: absolute` popover the moment the row
+      // scrolls anywhere but the very top (confirmed directly: the popover rendered but was
+      // entirely invisible, cut off by the list's own overflow, in a live screenshot this
+      // feature's own visual-verification pass took before this fix).
+      if (nowOpen) {
+        const r = btn.getBoundingClientRect();
+        pop.style.top = `${r.bottom + 4}px`;
+        pop.style.left = `${r.left}px`;
+      }
+    }
+    return;
+  }
+  if (!e.target.closest('.qpr-chip-popover')) _qprCloseChipPopovers();
 }
 
 async function _qprHandleEntryCorrection(section, fieldEl) {
@@ -12136,6 +12255,27 @@ function _qprRenderCreateResults(resp, section) {
   // change, so binding per-row listeners would leak; delegation also means the DOM doesn't
   // need to be re-queried after _qprRenderEntryTable() replaces its innerHTML.
   document.getElementById('qprEntryList')?.addEventListener('change', _qprHandleEntryListChange);
+  document.getElementById('qprEntryList')?.addEventListener('click', _qprHandleEntryListClick);
+  // A position:fixed popover anchored to a button inside this internally-scrolling list (see
+  // _qprHandleEntryListClick's own comment) would otherwise float disconnected the moment the
+  // list itself scrolls — closed here instead, the same way an outside click already does.
+  document.getElementById('qprEntryList')?.addEventListener('scroll', _qprCloseChipPopovers, { passive: true });
+  // Closes an open chip-events popover on an outside click or Escape — the same dismissal
+  // convention this app's other popovers/dropdowns already use.
+  document.addEventListener('click', (e) => {
+    if (e.target.closest('.qpr-chip-summary')) return;
+    document.querySelectorAll('#qprEntryList .qpr-chip-summary-btn[aria-expanded="true"]').forEach(btn => {
+      btn.setAttribute('aria-expanded', 'false');
+      document.getElementById(btn.getAttribute('aria-controls'))?.classList.add('hidden');
+    });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    document.querySelectorAll('#qprEntryList .qpr-chip-summary-btn[aria-expanded="true"]').forEach(btn => {
+      btn.setAttribute('aria-expanded', 'false');
+      document.getElementById(btn.getAttribute('aria-controls'))?.classList.add('hidden');
+    });
+  });
   // "Preserve keyboard focus and the caret while typing" — a dedicated 'input' listener (not
   // routed through _qprHandleEntryListChange's 'change', which only fires on blur) so the
   // folder label updates live, every keystroke; see _qprHandleFolderLabelInput's own comment
