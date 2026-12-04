@@ -9982,10 +9982,29 @@ if (window.api.onQmzMetadataProgress) {
 
 // Queue metadata for the given files at their current (post-move) paths.
 // Called automatically after every successful assign; never writes the sequence code.
+//
+// "Check scan, edit, photo routing, removal, and re-import for places that independently
+// reinterpret the directory name" — this function used to take the LAST CHARACTER of
+// `sequenceCode` as the type letter, which silently broke for ANY labeled sequence whose
+// label doesn't happen to end in Q/M/Z ("02Q-Maghrib Isha Namaz" ends in "z" from "Namaz",
+// tagging nothing at all) and silently mistagged every MZ/O/AQ/N sequence too (MZ's own last
+// letter "Z" was read as plain Ziyafat). The authoritative type for a given code always lives
+// in `_qmzData.sequences` (itself sourced from qmzService.js's own scanRoot(), which now
+// prefers a saved qmz-sequences.json record's own structured fields over re-deriving
+// anything from the code string) — looked up here by exact code match instead. Falls back to
+// the old last-character heuristic only as a last resort if the sequence is somehow not
+// (yet) in `_qmzData` (e.g. called in the brief window right after creation, before the next
+// `_qmzRefresh()`), preserving old behavior for that one edge case rather than tagging nothing.
 async function _qmzAutoQueueMetadata(sequenceCode, filePaths, photographerName) {
-  const typeMap  = { Q: 'Qadam', M: 'Majlis', Z: 'Ziyafat' };
-  const letter   = sequenceCode[sequenceCode.length - 1];
-  const typeTags = typeMap[letter] ? [typeMap[letter]] : [];
+  const scanned = (_qmzData?.sequences || []).find(s => s.code === sequenceCode);
+  let typeTags;
+  if (scanned) {
+    typeTags = scanned.type ? [scanned.type] : [];
+  } else {
+    const typeMap = { Q: 'Qadam', M: 'Majlis', Z: 'Ziyafat' };
+    const letter  = sequenceCode[sequenceCode.length - 1];
+    typeTags = typeMap[letter] ? [typeMap[letter]] : [];
+  }
   if (!typeTags.length) return;
   const batchId = `qmz-${Date.now()}`;
   const files   = filePaths.map(dest => ({ dest, photographer: photographerName }));

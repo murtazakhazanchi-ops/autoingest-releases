@@ -262,6 +262,53 @@ function parseLabeledCode(dirName) {
   }
 }
 
+/**
+ * "Fix the manual-label collision" — the AUTHORITATIVE way to recover what a sequence
+ * directory actually MEANS. A free-typed manual label can be textually IDENTICAL to a
+ * reserved token this module's own format also uses — "AQ" collides with the "-AQ" included-
+ * Aqeeqa suffix ("02Q" + label "AQ" and "02Q" confirmed-included-Aqeeqa both produce the
+ * literal folder "02Q-AQ"); a label starting with "N" collides with the "MZ-N" combined
+ * standing-rule choice ("01MZ" + label "N" and the confirmed "01MZ-N" choice both produce
+ * "01MZ-N"); a label starting with "AQ-" collides the same way ("01Q" + label "AQ-Family
+ * Visit" and confirmed "01Q-AQ" + label "Family Visit" both produce "01Q-AQ-Family Visit").
+ * parseLabeledCode() alone cannot tell these apart — it is a pure string parser with no
+ * memory of which choice the operator actually made.
+ *
+ * The operator's own choice is never actually lost, though: createSequence() already writes
+ * it into the matching qmz-sequences.json record's own STRUCTURED fields (`label`,
+ * `additionalActivities` including 'Aqeeqa' when confirmed) — completely separate from the
+ * directory name string. So whenever a record exists for this EXACT directory name, this
+ * function trusts THAT record's own fields as authoritative and never re-derives anything
+ * from the string at all. Only when no record exists (the directory was created some other
+ * way, or qmz-sequences.json was lost/predates this record's own fields — "preserve
+ * compatibility with older records") does it fall back to parseLabeledCode()'s own string-
+ * only guess, flagging the result `ambiguous: true` whenever that guess passed through one of
+ * the three colliding shapes above — never silently picking one interpretation over the
+ * other for a caller that needs to know it guessed.
+ */
+function resolveDirMeaning(dirName, state) {
+  const saved = (state?.sequences || []).find(s => s.code === dirName);
+  if (saved) {
+    return {
+      number: saved.number, suffix: saved.suffix, letter: saved.letter,
+      type: saved.type || LETTER_TYPE[saved.letter] || null,
+      code: dirName, folderName: dirName,
+      aqeeqaIncluded: (saved.additionalActivities || []).includes('Aqeeqa'),
+      label: saved.label || '',
+      ambiguous: false,
+    };
+  }
+  const parsed = parseLabeledCode(dirName);
+  if (!parsed) return null;
+  // Ambiguous exactly when parseLabeledCode()'s own resolution passed through the "-AQ"
+  // suffix mechanism or the "MZ-N" compound type — the two reserved shapes a label can
+  // collide with — REGARDLESS of whether a (possibly also-ambiguous) label was additionally
+  // peeled off; see this function's own "AQ-Family Visit" example above for why a non-empty
+  // recovered label does not itself rule out the collision.
+  const ambiguous = !!parsed.aqeeqaIncluded || parsed.letter === 'MZ-N';
+  return { ...parsed, ambiguous };
+}
+
 // Runs `worker` over `items` with at most `limit` concurrent in flight at
 // once, preserving input order in the returned array regardless of which
 // worker finishes first (each worker writes to its own fixed index). No new
@@ -681,7 +728,12 @@ async function scanRoot(qmzRoot) {
         unsequenced[pg] = { count: files.length, files };
       }
     } else if (parseLabeledCode(dir)) {
-      const parsed = parseLabeledCode(dir); // see that function's own comment — recognizes a labeled sequence folder too, not just the exact parseCode() shape
+      // resolveDirMeaning() (not the bare parseLabeledCode()) — "fix the manual-label
+      // collision" — prefers this directory's own saved qmz-sequences.json record (its
+      // `label`/`additionalActivities` fields, written once at creation and never re-derived
+      // from the folder name string) over re-parsing the string fresh every scan; see that
+      // function's own comment for the full rationale and the exact collisions this avoids.
+      const parsed = resolveDirMeaning(dir, state);
       const pgDirs = await listChildDirs(path.join(qmzRoot, dir));
       const photographers = {};
       for (const pg of pgDirs) {
@@ -941,6 +993,25 @@ async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah =
     };
   }
 
+  // "Fix the manual-label collision" — a free-typed label can be textually IDENTICAL to the
+  // "-AQ" suffix or an "MZ-N"-style compound choice (see resolveDirMeaning()'s own comment
+  // for the exact collisions), so TWO DIFFERENT re-imports of the SAME visit — one meaning
+  // "label 'AQ'", the other meaning "confirmed included Aqeeqa" — can compute the EXACT SAME
+  // `code` string ("02Q-AQ") while meaning something different. The ordinary exact-code
+  // `already` check just below would otherwise silently treat the SECOND one as "already
+  // exists" and move on, discarding the fact that its OWN caller meant something different
+  // than what is actually saved — reported as a conflict instead, exactly like every other
+  // sibling-check precedent in this function (never a silent reinterpretation, never an
+  // automatic rename of a folder that may already contain photographs).
+  const sameCodeDifferentMeaning = state.sequences.find(s => s.code === code
+    && ((s.label || '') !== trimmedLabel || (s.additionalActivities || []).includes('Aqeeqa') !== aqeeqaIncluded));
+  if (sameCodeDifferentMeaning) {
+    return {
+      ok: false, status: 'conflict',
+      error: `${code} already exists for this visit with a different meaning (label ${JSON.stringify(sameCodeDifferentMeaning.label || '')}, Aqeeqa included: ${(sameCodeDifferentMeaning.additionalActivities || []).includes('Aqeeqa')}) than this request (label ${JSON.stringify(trimmedLabel)}, Aqeeqa included: ${aqeeqaIncluded}) — the existing folder is left untouched; resolve this manually if the interpretation should change.`,
+    };
+  }
+
   // Stage 4 ("PDF-Assisted QMZ Workspace Folder Generation") needs to tell an operator
   // whether this call actually created a new folder or found one already there (Phase 9's
   // per-folder creation report: "01Q — Created" vs "01Q — Already exists") — checked BEFORE
@@ -1156,10 +1227,20 @@ async function createReviewedSequences(qmzRoot, entries, { includeEnroute = fals
 // batch re-tagging or renumbering is attempted here.
 
 async function editSequenceType(qmzRoot, code, newLetter) {
-  // parseLabeledCode() — a labeled sequence ("02Z-Maghrib Isha Namaz") must still be
-  // editable; see that function's own comment and moveFilesToSequence()'s identical fix.
-  const parsed = parseLabeledCode(code);
+  const state = await readState(qmzRoot);
+  // resolveDirMeaning() (not the bare parseLabeledCode()) — "fix the manual-label collision"
+  // — a labeled sequence ("02Z-Maghrib Isha Namaz") must still be editable, using its own
+  // saved record's authoritative label/aqeeqaIncluded rather than ever re-guessing them from
+  // the code string; see that function's own comment. An AMBIGUOUS result (no saved record,
+  // and the string alone cannot rule out a collision) is refused outright rather than
+  // silently reinterpreting this folder under a different meaning than whatever the operator
+  // originally chose — "surface that uncertainty before... reusing the folder under a
+  // different interpretation."
+  const parsed = resolveDirMeaning(code, state);
   if (!parsed) return { ok: false, error: `Invalid sequence code: ${code}` };
+  if (parsed.ambiguous) {
+    return { ok: false, error: `${code}'s own meaning (a confirmed Aqeeqa/combined choice vs. a manual label that happens to read the same) has no saved record to confirm it — resolve this manually before changing its type.` };
+  }
   newLetter = String(newLetter ?? '').toUpperCase();
   if (!LETTER_TYPE[newLetter]) return { ok: false, error: `Invalid letter: ${newLetter}` };
   if (newLetter === parsed.letter) return { ok: true, code }; // no-op, already this type
@@ -1180,7 +1261,6 @@ async function editSequenceType(qmzRoot, code, newLetter) {
   // caller/UI need for changing those yet, and silently discarding either would be exactly
   // the "silently discard suffixes"/information-loss this extension must not do).
   const newCode = formatCode(parsed.number, newLetter, parsed.suffix, parsed.aqeeqaIncluded) + (parsed.label ? `-${parsed.label}` : ''); // preserve any manual folder label across a type edit
-  const state   = await readState(qmzRoot);
   if (state.sequences.some(s => s.code === newCode)) {
     return { ok: false, error: `Sequence ${newCode} already exists.` };
   }
@@ -1224,10 +1304,13 @@ async function editSequenceType(qmzRoot, code, newLetter) {
 // "positively identified" addition path — see createSequence()'s own comment). No files are
 // moved; this edits qmz-sequences.json only.
 async function removeSequenceNikah(qmzRoot, code) {
-  const parsed = parseLabeledCode(code); // a labeled sequence must still be editable — see that function's own comment
+  const state = await readState(qmzRoot);
+  // resolveDirMeaning() purely for the validity check here (this function already looks up
+  // the authoritative record directly below, never reading any field off `parsed` itself) —
+  // kept consistent with every other call site rather than the narrower parseLabeledCode().
+  const parsed = resolveDirMeaning(code, state);
   if (!parsed) return { ok: false, error: `Invalid sequence code: ${code}` };
 
-  const state = await readState(qmzRoot);
   const entry = state.sequences.find(s => s.code === code);
   if (!entry) return { ok: false, error: `Sequence ${code} was not found.` };
   if (!(entry.additionalActivities || []).includes('Nikah')) {
