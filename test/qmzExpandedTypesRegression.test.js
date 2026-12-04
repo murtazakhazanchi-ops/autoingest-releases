@@ -178,25 +178,27 @@ async function mkQmzRoot() { return fsp.mkdtemp(path.join(os.tmpdir(), 'ai-qmz-t
     assert.equal(result.reason, 'sharaf-not-applicable');
   });
 
-  await t('D5: _normalizeEntry builds a correct O entry via the real qmzService model (formatCode/parseCode/letterToType), not a second copy', () => {
+  await t('D5: _normalizeEntry builds a correct O entry via the real qmzService model (formatCode/parseCode/letterToType), not a second copy — now via the standing-rule folder-name-choice option, since only Q/M/Z are automatic', () => {
     const { entry, warning } = P._normalizeEntry({ kind: 'data', sequenceRaw: '4', sharaf: 'O' }, 1, 1);
     assert.equal(warning, null);
-    assert.equal(entry.folderName, '04O');
-    assert.equal(entry.type, 'Olda');
+    assert.equal(entry.folderName, null);
+    assert.equal(entry.needsFolderNameChoice, true);
+    assert.deepStrictEqual(entry.folderNameOptions, [{ key: 'O', label: 'Olda', letters: 'O', folderName: '04O' }]);
   });
 
-  await t('D6: _normalizeEntry builds a correct suffixed AQ entry, case-normalized suffix included', () => {
+  await t('D6: _normalizeEntry builds a correct suffixed AQ entry, case-normalized suffix included — now via the standing-rule folder-name-choice option', () => {
     const { entry, warning } = P._normalizeEntry({ kind: 'data', sequenceRaw: '4A', sharaf: 'AQ' }, 1, 1);
     assert.equal(warning, null);
-    assert.equal(entry.folderName, '04aAQ');
+    assert.equal(entry.folderName, null);
     assert.equal(entry.suffix, 'a');
-    assert.equal(entry.type, 'Aqeeqa');
+    assert.deepStrictEqual(entry.folderNameOptions, [{ key: 'AQ', label: 'Aqeeqa', letters: 'AQ', folderName: '04aAQ' }]);
   });
 
-  await t('D7: existing Q/M/Z/MZ normalization is completely unaffected', () => {
+  await t('D7: existing Q/M/Z normalization is completely unaffected; MZ now also needs the standing-rule folder-name choice', () => {
     const { entry } = P._normalizeEntry({ kind: 'data', sequenceRaw: '5A', sharaf: 'MZ' }, 1, 1);
-    assert.equal(entry.folderName, '05aMZ');
-    assert.equal(entry.type, 'Majmui Ziyafat', 'the PDF-parsed label also reflects the relabel, since it reads through letterToType/parseCode');
+    assert.equal(entry.folderName, null);
+    assert.equal(entry.folderNameOptions[0].folderName, '05aMZ');
+    assert.equal(entry.folderNameOptions[0].label, 'Majmui Ziyafat', 'the PDF-parsed label also reflects the relabel, since it reads through letterToType/parseCode');
   });
 
   // ═══════════════════ GROUP E — scanRoot() recognizes O/AQ folders ═══════════════════

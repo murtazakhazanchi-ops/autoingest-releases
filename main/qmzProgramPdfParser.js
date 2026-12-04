@@ -99,6 +99,17 @@ const SHARAF_NIKAH = 'N';
 // fall through to unrecognized-sharaf, same as any other malformed marker). The hyphen is
 // optional on either side, mirroring AQ_CONFIRM_MARKER_RE's own precedent for A-1/A-2.
 const NIKAH_RE = /^N(?:-?([1-9]\d*))?$/;
+// "Recognize MZ followed by any positive integer, with or without a hyphen" — confirmed
+// directly against the real Tuesday-evening-Kandivali reference PDF ("Tue Eve Kan.pdf"): page
+// 1 prints "MZ-1" (code KAN-0151) as one of four rows making up Sr 01's merged cell, alongside
+// three numbered Nikah rows and no other primary type at all. The attached digit identifies
+// the OCCURRENCE within this visit (mirrors NIKAH_RE's own precedent exactly) — it is never
+// part of the folder code itself ("01MZ", never "01MZ-1"). Matched and normalized back to the
+// plain primary type "MZ" at the very top of _classifyRow (see that function's own comment)
+// so every existing isPrimaryType/grouping rule for "MZ" keeps working completely unchanged;
+// the occurrence number is carried separately (`mzOccurrence`) for the renderer's own
+// "Majmui Ziyafat N" chip, exactly like `nikahNumber` already is for Nikah.
+const MZ_RE = /^MZ(?:-?([1-9]\d*))?$/;
 // "A"/"A1"/"A2" (optionally hyphenated — "A-1"/"A-2" — the exact form confirmed directly
 // against the real Gandhinagar reference PDF's own Sharaf column) is a deliberately
 // ambiguous program shorthand some PDFs use instead of printing "AQ" outright. It is NEVER
@@ -360,9 +371,16 @@ function _extractLeadingSequence(row, columns) {
 
 function _classifyRow(row, cells, layout) {
   const sequenceRaw = _extractLeadingSequence(row, layout.columns) || '';
-  const sharaf       = (cells[layout.sharafIndex] || '').trim().toUpperCase();
+  let sharaf         = (cells[layout.sharafIndex] || '').trim().toUpperCase();
   const addressText  = layout.addressIndex >= 0 ? (cells[layout.addressIndex] || '').trim() : '';
   const codeText      = layout.codeIndex >= 0 ? (cells[layout.codeIndex] || '').trim() : '';
+  // Numbered Majmui Ziyafat occurrences ("MZ-1"/"MZ2"/"MZ-12"/...) normalize to the plain
+  // primary type "MZ" right here, before any of the isPrimaryType/isAqMarker/nikah checks
+  // below run, so every one of them keeps treating this row exactly like a bare "MZ" row
+  // always has — see MZ_RE's own comment for why the occurrence number is tracked separately.
+  let mzOccurrence;
+  const mzMatch = MZ_RE.exec(sharaf);
+  if (mzMatch) { mzOccurrence = mzMatch[1] ? parseInt(mzMatch[1], 10) : null; sharaf = 'MZ'; }
   // Computed for EVERY row regardless of kind — an on-chance token can land on a row that is
   // ALSO a genuine data/sharaf-open/aq-marker row (the real Kandivali MORNING PDF's own
   // embedded "On", sharing a row with the Sharaf type) or on a row that is otherwise a bare
@@ -378,7 +396,7 @@ function _classifyRow(row, cells, layout) {
   const isAqMarker    = AQ_CONFIRM_MARKER_RE.test(sharaf);
 
   if (hasSeqShape && isPrimaryType) {
-    return { kind: 'data', sequenceRaw, sharaf, addressText, codeText, onChanceToken };
+    return { kind: 'data', sequenceRaw, sharaf, mzOccurrence, addressText, codeText, onChanceToken };
   }
   if (hasSeqShape && isAqMarker) {
     // The real Gandhinagar reference PDF's own Sr 01: the merged Sr cell's number can print
@@ -409,7 +427,7 @@ function _classifyRow(row, cells, layout) {
     // on a DIFFERENT physical row than the primary Sharaf type. This OPENS or continues a
     // logical sequence group (see _groupClassifiedRows) — never a plain itinerary banner,
     // even though its own leading text (a name, often) would otherwise look like one.
-    return { kind: 'sharaf-open', sequenceRaw: '', sharaf, addressText, codeText, onChanceToken };
+    return { kind: 'sharaf-open', sequenceRaw: '', sharaf, mzOccurrence, addressText, codeText, onChanceToken };
   }
   if (isAqMarker) {
     // The real Gandhinagar reference PDF's own Mulla Huzaifa row ("A-2", no number of its
@@ -497,17 +515,38 @@ function _groupClassifiedRows(classifiedRows) {
   function closePending() {
     if (!pending) return;
     const hasType = !!pending.sharaf || pending.aqMarkers.length > 0;
-    if (pending.sequenceRaw && hasType) {
+    // "Standing rule: automatic folder name only for an explicit Q/M/Z primary" — a visit
+    // whose ONLY recognized content is Nikah and/or numbered-MZ markers (no real primary type
+    // at all, `hasType` false, `pending.sharaf` still '') is NOT an unresolvable row anymore:
+    // it is a legitimate visit needing the operator's own folder-name CHOICE (see
+    // _normalizeEntry's own needsFolderNameChoice comment) — the real Tuesday-evening-
+    // Kandivali reference PDF's own Sr 01 (three numbered Nikahs plus one numbered Majmui
+    // Ziyafat, no Q/M/Z anywhere in the visit). `pending.mzMarkers` is ALWAYS empty here (an
+    // MZ row always sets `pending.sharaf = 'MZ'` the moment it is absorbed — see the
+    // 'data'/'sharaf-open' branch below — so a non-empty `mzMarkers` already implies
+    // `hasType`); this branch therefore only ever fires for Nikah-only markers in practice,
+    // but is written generically against both fields rather than hardcoded to just one.
+    const hasNameableMarkers = pending.nikahMarkers.length > 0 || pending.mzMarkers.length > 0;
+    if (pending.sequenceRaw && (hasType || hasNameableMarkers)) {
       resolved.push({
         classified: {
           kind: 'data', sequenceRaw: pending.sequenceRaw, sharaf: pending.sharaf,
           aqMarkers: pending.aqMarkers, onChance: pending.onChance,
-          addressText: pending.addressText, codeText: pending.codeText, nikahMarkers: pending.nikahMarkers,
+          addressText: pending.addressText, codeText: pending.codeText,
+          nikahMarkers: pending.nikahMarkers, mzMarkers: pending.mzMarkers,
         },
         sourcePage: pending.sourcePage, sourceRow: pending.sourceRow,
       });
     } else if (hasType) {
       resolved.push({ classified: { kind: 'excluded', reason: 'no-sequence-number-in-group', sharaf: pending.sharaf, aqMarkers: pending.aqMarkers, sequenceRaw: '', codeText: pending.codeText }, sourcePage: pending.sourcePage, sourceRow: pending.sourceRow });
+    } else if (hasNameableMarkers) {
+      // A Nikah (or numbered-MZ) marker that opened its own tentative pending (see the
+      // 'nikah' branch below, mirroring the pre-existing aq-marker-open precedent) but never
+      // received a Sr number before the group closed — a genuine orphan, reported with the
+      // EXACT printed marker text (never the hardcoded literal "N") and codeText, exactly as
+      // "A recognized marker whose parent genuinely cannot be determined gets a specific
+      // association warning with source details" already required before this feature.
+      resolved.push({ classified: { kind: 'excluded', reason: 'nikah-without-primary-sharaf', sharaf: pending.markerSharafForWarning || '', sequenceRaw: '', codeText: pending.codeText }, sourcePage: pending.sourcePage, sourceRow: pending.sourceRow });
     } else {
       // The mirror image of the case above: a bare Sr number that opened its own pending
       // group (see the 'sequence-only' branch below) but never had a type arrive before the
@@ -530,6 +569,15 @@ function _groupClassifiedRows(classifiedRows) {
       // existing single-badge behavior), or the parsed positive integer for a numbered one
       // ("N1"/"N-1"/...). See the 'nikah' branch below for how a row is added to this array.
       nikahMarkers: [],
+      // Mirrors nikahMarkers exactly, for numbered Majmui Ziyafat occurrences (see MZ_RE's own
+      // comment) — populated by the 'data'/'sharaf-open' branch below whenever the absorbed
+      // row's own (already-normalized) sharaf is 'MZ'.
+      mzMarkers: [],
+      // Set ONLY when this pending was opened by a bare Nikah marker row with no type and no
+      // number yet (see the 'nikah' branch below) — the exact printed marker text (e.g.
+      // "N-1"), kept purely so closePending() can still name it precisely if this pending
+      // closes having never received either. Left null for every other way a pending opens.
+      markerSharafForWarning: null,
       sourcePage, sourceRow,
     };
   }
@@ -539,6 +587,16 @@ function _groupClassifiedRows(classifiedRows) {
   // physical row within it carried the token.
   function absorbOnChance(classified) {
     if (pending && classified.onChanceToken) pending.onChance = true;
+  }
+
+  // Mirrors absorbOnChance — records a numbered Majmui Ziyafat occurrence onto the currently
+  // open pending (see MZ_RE's own comment). `classified.sharaf` is already normalized to the
+  // plain 'MZ' type by this point (done once, at the very top of _classifyRow), so this check
+  // is a simple equality test, not a second regex.
+  function absorbMz(classified) {
+    if (pending && classified.sharaf === 'MZ' && !pending.mzMarkers.includes(classified.mzOccurrence)) {
+      pending.mzMarkers.push(classified.mzOccurrence);
+    }
   }
 
   for (const rec of classifiedRows) {
@@ -558,18 +616,24 @@ function _groupClassifiedRows(classifiedRows) {
         if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
         if (classified.sequenceRaw) pending.sequenceRaw = classified.sequenceRaw;
         absorbOnChance(classified);
+        absorbMz(classified);
       } else if (pending && pending.sequenceRaw && !pending.sharaf && pending.aqMarkers.length === 0 && classified.kind === 'sharaf-open') {
         // The number-first case: a still-open, typeless group (it already has its Sr number,
         // just not yet a type) receiving its type. Excludes a marker-opened pending (see
-        // this function's own header comment) by requiring `aqMarkers.length === 0`.
+        // this function's own header comment) by requiring `aqMarkers.length === 0`. Also the
+        // real Tuesday-evening-Kandivali reference PDF's own Sr 01 shape: a bare number row
+        // (opened by the 'sequence-only' branch below, or by a Nikah marker row arriving
+        // FIRST — see the 'nikah' branch's own comment) later receiving its numbered-MZ type.
         if (classified.addressText && !pending.addressText) pending.addressText = classified.addressText;
         if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
         pending.sharaf = classified.sharaf;
         absorbOnChance(classified);
+        absorbMz(classified);
       } else {
         closePending(); // a resolved, a differently-typed, a marker-only, or an absent pending group never silently merges
         openPending(classified, sourcePage, sourceRow);
         absorbOnChance(classified);
+        absorbMz(classified);
       }
       if (classified.kind === 'data') closePending(); // number + type together — self-contained, closes immediately
       continue;
@@ -621,18 +685,28 @@ function _groupClassifiedRows(classifiedRows) {
     }
 
     if (classified.kind === 'nikah') {
-      if (pending) {
-        if (!pending.nikahMarkers.includes(classified.nikahNumber)) pending.nikahMarkers.push(classified.nikahNumber);
-        if (classified.addressText && !pending.addressText) pending.addressText = classified.addressText;
-        if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
-        absorbOnChance(classified);
-        continue;
-      }
-      // "A recognized marker whose parent genuinely cannot be determined should get a
-      // specific association warning with its source details" — carries the EXACT printed
-      // marker (never the hardcoded literal "N") and codeText, so the renderer's own detailed
-      // excluded-row message can name it precisely.
-      resolved.push({ classified: { kind: 'excluded', reason: 'nikah-without-primary-sharaf', sharaf: classified.sharaf, sequenceRaw: classified.sequenceRaw || '', codeText: classified.codeText }, sourcePage, sourceRow });
+      // With no visit open at all, a Nikah marker now opens its OWN tentative pending — the
+      // mirror image of 'aq-marker-open'/'aq-marker-numbered' just above (same reasoning: a
+      // marker that happens to print BEFORE the row that would otherwise open its visit must
+      // not be discarded on sight). Confirmed directly against the real Tuesday-evening-
+      // Kandivali reference PDF's own Sr 01: its merged cell's own two N rows ("N-1"/"N-2")
+      // print FIRST, before even the bare Sr-number row that supplies "1" — the OLD design
+      // excluded both immediately, since nothing was open yet when they were seen. Pending
+      // still has NO primary type at this point (`pending.sharaf` stays '' — see
+      // openPending()'s own comment for `markerSharafForWarning`) — a REAL type/number
+      // arriving later (via the 'data'/'sharaf-open'/'sequence-only' branches above) still
+      // completes it exactly as before; closePending() itself now also recognizes a
+      // Nikah/numbered-MZ-only group as a legitimately resolvable visit (see its own comment)
+      // rather than always requiring `pending.sharaf` to be set — the genuinely orphaned case
+      // (closes with no number AND no type/markers to attach it to anything) still reports
+      // the SAME specific "nikah-without-primary-sharaf" warning as before, via
+      // `markerSharafForWarning`.
+      if (!pending) { openPending(classified, sourcePage, sourceRow); pending.sharaf = ''; }
+      if (!pending.sharaf && !pending.markerSharafForWarning) pending.markerSharafForWarning = classified.sharaf;
+      if (!pending.nikahMarkers.includes(classified.nikahNumber)) pending.nikahMarkers.push(classified.nikahNumber);
+      if (classified.addressText && !pending.addressText) pending.addressText = classified.addressText;
+      if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
+      absorbOnChance(classified);
       continue;
     }
 
@@ -768,15 +842,124 @@ function _parseSequenceRaw(raw) {
 // create) — the renderer gates everything else (default selection, Select All, preview,
 // creation) on `needsAqConfirmation` until the operator actually decides, exactly as the
 // standalone-only version of this feature already did.
+// "Standing rule: automatic folder name only for an explicit Q/M/Z primary" — confirmed
+// directly: an operator must explicitly choose the folder name for every OTHER visit shape,
+// even a single-option one (e.g. a lone "MZ-1" visit still requires confirming "07MZ" — never
+// silently applied just because it is the only sensible choice). Q/M/Z alone are "default" in
+// the sense this module's very first (pre-"QMZ Sequence Enhancements") design already treated
+// every recognized Sharaf as automatic; every type ADDED since then (MZ, O, AQ) — plus Nikah,
+// newly nameable on its own — now requires the operator's own action before a folder exists.
+const DEFAULT_AUTO_TYPES = new Set(['Q', 'M', 'Z']);
+
+// Human-readable labels for each folder-name-CHOICE candidate — deliberately separate from
+// qmzService.js's own LETTER_TYPE (which also covers Q/M/Z and the "-AQ"/aqeeqaIncluded
+// suffix mechanism this module's choice options never use) so a future change to one can
+// never silently affect the other's wording.
+const FOLDER_NAME_CHOICE_LABELS = { O: 'Olda', AQ: 'Aqeeqa', MZ: 'Majmui Ziyafat', N: 'Nikah' };
+
 function _normalizeEntry(dataRow, sourcePage, sourceRow) {
   const parsedSeq = _parseSequenceRaw(dataRow.sequenceRaw);
   if (!parsedSeq) {
     return { entry: null, warning: { sourcePage, sourceRow, reason: 'malformed-sequence-number', sequenceRaw: dataRow.sequenceRaw, sharaf: dataRow.sharaf } };
   }
   const aqMarkers = dataRow.aqMarkers || [];
+  const nikahMarkers = dataRow.nikahMarkers || [];
+  const mzMarkers = dataRow.mzMarkers || [];
   const isGroupedAq = !!dataRow.sharaf && aqMarkers.length > 0;
   const isStandaloneAq = !dataRow.sharaf && aqMarkers.length > 0;
+  // A grouped or standalone AQ visit's own confirm/decline action ALREADY produces the exact
+  // final folder name in one single operator action ("where an existing confirmation already
+  // names the exact folder, let that single action satisfy the [standing] rule") — never a
+  // second, separate folder-name-choice prompt on top of it, regardless of which base primary
+  // (Q/M/Z/O) the grouped case happens to carry.
   const needsAqConfirmation = isGroupedAq || isStandaloneAq;
+  const hasDefaultPrimary = DEFAULT_AUTO_TYPES.has(dataRow.sharaf);
+
+  const commonFields = {
+    sequence: parsedSeq.suffix ? `${parsedSeq.number}${parsedSeq.suffix}` : String(parsedSeq.number),
+    sourcePage, sourceRow,
+    // Nikah is additional information about this sequence, never part of its folder code on
+    // a visit that already has a real Q/M/Z (or AQ-confirmed) primary — `nikahMarkers` is one
+    // entry per DISTINCT marker (null for a bare "N", a positive integer for a numbered one —
+    // e.g. [null] for a single plain Nikah, [1, 2] for "N-1" and "N-2" on the same visit) so
+    // the renderer can show one chip per marker ("Nikah" / "Nikah 1" / "Nikah 2"); `nikahCount`/
+    // `hasNikah` stay derived from it for every existing caller that only needs the total.
+    nikahMarkers, nikahCount: nikahMarkers.length, hasNikah: nikahMarkers.length > 0,
+    // Mirrors nikahMarkers exactly, for numbered Majmui Ziyafat occurrences — see MZ_RE's own
+    // comment. Present on EVERY entry (not just ones needing a folder-name choice) so a
+    // Q/M/Z-primary visit that somehow also carries an MZ marker still shows its chip,
+    // mirroring Nikah's own unconditional precedent.
+    mzMarkers, mzCount: mzMarkers.length, hasMz: mzMarkers.length > 0,
+    onChance: !!dataRow.onChance,
+    warnings: [],
+  };
+
+  if (!hasDefaultPrimary && !needsAqConfirmation) {
+    // Generalized folder-name-CHOICE path — see this function's own DEFAULT_AUTO_TYPES
+    // comment. Builds the ordered set of candidate types actually present on this visit: at
+    // most one of O/AQ/MZ (dataRow.sharaf already resolved to exactly one of those, or ''),
+    // plus "N" whenever Nikah markers are present with no real primary at all. Exactly two
+    // candidates additionally offer their hyphenated combination (the real Tuesday-evening-
+    // Kandivali reference PDF's own Sr 01 acceptance case: "MZ"/"N"/"MZ-N") — three or more
+    // simultaneous candidates have no evidenced combined form in this product and are offered
+    // only individually, a deliberately conservative fallback rather than guessing a shape
+    // nothing has confirmed.
+    const candidates = [];
+    if (FOLDER_NAME_CHOICE_LABELS[dataRow.sharaf]) candidates.push({ key: dataRow.sharaf, label: FOLDER_NAME_CHOICE_LABELS[dataRow.sharaf] });
+    if (nikahMarkers.length > 0) candidates.push({ key: 'N', label: FOLDER_NAME_CHOICE_LABELS.N });
+    if (candidates.length === 0) {
+      // Nothing recognizable at all attached to this Sr (should not normally occur —
+      // _groupClassifiedRows only ever resolves a 'data' record once it has SOME type or
+      // marker — but never silently guessed if it somehow does).
+      return { entry: null, warning: { sourcePage, sourceRow, reason: 'sharaf-undetermined', sequenceRaw: dataRow.sequenceRaw, sharaf: dataRow.sharaf } };
+    }
+    const optionSpecs = candidates.map(c => ({ key: c.key, label: c.label, letters: c.key }));
+    if (candidates.length === 2) {
+      optionSpecs.push({ key: `${candidates[0].key}-${candidates[1].key}`, label: `${candidates[0].label} and ${candidates[1].label}`, letters: `${candidates[0].key}-${candidates[1].key}` });
+    }
+    const folderNameOptions = [];
+    for (const opt of optionSpecs) {
+      const code = formatCode(parsedSeq.number, opt.letters, parsedSeq.suffix, false);
+      const parsed = parseCode(code); // round-trip through the real model — never offer a choice createSequence() would reject
+      if (parsed) folderNameOptions.push({ key: opt.key, label: opt.label, letters: opt.letters, folderName: code });
+    }
+    if (folderNameOptions.length === 0) {
+      return { entry: null, warning: { sourcePage, sourceRow, reason: 'rejected-by-sequence-model', sequenceRaw: dataRow.sequenceRaw, sharaf: dataRow.sharaf } };
+    }
+    return {
+      entry: {
+        ...commonFields,
+        number: parsedSeq.number,
+        suffix: parsedSeq.suffix,
+        letter: null,
+        type: null,
+        folderName: null, // no automatic name — the operator has not chosen yet
+        needsFolderNameChoice: true,
+        folderNameOptions,
+      },
+      warning: null,
+    };
+  }
+
+  // "QMZ Included Aqeeqa" — a resolved visit's `dataRow.sharaf` is either a real primary type
+  // (GROUPED: the visit also carries one or more AQ markers as an addition — e.g. the real
+  // Gandhinagar reference PDF's own Sr 01, "Q" plus "A-1"/"A-2") or empty (STANDALONE: the
+  // visit's ONLY content is one or more AQ markers themselves — e.g. "Sequence 07 has Sharaf
+  // 'A-2'"). Either way `dataRow.aqMarkers` (never both empty and needing confirmation) is what
+  // decides `needsAqConfirmation`; an explicit "AQ" already printed as the primary type, with
+  // no markers at all, is unaffected (aqMarkers.length === 0 for it — that shape instead takes
+  // the folder-name-CHOICE path above, per the standing rule). The two outcomes genuinely
+  // differ, and the renderer's own review UI needs to tell them apart (see `isGroupedAq`
+  // below):
+  //   - GROUPED:     confirming appends "-AQ" to the real primary code ("01Q" -> "01Q-AQ");
+  //                  declining leaves the primary code itself eligible ("01Q").
+  //   - STANDALONE:  confirming makes the whole code "AQ" ("07" -> "07AQ"); declining excludes
+  //                  the entry entirely (no folder at all) — there is no primary code to fall
+  //                  back to.
+  // `entry.folderName` always shows the CONFIRMED candidate (what an explicit "Yes" would
+  // create) — the renderer gates everything else (default selection, Select All, preview,
+  // creation) on `needsAqConfirmation` until the operator actually decides, exactly as the
+  // standalone-only version of this feature already did.
   const baseLetter = isStandaloneAq ? 'AQ' : dataRow.sharaf;
 
   const declinedCode = formatCode(parsedSeq.number, baseLetter, parsedSeq.suffix, false);
@@ -796,34 +979,18 @@ function _normalizeEntry(dataRow, sourcePage, sourceRow) {
 
   return {
     entry: {
-      sequence: parsedSeq.suffix ? `${parsedSeq.number}${parsedSeq.suffix}` : String(parsedSeq.number),
+      ...commonFields,
       number: declinedParsed.number,
       suffix: declinedParsed.suffix,
       letter: declinedParsed.letter,
       type: declinedParsed.type || letterToType(declinedParsed.letter),
       folderName,
-      sourcePage,
-      sourceRow,
-      // Additive fields — every existing caller reading only .number/.letter/.type/
-      // .folderName/.sequence is unaffected, same pattern as createSequence()'s own
-      // `status` field. Nikah is additional information about this sequence, never part of
-      // its folder code (dataRow.sharaf alone — the primary type — already determined that
-      // above, via formatCode/parseCode, completely unchanged). `nikahMarkers` is one entry
-      // per DISTINCT marker (null for a bare "N", a positive integer for a numbered one —
-      // e.g. [null] for a single plain Nikah, [1, 2] for "N-1" and "N-2" on the same visit) so
-      // the renderer can show one chip per marker ("Nikah" / "Nikah 1" / "Nikah 2"); `nikahCount`/
-      // `hasNikah` stay derived from it for every existing caller that only needs the total.
-      nikahMarkers: dataRow.nikahMarkers || [],
-      nikahCount: (dataRow.nikahMarkers || []).length,
-      hasNikah: (dataRow.nikahMarkers || []).length > 0,
-      onChance: !!dataRow.onChance,
       ...(needsAqConfirmation ? {
         needsAqConfirmation: true,
         isGroupedAq,
         sourceMarkers: aqMarkers,
         declinedFolderName: isGroupedAq ? declinedCode : null, // standalone decline has no fallback code — it is excluded entirely
       } : {}),
-      warnings: [],
     },
     warning: null,
   };
@@ -964,9 +1131,12 @@ function _detectSections(rowRecords) {
     if (!cityLabel) warnings.push({ reason: 'city-undetermined' });
     if (s.prefixes.size > 1) warnings.push({ reason: 'mixed-code-prefixes', prefixes: [...s.prefixes] });
 
-    // Duplicate folderName detection WITHIN this section only — never across sections.
+    // Duplicate folderName detection WITHIN this section only — never across sections. A
+    // folder-name-CHOICE entry has `folderName: null` until the operator picks one (see
+    // _normalizeEntry's own needsFolderNameChoice comment) — skipped here so two or more such
+    // unresolved entries are never themselves flagged as duplicates of each other.
     const byFolder = new Map();
-    for (const e of s.entries) byFolder.set(e.folderName, [...(byFolder.get(e.folderName) || []), e.sourceRow]);
+    for (const e of s.entries) { if (e.folderName == null) continue; byFolder.set(e.folderName, [...(byFolder.get(e.folderName) || []), e.sourceRow]); }
     const duplicates = [...byFolder.entries()].filter(([, rows]) => rows.length > 1).map(([folderName, rows]) => ({ folderName, occurrences: rows }));
 
     // Numbering-gap detection — reported for operator review, never auto-"filled" or treated

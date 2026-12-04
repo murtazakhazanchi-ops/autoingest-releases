@@ -390,6 +390,19 @@ let _qprAqDecisions  = new Map();
 // declined (skipped) On-Chance visit is never created at all, regardless of its AQ state.
 // sectionId -> Map<entryKey, 'took-place'|'skipped'>.
 let _qprOcDecisions  = new Map();
+// "Standing rule: automatic folder name only for an explicit Q/M/Z primary" — a visit with no
+// default primary (entry.needsFolderNameChoice) needs the operator's own explicit choice among
+// entry.folderNameOptions before it has a folder name at all. Independent of (and orthogonal
+// to) the AQ/On-Chance decisions above — see _qprIsGated's own comment for how the three
+// combine. sectionId -> Map<entryKey, chosen option key (e.g. 'MZ'/'N'/'MZ-N')>.
+let _qprNameChoices  = new Map();
+// "Add an optional, free-typing Folder label field" — a per-visit, operator-typed suffix
+// appended to the resolved sequence code with one hyphen (e.g. "02Q" + "Maghrib Isha Namaz" ->
+// "02Q-Maghrib Isha Namaz"). Entirely separate from the sequence code / Sharaf choice / AQ /
+// On-Chance decisions above — see _qprFolderLabelFor's own comment for why it is never allowed
+// to satisfy any of those. sectionId -> Map<entryKey, raw typed string (untrimmed, so the
+// field can be re-rendered with the operator's own in-progress whitespace intact)>.
+let _qprFolderLabels = new Map();
 let _qprWorkspaceCityAtOpen = null; // _qmzEventContext.component.city, captured at import time
 // Stage 4 ("PDF-Assisted QMZ Workspace Folder Generation") — the Enroute checkbox is
 // deliberately GLOBAL, not per-section: Phase 6's own instruction is explicit that it
@@ -10680,6 +10693,15 @@ async function _qmzHandleRetryTagging() {
 function _qprEntryKey(entry) { return `p${entry.sourcePage}:r${entry.sourceRow}`; }
 function _qprNormalizeCityLabel(s) { return String(s ?? '').trim().toLowerCase(); }
 
+/** A client-side-only mirror of main/qmzService.js's own formatCode() (never AQ-included,
+ *  never labeled) — used purely for the creation PREVIEW's own sibling-conflict display,
+ *  which has no access to that main-process module. The real creation step always re-derives
+ *  and re-validates every code server-side via the authoritative formatCode/parseCode
+ *  (qmzService.js) regardless of what this preview shows — this never substitutes for that. */
+function _qprFormatBaseCode(number, letter, suffix) {
+  return String(number).padStart(2, '0') + String(suffix || '').toLowerCase() + String(letter).toUpperCase();
+}
+
 /** Splits a typed sequence string like "5a" into {number, suffix} for the validation IPC call.
  *  Purely a string-shaping step, not a validation rule — an unparsed/malformed string is still
  *  sent through (as NaN/empty), and the server-side qmzService.validateSequenceInput() is what
@@ -10695,28 +10717,82 @@ function _qprActiveSection() {
   return _qprParsed.sections.find(s => s.id === _qprActiveSectionId) || null;
 }
 
-/** Effective (corrected-or-original) values for one entry in the given section. */
+/** Effective (corrected-or-original) values for one entry in the given section — the resolved
+ *  BASE code only, never including the free-typed folder label (see _qprFinalFolderName,
+ *  which layers that on separately — "keep the sequence code, confirmed Sharaf choice, and
+ *  manual label as separate values"). */
 function _qprEffective(section, entry) {
   const key  = _qprEntryKey(entry);
   const corr = _qprCorrections.get(section.id)?.get(key);
-  // No manual correction — the code is the AQ-aware one (see _qprAqEffectiveCode's own
-  // comment: the confirmed/pending/standalone-declined candidate, or a GROUPED decline's own
-  // base code instead).
-  if (!corr) return { number: entry.number, letter: entry.letter, suffix: entry.suffix, code: _qprAqEffectiveCode(section, entry), edited: false, invalid: false, error: null };
+  if (!corr) {
+    // "Standing rule: automatic folder name only for an explicit Q/M/Z primary" — no manual
+    // correction yet on a folder-name-CHOICE entry: its code is whatever the operator has
+    // chosen among entry.folderNameOptions so far (null until they choose — see
+    // _qprIsNameChoiceGated's own comment for why that alone keeps it unselectable).
+    if (entry.needsFolderNameChoice) {
+      const opt = _qprNameChoiceOption(entry, _qprNameChoiceFor(section.id, key));
+      return { number: entry.number, letter: opt ? opt.letters : null, suffix: entry.suffix, code: opt ? opt.folderName : null, edited: false, invalid: false, error: null };
+    }
+    // No manual correction — the code is the AQ-aware one (see _qprAqEffectiveCode's own
+    // comment: the confirmed/pending/standalone-declined candidate, or a GROUPED decline's own
+    // base code instead).
+    return { number: entry.number, letter: entry.letter, suffix: entry.suffix, code: _qprAqEffectiveCode(section, entry), edited: false, invalid: false, error: null };
+  }
   if (corr.error) return { number: corr.number, letter: corr.letter, suffix: corr.suffix, code: null, edited: true, invalid: true, error: corr.error };
   return { number: corr.number, letter: corr.letter, suffix: corr.suffix, code: corr.code, edited: corr.code !== entry.folderName, invalid: false, error: null };
 }
 
-/** Folder-name -> occurrence count, using each entry's EFFECTIVE (corrected) code — recomputed
- *  on every render so an edit that creates or resolves a collision is reflected immediately
- *  (Phase 7's "recompute duplicate status when the operator edits a sequence or type"). Never
- *  mutates the parser's own original `section.duplicates` (that remains the as-extracted record). */
+// ── "Add an optional, free-typing Folder label" — a per-visit, operator-typed suffix. Entirely
+// separate from the sequence code / Sharaf choice / AQ / On-Chance decisions above (never
+// satisfies any of them — see _qprIsNameChoiceGated/_qprIsAqGated/_qprIsOcGated, none of which
+// this reads at all). ─────────────────────────────────────────────────────────────────────────
+
+function _qprFolderLabelFor(sectionId, entryKey) {
+  return _qprFolderLabels.get(sectionId)?.get(entryKey) ?? '';
+}
+
+function _qprSetFolderLabel(sectionId, entryKey, text) {
+  const bucket = _qprFolderLabels.get(sectionId) || new Map();
+  bucket.set(entryKey, text);
+  _qprFolderLabels.set(sectionId, bucket);
+}
+
+/** The exact final folder name shown in preview, created on disk, and used for photograph
+ *  routing: the resolved BASE code (_qprEffective) plus one hyphen and the operator's own
+ *  trimmed label, if any — internal spaces and Unicode text preserved verbatim, only
+ *  surrounding whitespace trimmed; an empty label adds no hyphen. Returns null when there is
+ *  no base code yet at all (an unresolved folder-name choice, an unresolved AQ/standalone
+ *  decline, or an invalid manual correction) — a label is never shown floating with nothing to
+ *  attach to. */
+function _qprFinalFolderName(section, entry) {
+  const eff = _qprEffective(section, entry);
+  if (!eff.code) return null;
+  const label = _qprFolderLabelFor(section.id, _qprEntryKey(entry)).trim();
+  return label ? `${eff.code}-${label}` : eff.code;
+}
+
+/** Validates this entry's own raw (untrimmed) folder-label text against the SAME check
+ *  qmzService.js's own createSequence() enforces server-side (window.QmzSequenceFormat is the
+ *  single shared source for both — see that module's own validateFolderLabel comment). An
+ *  empty/whitespace-only label is always valid (it simply adds nothing). */
+function _qprFolderLabelValidation(section, entry) {
+  const raw = _qprFolderLabelFor(section.id, _qprEntryKey(entry));
+  return window.QmzSequenceFormat.validateFolderLabel(raw);
+}
+
+/** Final-folder-name -> occurrence count, using each entry's EFFECTIVE (corrected) code AND
+ *  its own folder label — recomputed on every render so an edit that creates or resolves a
+ *  collision is reflected immediately (Phase 7's "recompute duplicate status when the
+ *  operator edits a sequence or type"). Using the FINAL name (not just the base code) means
+ *  two entries sharing a base code are correctly told apart once they carry different labels —
+ *  never mutates the parser's own original `section.duplicates` (that remains the
+ *  as-extracted record). */
 function _qprEffectiveDuplicates(section) {
   const counts = new Map();
   for (const entry of section.entries) {
-    const eff = _qprEffective(section, entry);
-    if (eff.invalid || !eff.code) continue;
-    counts.set(eff.code, (counts.get(eff.code) || 0) + 1);
+    const finalName = _qprFinalFolderName(section, entry);
+    if (!finalName) continue;
+    counts.set(finalName, (counts.get(finalName) || 0) + 1);
   }
   return counts;
 }
@@ -10793,14 +10869,56 @@ function _qprSetOcDecision(sectionId, entryKey, decision) {
   _qprOcDecisions.set(sectionId, bucket);
 }
 
+// ── "Standing rule: automatic folder name only for an explicit Q/M/Z primary" — the
+// generalized folder-name CHOICE, independent of (and orthogonal to) both AQ and On-Chance.
+// Keyed per entry exactly like them. ───────────────────────────────────────────────────────
+
+function _qprNameChoiceFor(sectionId, entryKey) {
+  return _qprNameChoices.get(sectionId)?.get(entryKey) || null;
+}
+
+/** The chosen folderNameOptions entry (key/label/letters/folderName), or null if none chosen
+ *  yet — looked up by whatever key _qprNameChoiceFor currently holds for this entry. */
+function _qprNameChoiceOption(entry, chosenKey) {
+  if (!chosenKey) return null;
+  return (entry.folderNameOptions || []).find(o => o.key === chosenKey) || null;
+}
+
+/** True while this entry needs a folder-name choice and none has been made yet. A manual
+ *  seq/type correction (the pre-existing `<select>` field) is ALSO an explicit operator
+ *  choice of folder name — it never leaves the entry stuck gated just because the operator
+ *  used that field instead of one of the dedicated choice buttons below. */
+function _qprIsNameChoiceGated(section, entry) {
+  if (!entry.needsFolderNameChoice) return false;
+  const key = _qprEntryKey(entry);
+  if (_qprCorrections.get(section.id)?.get(key)) return false;
+  return !_qprNameChoiceFor(section.id, key);
+}
+
+function _qprSetNameChoice(sectionId, entryKey, optionKey) {
+  const bucket = _qprNameChoices.get(sectionId) || new Map();
+  bucket.set(entryKey, optionKey);
+  _qprNameChoices.set(sectionId, bucket);
+}
+
 /** The combined selection gate — an entry is eligible for default selection/Select All/
- *  creation only once BOTH the AQ and On-Chance dimensions (whichever apply to it) are
- *  resolved in its favor. Mirrors this feature's own "keep visit occurrence and Sharaf
- *  interpretation independent" instruction: a skipped On-Chance visit is excluded regardless
- *  of its AQ answer, and a declined-but-GROUPED AQ visit is still eligible (under its base
- *  code) regardless of its On-Chance answer. */
+ *  creation only once EVERY dimension that applies to it (AQ, On-Chance, and now the folder-
+ *  name choice) is resolved in its favor. Mirrors this feature's own "keep visit occurrence
+ *  and Sharaf interpretation independent" instruction: a skipped On-Chance visit is excluded
+ *  regardless of its AQ answer, a declined-but-GROUPED AQ visit is still eligible (under its
+ *  base code) regardless of its On-Chance answer, and an unresolved folder-name choice gates
+ *  the entry regardless of either of the other two (there is no code to create yet at all). */
 function _qprIsGated(section, entry) {
-  return _qprIsOcGated(section, entry) || _qprIsAqGated(section, entry);
+  return _qprIsOcGated(section, entry) || _qprIsAqGated(section, entry) || _qprIsNameChoiceGated(section, entry);
+}
+
+/** The single, unified "is this row actually creatable right now" check — every call site
+ *  that was separately re-deriving `!eff.invalid && !gated` (default selection, Select All,
+ *  the Selected-count display, and the final creatable-entries list) now goes through this
+ *  one place, so a new requirement (here: an invalid folder label — see
+ *  _qprFolderLabelValidation's own comment) only ever needs to be added in one spot. */
+function _qprIsCreatable(section, entry) {
+  return !_qprEffective(section, entry).invalid && !_qprIsGated(section, entry) && _qprFolderLabelValidation(section, entry).ok;
 }
 
 // ── City suggestion (Phase 5D) — conservative, exact-normalized match only ─────────────────
@@ -10843,6 +10961,8 @@ function _qprOpenReview(parsed) {
   _qprCorrections  = new Map();
   _qprAqDecisions  = new Map(); // a new import always starts a fresh A/A1/A2 review — nothing carries over
   _qprOcDecisions  = new Map(); // ...and likewise for every On-Chance occurrence decision
+  _qprNameChoices  = new Map(); // ...and likewise for every folder-name choice
+  _qprFolderLabels = new Map(); // ...and likewise for every free-typed folder label
   _qprWorkspaceCityAtOpen = _qmzEventContext?.component?.city || null;
   _qprSuggestedSectionId  = parsed.fatal ? null : _qprComputeSuggestion(parsed.sections, _qprWorkspaceCityAtOpen);
   // Stage 4 — every new import starts a fresh, clean creation flow: default-checked Enroute,
@@ -10904,7 +11024,7 @@ function _qprSelectDefaultsForSection(sectionId) {
   // explicit operator confirmation (never a side effect of opening/navigating the review)
   // makes it eligible — same for a pending/skipped On-Chance occurrence (see _qprIsGated's
   // own comment for the combined gate).
-  _qprSelections.set(sectionId, new Set(section.entries.filter(e => !_qprIsGated(section, e)).map(_qprEntryKey)));
+  _qprSelections.set(sectionId, new Set(section.entries.filter(e => _qprIsCreatable(section, e)).map(_qprEntryKey)));
 }
 
 function _qprCloseReview() {
@@ -10918,6 +11038,8 @@ function _qprCloseReview() {
   _qprCorrections = new Map();
   _qprAqDecisions = new Map();
   _qprOcDecisions = new Map();
+  _qprNameChoices = new Map();
+  _qprFolderLabels = new Map();
   _qprWorkspaceCityAtOpen = null;
   _qprEnrouteChecked = true;
   _qprPreviewOpen    = false;
@@ -11166,12 +11288,36 @@ function _qprRenderAqConfirmations() {
   const section = _qprActiveSection();
   if (!section) { el.innerHTML = ''; return; }
 
-  const needsAny = section.entries.filter(e => e.needsAqConfirmation || e.onChance);
+  const needsAny = section.entries.filter(e => e.needsAqConfirmation || e.onChance || e.needsFolderNameChoice);
   if (!needsAny.length) { el.innerHTML = ''; return; }
 
   el.innerHTML = needsAny.map((entry) => {
     const key = _qprEntryKey(entry);
     const blocks = [];
+    if (entry.needsFolderNameChoice) {
+      // "Standing rule: automatic folder name only for an explicit Q/M/Z primary" — a manual
+      // seq/type correction on this SAME row already is an explicit folder-name choice (see
+      // _qprIsNameChoiceGated's own comment), so this block steps aside once one exists
+      // rather than asking the SAME question two different ways at once.
+      const corrected = _qprCorrections.get(section.id)?.get(key);
+      if (!corrected) {
+        const chosenKey = _qprNameChoiceFor(section.id, key);
+        const chosenOpt = _qprNameChoiceOption(entry, chosenKey);
+        const statusHtml = chosenOpt
+          ? `<span class="qpr-aq-status confirmed">Chosen — ${_qprEsc(chosenOpt.folderName)}</span>`
+          : `<span class="qpr-aq-status pending">Awaiting folder name</span>`;
+        const srDisplay = String(entry.number).padStart(2, '0') + (entry.suffix || '');
+        const buttons = (entry.folderNameOptions || []).map(opt =>
+          `<button class="qmz-action-btn qpr-name-choice-btn${chosenKey === opt.key ? ' chosen' : ''}" data-key="${_qprEsc(key)}" data-choice="${_qprEsc(opt.key)}">${_qprEsc(opt.folderName)} — ${_qprEsc(opt.label)}</button>`
+        ).join('');
+        blocks.push(`
+          <div class="qpr-aq-question">Which folder name should be used for sequence ${_qprEsc(srDisplay)}?</div>
+          <div class="qpr-aq-controls">
+            ${buttons}
+            ${statusHtml}
+          </div>`);
+      }
+    }
     if (entry.needsAqConfirmation) {
       const state = _qprAqStateFor(section.id, key);
       const statusHtml = state === 'confirmed'
@@ -11232,6 +11378,21 @@ function _qprHandleAqConfirmationClick(e) {
   const section = _qprActiveSection();
   if (!section) return;
 
+  const nameBtn = e.target.closest('.qpr-name-choice-btn');
+  if (nameBtn) {
+    const key = nameBtn.dataset.key;
+    const entry = section.entries.find(x => _qprEntryKey(x) === key);
+    if (!entry) return;
+    _qprSetNameChoice(section.id, key, nameBtn.dataset.choice);
+    // The operator can change their mind freely — choosing a DIFFERENT option just
+    // overwrites the previous one (_qprSetNameChoice always replaces, never merges) and this
+    // same one-shot gate-transition reaction re-fires exactly as any other decision click
+    // does (see this function's own comment on _qprApplyGateTransition).
+    _qprApplyGateTransition(section, entry);
+    _qprRender();
+    return;
+  }
+
   const aqBtn = e.target.closest('.qpr-aq-confirm-btn, .qpr-aq-decline-btn');
   if (aqBtn) {
     const key = aqBtn.dataset.key;
@@ -11277,14 +11438,18 @@ function _qprRenderEntryTable() {
   const rows = section.entries.map(entry => {
     const key = _qprEntryKey(entry);
     const eff = _qprEffective(section, entry);
-    const isDuplicate = !eff.invalid && eff.code && (duplicateCounts.get(eff.code) || 0) > 1;
-    // A pending/declined AQ marker or a pending/skipped On-Chance occurrence is never
-    // selectable — same unconditional "never trust eff.invalid alone" discipline this row
-    // already applies, just for the new combined gate (see _qprIsGated's own comment).
+    const finalName = _qprFinalFolderName(section, entry);
+    const isDuplicate = !eff.invalid && finalName && (duplicateCounts.get(finalName) || 0) > 1;
+    // A pending/declined AQ marker, a pending/skipped On-Chance occurrence, or an unresolved
+    // folder-name choice is never selectable — same unconditional "never trust eff.invalid
+    // alone" discipline this row already applies, just for the combined gate (see
+    // _qprIsGated's own comment).
     const gated = _qprIsGated(section, entry);
-    const checked = selected.has(key) && !eff.invalid && !gated;
+    const labelValidation = _qprFolderLabelValidation(section, entry);
+    const checked = selected.has(key) && !eff.invalid && !gated && labelValidation.ok;
     const aqState = entry.needsAqConfirmation ? _qprAqStateFor(section.id, key) : null;
     const ocState = entry.onChance ? _qprOcStateFor(section.id, key) : null;
+    const nameChoiceGated = entry.needsFolderNameChoice && !_qprCorrections.get(section.id)?.get(key) && !_qprNameChoiceFor(section.id, key);
     // A GROUPED decline is never "Declined" in the row's own status pill — its base code is
     // fully eligible (see _qprIsAqGated's own comment) — only a STANDALONE decline, or a
     // skipped On-Chance occurrence, permanently excludes the row for this review.
@@ -11292,12 +11457,14 @@ function _qprRenderEntryTable() {
     const ocSkipped = ocState === 'skipped';
     const statusHtml = eff.invalid
       ? `<span class="qpr-status-pill invalid" title="${_qprEsc(eff.error || 'Invalid')}">Invalid</span>`
+      : !labelValidation.ok
+        ? `<span class="qpr-status-pill invalid" title="${_qprEsc(labelValidation.error)}">Invalid Label</span>`
       : ocSkipped
         ? `<span class="qpr-status-pill declined" title="On-Chance visit skipped — not eligible for creation">Skipped</span>`
         : standaloneAqDeclined
           ? `<span class="qpr-status-pill declined" title="Declined — not eligible for creation">Declined</span>`
           : gated
-            ? `<span class="qpr-status-pill pending" title="Awaiting confirmation above">${entry.onChance && ocState !== 'took-place' ? 'Needs Occurrence' : 'Needs Confirmation'}</span>`
+            ? `<span class="qpr-status-pill pending" title="Awaiting confirmation above">${nameChoiceGated ? 'Needs Folder Name' : (entry.onChance && ocState !== 'took-place' ? 'Needs Occurrence' : 'Needs Confirmation')}</span>`
             : isDuplicate
               ? `<span class="qpr-status-pill duplicate" title="Duplicate folder name within this section">Duplicate</span>`
               : `<span class="qpr-status-pill valid">Valid</span>`;
@@ -11312,6 +11479,12 @@ function _qprRenderEntryTable() {
     // ("N1"/"N-1"/...) reads "Nikah <n>" (real Kandivali evening Sr 28's own "N-1" shape).
     const nikahHtml = (entry.nikahMarkers || []).map(n =>
       ` <span class="qpr-nikah-badge" title="Nikah will also take place during this sequence">${n != null ? `Nikah ${n}` : 'Nikah'}</span>`
+    ).join('');
+    // Mirrors nikahHtml exactly, for numbered Majmui Ziyafat occurrences (see MZ_RE's own
+    // comment in main/qmzProgramPdfParser.js) — present unconditionally, same as Nikah's own
+    // chip, regardless of whether THIS visit's folder name happens to be named after it.
+    const mzHtml = (entry.mzMarkers || []).map(n =>
+      ` <span class="qpr-nikah-badge" title="Majmui Ziyafat will also take place during this sequence">${n != null ? `Majmui Ziyafat ${n}` : 'Majmui Ziyafat'}</span>`
     ).join('');
     // "Show one chip per confirmed Aqeeqa" — ONLY for a GROUPED visit whose AQ question has
     // actually been CONFIRMED (never standalone — "01AQ" already fully expresses that on its
@@ -11331,29 +11504,53 @@ function _qprRenderEntryTable() {
     // than duplicating the same information two different ways on the same row.
     const aqMarkerHtml = (entry.needsAqConfirmation && !aqConfirmedChips) ? ` <span class="qpr-aq-marker-badge" title="Source Sharaf value(s) in the PDF">Sharaf: ${_qprEsc(entry.sourceMarkers.join(', '))}</span>` : '';
     const ocHtml = entry.onChance ? ` <span class="qpr-aq-marker-badge" title="Marked On Chance in the PDF">On Chance</span>` : '';
+    const chipsHtml = `${nikahHtml}${mzHtml}${aqConfirmedChips}${aqMarkerHtml}${ocHtml}`;
+    const srDisplay = eff.suffix ? `${eff.number}${eff.suffix}` : String(eff.number);
+    // The code portion lives in its OWN span (`.qpr-folder-name-code`) so the folder-label
+    // input's own `input` handler can update just this text node directly — never
+    // re-rendering the whole list (which would destroy the input's focus/caret mid-keystroke;
+    // see _qprHandleFolderLabelInput's own comment).
+    const codeSpan = !eff.code
+      ? `<span class="qpr-folder-name-code qpr-awaiting">Awaiting folder name</span>`
+      : `<span class="qpr-folder-name-code">${eff.edited ? `<span class="orig">${_qprEsc(entry.folderName)}</span>` : ''}${_qprEsc(finalName || eff.code)}</span>`;
     const folderHtml = eff.invalid
       ? `<span class="qpr-folder-name">—</span>`
-      : `<span class="qpr-folder-name">${eff.edited ? `<span class="orig">${_qprEsc(entry.folderName)}</span>` : ''}${_qprEsc(eff.code)}${nikahHtml}${aqConfirmedChips}${aqMarkerHtml}${ocHtml}</span>`;
+      : `<span class="qpr-folder-name">${codeSpan}${chipsHtml}</span>`;
+    // "Add an optional, free-typing Folder label" — positioned after the code/chips, before
+    // the status badge. Disabled while there is no base code at all yet (nothing to attach a
+    // label to) — re-enables itself the moment the operator resolves whatever is still
+    // gating this row, on the very next full render. "Show an inline error for invalid input"
+    // — a path-separator (or similar) label gets the same 'invalid' styling/title the seq/type
+    // fields already use for a rejected manual correction, and keeps the row unselectable
+    // (see `checked`/the checkbox's own `disabled` just below) until corrected — the operator
+    // can always see and fix it in place; nothing is silently reverted or stripped.
+    const labelFieldHtml = eff.invalid
+      ? ''
+      : `<input type="text" class="qpr-folder-label-field${labelValidation.ok ? '' : ' invalid'}" data-key="${_qprEsc(key)}" value="${_qprEsc(_qprFolderLabelFor(section.id, key))}" placeholder="Folder label (optional)" ${!eff.code ? 'disabled' : ''} ${labelValidation.ok ? '' : `title="${_qprEsc(labelValidation.error)}"`} aria-label="Folder label for sequence ${_qprEsc(srDisplay)}">`;
     return `
       <div class="qpr-entry-row${eff.invalid ? ' invalid' : ''}${gated ? ' aq-gated' : ''}" data-key="${_qprEsc(key)}">
-        <input type="checkbox" class="qpr-entry-check" data-key="${_qprEsc(key)}" ${checked ? 'checked' : ''} ${(eff.invalid || gated) ? 'disabled' : ''} aria-label="Select ${_qprEsc(eff.code || entry.folderName)}">
-        <input type="text" class="qpr-seq-field${eff.edited ? ' edited' : ''}" data-key="${_qprEsc(key)}" data-field="seq" value="${_qprEsc(eff.suffix ? `${eff.number}${eff.suffix}` : String(eff.number))}" maxlength="4" aria-label="Sequence number">
+        <input type="checkbox" class="qpr-entry-check" data-key="${_qprEsc(key)}" ${checked ? 'checked' : ''} ${(eff.invalid || gated || !labelValidation.ok) ? 'disabled' : ''} aria-label="Select ${_qprEsc(finalName || eff.code || entry.folderName || ('sequence ' + srDisplay))}">
+        <input type="text" class="qpr-seq-field${eff.edited ? ' edited' : ''}" data-key="${_qprEsc(key)}" data-field="seq" value="${_qprEsc(srDisplay)}" maxlength="4" aria-label="Sequence number">
         <select class="qpr-type-field${eff.edited ? ' edited' : ''}" data-key="${_qprEsc(key)}" data-field="type" aria-label="QMZ type">
           ${/* "QMZ Sequence Enhancements" — O/AQ added alongside Q/M/Z/MZ so a PDF-detected
                O/AQ entry has a matching <option> to select, and so a manual correction can
-               choose either new type too, same as any existing one. */ ''}
+               choose either new type too, same as any existing one. "N"/"MZ-N" are
+               deliberately NOT offered here — the standing rule's own dedicated choice
+               buttons (_qprRenderAqConfirmations) are the only way to reach those two, never
+               this generic correction field. */ ''}
           ${['Q', 'M', 'Z', 'MZ', 'O', 'AQ'].map(t => `<option value="${t}"${t === eff.letter ? ' selected' : ''}>${t}</option>`).join('')}
         </select>
         ${folderHtml}
+        ${labelFieldHtml}
         ${statusHtml}
       </div>`;
   }).join('');
   listEl.innerHTML = rows;
 
-  const eligibleCount = section.entries.filter(e => !_qprEffective(section, e).invalid && !_qprIsGated(section, e)).length;
+  const eligibleCount = section.entries.filter(e => _qprIsCreatable(section, e)).length;
   const selectedCount = [...selected].filter(k => {
     const entry = section.entries.find(e => _qprEntryKey(e) === k);
-    return entry && !_qprEffective(section, entry).invalid && !_qprIsGated(section, entry);
+    return entry && _qprIsCreatable(section, entry);
   }).length;
   if (selCountEl) selCountEl.textContent = `Selected: ${selectedCount} of ${eligibleCount}`;
 }
@@ -11411,13 +11608,49 @@ async function _qprHandleEntryCorrection(section, fieldEl) {
   _qprRenderEntryTable();
 }
 
+/** "Preserve keyboard focus and the caret while typing" — a full _qprRenderEntryTable() call
+ *  would replace the whole list's innerHTML on every keystroke and destroy the input's own
+ *  focus/caret immediately. This handler instead updates ONLY the state map and the one
+ *  adjacent `.qpr-folder-name-code` text node in THIS row — the input element itself is never
+ *  touched, so the browser's own native focus/caret/selection state survives untouched across
+ *  every keystroke. The checkbox/status-pill ("Invalid Label"/disabled state) still only
+ *  catch up on the next FULL render (the next click, section switch, or decision) — an
+ *  acceptable, deliberate trade-off for this one field, exactly as the instruction's own
+ *  "preserve focus" requirement implies no other field can make. */
+function _qprHandleFolderLabelInput(e) {
+  if (!e.target.matches('.qpr-folder-label-field')) return;
+  const section = _qprActiveSection();
+  if (!section) return;
+  const key = e.target.dataset.key;
+  const entry = section.entries.find(x => _qprEntryKey(x) === key);
+  if (!entry) return;
+
+  _qprSetFolderLabel(section.id, key, e.target.value);
+
+  const validation = _qprFolderLabelValidation(section, entry);
+  e.target.classList.toggle('invalid', !validation.ok);
+  if (validation.ok) e.target.removeAttribute('title'); else e.target.title = validation.error;
+
+  const row = e.target.closest('.qpr-entry-row');
+  const codeEl = row?.querySelector('.qpr-folder-name-code');
+  if (codeEl && !codeEl.classList.contains('qpr-awaiting')) {
+    const finalName = _qprFinalFolderName(section, entry);
+    // The original-code strikethrough (`.orig`, shown only after a manual seq/type
+    // correction) is a SEPARATE child node of this same span — preserved untouched here by
+    // only ever replacing the trailing text node, never the span's full innerHTML.
+    const origEl = codeEl.querySelector('.orig');
+    codeEl.textContent = finalName || '';
+    if (origEl) codeEl.insertBefore(origEl, codeEl.firstChild);
+  }
+}
+
 // ── Select All / Clear All (Phase 5E-5/6 — operate on the ACTIVE section's eligible entries only) ──
 function _qprSelectAll() {
   const section = _qprActiveSection();
   if (!section) return;
   const set = new Set();
   for (const entry of section.entries) {
-    if (!_qprEffective(section, entry).invalid && !_qprIsGated(section, entry)) set.add(_qprEntryKey(entry));
+    if (_qprIsCreatable(section, entry)) set.add(_qprEntryKey(entry));
   }
   _qprSelections.set(section.id, set);
   _qprRenderEntryTable();
@@ -11469,16 +11702,26 @@ function _qprSelectedCreatableEntries() {
   for (const entry of section.entries) {
     const key = _qprEntryKey(entry);
     if (!selected.has(key)) continue;
+    if (!_qprIsCreatable(section, entry)) continue; // defensive — should already be unselected, never trust that alone (now also covers an invalid folder label)
     const eff = _qprEffective(section, entry);
-    if (eff.invalid) continue; // defensive — should already be unselected, never trust that alone
-    if (_qprIsGated(section, entry)) continue; // same defense-in-depth for a pending/declined AQ marker or a pending/skipped On-Chance occurrence
     // Derived straight from the effective code string itself (never from entry.isGroupedAq
     // alone) so a manual seq/type correction on an AQ-confirmed row is still represented
     // correctly either way — "-AQ" is never possible on an explicit AQ entry (eff.letter
     // itself would be 'AQ', which qmzService.js's own formatCode/parseCode already refuse to
     // combine with it).
     const aqeeqaIncluded = eff.letter !== 'AQ' && /-AQ$/.test(eff.code || '');
-    out.push({ number: eff.number, letter: eff.letter, suffix: eff.suffix, code: eff.code, hasNikah: !!entry.hasNikah, aqeeqaIncluded });
+    out.push({
+      number: eff.number, letter: eff.letter, suffix: eff.suffix,
+      code: eff.code, // the BASE identity code — every existing AQ-sibling/duplicate check below keys on this, unaffected by any label
+      finalCode: _qprFinalFolderName(section, entry), // the exact name shown/created, with the label applied — see that function's own comment
+      label: _qprFolderLabelFor(section.id, key).trim(),
+      // "Standing rule... re-importing... with a different naming choice... must surface the
+      // existing-folder conflict" — every OTHER option the operator could have chosen for
+      // this same visit, so createSequence()'s own sibling check (main/qmzService.js) can
+      // recognize a differently-named folder as the SAME visit rather than a new one.
+      nameChoiceSiblingLetters: entry.needsFolderNameChoice ? (entry.folderNameOptions || []).map(o => o.letters).filter(l => l !== eff.letter) : [],
+      hasNikah: !!entry.hasNikah, aqeeqaIncluded,
+    });
   }
   return out;
 }
@@ -11493,16 +11736,21 @@ function _qprUpdateCreateButtonState() {
 // ── Creation preview (Phase 7) — pure, read-only computation for display only ──────────────
 function _qprBuildPreview() {
   const entries = _qprSelectedCreatableEntries();
+  // Every display/dedup/exists check below uses `finalCode` (the label-inclusive name — what
+  // would actually appear on disk), never the bare `code` — two entries sharing a base code
+  // but carrying DIFFERENT labels are genuinely different folder names, not duplicates of
+  // each other (see _qprEffectiveDuplicates's own comment for the same reasoning in the
+  // review table itself).
   const codeCounts = new Map();
-  for (const e of entries) codeCounts.set(e.code, (codeCounts.get(e.code) || 0) + 1);
+  for (const e of entries) codeCounts.set(e.finalCode, (codeCounts.get(e.finalCode) || 0) + 1);
 
   const toCreate = [];
   const exists   = [];
   const blocked  = [];
   const seen     = new Set();
   for (const e of entries) {
-    if (codeCounts.get(e.code) > 1) {
-      if (!seen.has(e.code)) { blocked.push({ code: e.code, reason: 'duplicate selection' }); seen.add(e.code); }
+    if (codeCounts.get(e.finalCode) > 1) {
+      if (!seen.has(e.finalCode)) { blocked.push({ code: e.finalCode, reason: 'duplicate selection' }); seen.add(e.finalCode); }
       continue;
     }
     // "QMZ Included Aqeeqa" re-import conflict — surfaced HERE, in the preview, rather than
@@ -11510,17 +11758,40 @@ function _qprBuildPreview() {
     // all. The sibling check mirrors createSequence()'s own authoritative one exactly (same
     // "-AQ" suffix semantics) — never a silent double-create, and never an automatic rename
     // of a folder that may already contain photographs (per this feature's own instruction).
+    // Keyed on the BASE `e.code` (never `finalCode`) — a label never participates in this
+    // dimension of identity.
     const siblingCode = /-AQ$/.test(e.code) ? e.code.slice(0, -3) : (e.letter !== 'AQ' ? `${e.code}-AQ` : null);
     const siblingExists = siblingCode && (_qmzData?.sequences || []).some(s => s.code === siblingCode);
     if (siblingExists) {
-      blocked.push({ code: e.code, reason: `${siblingCode} already exists for this visit — would create a second, separate folder` });
+      blocked.push({ code: e.finalCode, reason: `${siblingCode} already exists for this visit — would create a second, separate folder` });
+      continue;
+    }
+    // "Standing rule... re-importing... with a different naming choice... must surface the
+    // existing-folder conflict" — mirrors createSequence()'s own nameChoiceSiblingLetters
+    // check, for the SAME reason: shown here in the preview, not only discovered at the
+    // actual creation step.
+    const nameChoiceSibling = (e.nameChoiceSiblingLetters || [])
+      .map(l => _qprFormatBaseCode(e.number, l, e.suffix))
+      .find(siblingBase => (_qmzData?.sequences || []).some(s => s.code === siblingBase || s.code.startsWith(`${siblingBase}-`)));
+    if (nameChoiceSibling) {
+      blocked.push({ code: e.finalCode, reason: `${nameChoiceSibling} already exists for this visit — choosing a different folder name would create a second, separate folder` });
+      continue;
+    }
+    // "Add an optional, free-typing Folder label" — re-importing the SAME visit under a
+    // DIFFERENT label (or no label at all, where one already exists) must surface a conflict
+    // here too, before the operator ever confirms — mirrors createSequence()'s own
+    // label-sibling check exactly (same reasoning: never a silent second folder, never an
+    // automatic rename).
+    const labelSibling = (_qmzData?.sequences || []).find(s => s.number === e.number && s.letter === e.letter && s.suffix === e.suffix && s.code !== e.finalCode && (s.code === e.code || s.code.startsWith(`${e.code}-`)));
+    if (labelSibling) {
+      blocked.push({ code: e.finalCode, reason: `${labelSibling.code} already exists for this visit — a different label would create a second, separate folder` });
       continue;
     }
     // _qmzData is the ALREADY-open workspace's own live scan — reused here rather than a fresh
     // IPC round-trip purely for the PREVIEW's display; the real creation step re-checks disk
     // state itself server-side regardless of what this preview shows.
-    const onDiskAlready = (_qmzData?.sequences || []).some(s => s.code === e.code);
-    (onDiskAlready ? exists : toCreate).push(e.code);
+    const onDiskAlready = (_qmzData?.sequences || []).some(s => s.code === e.finalCode);
+    (onDiskAlready ? exists : toCreate).push(e.finalCode);
   }
 
   const workspaceCity = _qmzEventContext?.component?.city || null;
@@ -11639,7 +11910,7 @@ async function _qprConfirmCreate() {
   try {
     resp = await window.api.qmzCreateReviewedSequences({
       qmzRoot: _qmzRoot, // read fresh at call time, not captured when the PDF was imported
-      entries: entries.map(e => ({ number: e.number, letter: e.letter, suffix: e.suffix, hasNikah: !!e.hasNikah, aqeeqaIncluded: !!e.aqeeqaIncluded })),
+      entries: entries.map(e => ({ number: e.number, letter: e.letter, suffix: e.suffix, hasNikah: !!e.hasNikah, aqeeqaIncluded: !!e.aqeeqaIncluded, nameChoiceSiblingLetters: e.nameChoiceSiblingLetters || [], label: e.label || '' })),
       includeEnroute: _qprEnrouteChecked,
     });
   } catch (err) {
@@ -11865,6 +12136,11 @@ function _qprRenderCreateResults(resp, section) {
   // change, so binding per-row listeners would leak; delegation also means the DOM doesn't
   // need to be re-queried after _qprRenderEntryTable() replaces its innerHTML.
   document.getElementById('qprEntryList')?.addEventListener('change', _qprHandleEntryListChange);
+  // "Preserve keyboard focus and the caret while typing" — a dedicated 'input' listener (not
+  // routed through _qprHandleEntryListChange's 'change', which only fires on blur) so the
+  // folder label updates live, every keystroke; see _qprHandleFolderLabelInput's own comment
+  // for why this never triggers a full _qprRenderEntryTable() re-render.
+  document.getElementById('qprEntryList')?.addEventListener('input', _qprHandleFolderLabelInput);
   // Delegated for the same leak-avoiding reason — the confirmation block is re-rendered on
   // every decision (and on every section switch).
   document.getElementById('qprAqConfirmations')?.addEventListener('click', _qprHandleAqConfirmationClick);

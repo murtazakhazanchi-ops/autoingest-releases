@@ -37,7 +37,33 @@
   // express "this group excludes that alternative" cleanly); qmzService.js's parseCode()
   // is the authoritative place that rejects it, exactly like it already is for every other
   // semantic (not just shape) rule this module doesn't itself enforce.
-  const SEQ_RE = /^(\d{2})([a-z]?)(MZ|AQ|Q|M|Z|O)(-AQ)?$/;
+  //
+  // "Standing rule: automatic folder name only for an explicit Q/M/Z primary" added two more
+  // PRIMARY-type alternatives, both operator-CHOSEN (never auto-applied) by the PDF review
+  // workflow's own "which folder name should be used" question — see
+  // main/qmzProgramPdfParser.js's own needsFolderNameChoice comment:
+  //   - "N" — a visit whose ONLY recognized content is one or more Nikah markers (no real
+  //     Q/M/Z/O/AQ primary at all), the operator chooses to name the folder after Nikah alone
+  //     (e.g. "01N"). Distinct from the ordinary case where Nikah is just an ADDITIONAL chip
+  //     on a visit that already has a real Q/M/Z primary — there, Nikah never changes the
+  //     folder name at all (unchanged, pre-existing behavior).
+  //   - "MZ-N" — the SAME visit also carries one or more numbered Majmui Ziyafat markers, and
+  //     the operator chooses to name the folder after BOTH (e.g. "01MZ-N" — the real Tuesday-
+  //     evening-Kandivali reference PDF's own Sr 01 acceptance case: N-1/N-2/N-3 and MZ-1,
+  //     with no other primary type anywhere in the visit). Listed as its own literal
+  //     alternative (not reusing the "-AQ" trailing-group mechanism above) because it means
+  //     something different — a CHOSEN compound name, not an additive "also includes" marker
+  //     — and because "MZ-N-AQ" (combining both mechanisms) is not a combination any evidenced
+  //     real visit needs; qmzProgramPdfParser.js's own folder-name-choice logic never offers
+  //     that combination. Listed before plain "MZ" in the alternation purely so a future
+  //     reader scanning top-to-bottom sees the longer, more specific form first — current
+  //     alternation order (bare "MZ" already precedes "AQ"/"Q"/etc.) means this placement
+  //     doesn't actually change which alternative wins for any input: "MZ-N" and "MZ" differ
+  //     from their very first character after "MZ" (a literal hyphen vs. end-of-type), so a
+  //     regex engine's natural left-to-right alternation already tries the right one for any
+  //     given input — verified directly against both "01MZ" and "01MZ-N" round-tripping
+  //     through isValidSequenceCode() correctly.
+  const SEQ_RE = /^(\d{2})([a-z]?)(MZ-N|MZ|AQ|Q|M|Z|O|N)(-AQ)?$/;
 
   function isValidSequenceCode(code) {
     return typeof code === 'string' && SEQ_RE.test(code);
@@ -78,7 +104,27 @@
     return null;
   }
 
-  const exportsObj = { SEQ_RE, isValidSequenceCode, LETTER_MAX, MAX_SEQUENCE_NUMBER, nextAvailableSuffix };
+  // "Add an optional, free-typing Folder label field" — the SAME path-separator/identity
+  // check main/qmzService.js's own validatePhotographerName() already established (a label is
+  // exactly one directory-name component, never a path), extracted here so the renderer's own
+  // LIVE inline-error check (as the operator types, with no IPC round-trip — a round-trip per
+  // keystroke risks a stale response landing after further typing, exactly the kind of race
+  // this module's own "preserve caret while typing" requirement must avoid) and
+  // qmzService.js's own server-side creation-time check can never drift apart. An empty label
+  // is always valid here — ordinary space/hyphen/Unicode text is untouched; this is strictly a
+  // path-safety check, not a character-set whitelist.
+  const UNSAFE_PATH_CHARS_RE = /[\\/\0]/;
+  const DRIVE_LETTER_RE      = /^[a-zA-Z]:$/;
+  function validateFolderLabel(label) {
+    const trimmed = String(label ?? '').trim();
+    if (!trimmed) return { ok: true, label: '' };
+    if (trimmed === '.' || trimmed === '..') return { ok: false, error: `Invalid folder label: ${JSON.stringify(trimmed)}` };
+    if (UNSAFE_PATH_CHARS_RE.test(trimmed)) return { ok: false, error: `Folder label cannot contain a path separator: ${JSON.stringify(trimmed)}` };
+    if (DRIVE_LETTER_RE.test(trimmed)) return { ok: false, error: `Invalid folder label: ${JSON.stringify(trimmed)}` };
+    return { ok: true, label: trimmed };
+  }
+
+  const exportsObj = { SEQ_RE, isValidSequenceCode, LETTER_MAX, MAX_SEQUENCE_NUMBER, nextAvailableSuffix, validateFolderLabel };
 
   if (typeof module === 'object' && module.exports) {
     module.exports = exportsObj;

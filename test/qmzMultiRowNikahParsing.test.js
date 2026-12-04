@@ -145,12 +145,22 @@ function buildMultiPagePdf(specsPerPage) {
   return Buffer.from(out, 'latin1');
 }
 
+// "Standing rule: automatic folder name only for an explicit Q/M/Z primary" — an MZ/O/AQ (or
+// Nikah-only) entry has `folderName: null` until the operator chooses among
+// `folderNameOptions` (see qmzProgramPdfParser.js's own needsFolderNameChoice comment); these
+// two test helpers fall back to the single/first pending option so every PRE-EXISTING
+// assertion below (written for the OLD "every recognized type auto-names itself" behavior)
+// still exercises the same code string it always did, without needing to know which path
+// produced it.
+function displayCode(e) {
+  return e.folderName || (e.folderNameOptions && e.folderNameOptions[0] && e.folderNameOptions[0].folderName) || null;
+}
 function entryCodes(result) {
-  return result.sections.flatMap(s => s.entries.map(e => e.folderName));
+  return result.sections.flatMap(s => s.entries.map(displayCode));
 }
 function findEntry(result, folderName) {
   for (const s of result.sections) {
-    const e = s.entries.find(x => x.folderName === folderName);
+    const e = s.entries.find(x => displayCode(x) === folderName);
     if (e) return e;
   }
   return null;
@@ -232,16 +242,20 @@ async function main() {
   });
 
   // ── 9. N-only sequence (no primary Sharaf anywhere) ───────────────────────────────────────
-  await t('9. N-only sequence: never invents Q/M/Z, flagged for review', async () => {
+  await t('9. N-only sequence: never invents Q/M/Z, but — per the "standing rule" — is now a legitimate visit needing the operator\'s own folder-name choice ("02N"), not an excluded/flagged row', async () => {
     const r = await parser.parseProgramPdf(buildPdf([
       { full: [1, 'Prior', 'Q', 'ABC-0001'] },
       { seqOnly: 2 },
       { nikah: ['Someone', 'ABC-0002'] },
       { full: [3, 'Next', 'Q', 'ABC-0003'] },
     ]));
-    assert.ok(!entryCodes(r).some(c => c.startsWith('02')), 'must never invent a type for sequence 2');
-    const excluded = r.sections[0].excludedRows;
-    assert.ok(excluded.some(x => x.reason === 'no-sequence-number' && x.sequenceRaw === '2'));
+    assert.ok(!entryCodes(r).some(c => c.startsWith('02') && c !== '02N'), 'must never invent a Q/M/Z/O/AQ type for sequence 2');
+    assert.equal(r.sections[0].excludedRows.length, 0, 'no longer excluded at all — it is a resolvable visit, just an unresolved one');
+    const entry = r.sections[0].entries.find(e => e.number === 2);
+    assert.ok(entry, 'sequence 2 is a real entry');
+    assert.equal(entry.folderName, null);
+    assert.equal(entry.needsFolderNameChoice, true);
+    assert.deepStrictEqual(entry.folderNameOptions, [{ key: 'N', label: 'Nikah', letters: 'N', folderName: '02N' }]);
   });
 
   // ── 10. Vertically merged Sr cells (the real Coimbatore mechanism itself) ─────────────────

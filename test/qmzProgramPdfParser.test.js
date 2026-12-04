@@ -209,7 +209,10 @@ let _parse;
       assert.equal(r.sections.length, 2);
     });
     await t('B2: City A correctly identified with its own entries, independent numbering', () => {
-      assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderName), ['01Q', '02Q', '03Q', '04Q', '05Q', '05aMZ', '05bMZ', '06Q', '07Q']);
+      // MZ entries have no automatic folderName (standing rule: only Q/M/Z are automatic —
+      // see B5/B6) — their single pending choice option is what WOULD become the folder name.
+      const displayCode = (e) => e.folderName || (e.folderNameOptions && e.folderNameOptions[0].folderName);
+      assert.deepStrictEqual(r.sections[0].entries.map(displayCode), ['01Q', '02Q', '03Q', '04Q', '05Q', '05aMZ', '05bMZ', '06Q', '07Q']);
     });
     await t('B3: City B correctly identified — numbering reset does NOT merge it into City A', () => {
       assert.deepStrictEqual(r.sections[1].entries.map(e => e.folderName), ['01M', '02Q', '03Q']);
@@ -218,18 +221,23 @@ let _parse;
       assert.equal(r.sections[1].cityLabel, 'TestCityB');
       assert.equal(r.sections[1].cityConfidence, 'high');
     });
-    await t('B5: 05aMZ extracted correctly — number 5, suffix "a", combined type MZ', () => {
-      const e = r.sections[0].entries.find(x => x.folderName === '05aMZ');
+    await t('B5: 05aMZ extracted correctly — number 5, suffix "a", combined type MZ, awaiting the standing-rule folder-name choice', () => {
+      const e = r.sections[0].entries.find(x => x.folderNameOptions && x.folderNameOptions[0].folderName === '05aMZ');
       // "QMZ Sequence Enhancements" relabeled MZ's display type from "Majlis + Ziyafat" to
-      // "Majmui Ziyafat" — MZ itself is unchanged, only this string.
-      assert.ok(e); assert.equal(e.number, 5); assert.equal(e.suffix, 'a'); assert.equal(e.letter, 'MZ'); assert.equal(e.type, 'Majmui Ziyafat');
+      // "Majmui Ziyafat" — MZ itself is unchanged, only this string. "Standing rule:
+      // automatic folder name only for an explicit Q/M/Z primary" means MZ is no longer
+      // auto-resolved (letter/type/folderName stay null) — the operator must still confirm
+      // "05aMZ" via the single pending choice option before it becomes real.
+      assert.ok(e); assert.equal(e.number, 5); assert.equal(e.suffix, 'a'); assert.equal(e.letter, null); assert.equal(e.folderName, null);
+      assert.equal(e.needsFolderNameChoice, true);
+      assert.deepStrictEqual(e.folderNameOptions.map(o => o.key), ['MZ']);
     });
     await t('B6: 05bMZ extracted correctly', () => {
-      const e = r.sections[0].entries.find(x => x.folderName === '05bMZ');
-      assert.ok(e); assert.equal(e.suffix, 'b'); assert.equal(e.letter, 'MZ');
+      const e = r.sections[0].entries.find(x => x.folderNameOptions && x.folderNameOptions[0].folderName === '05bMZ');
+      assert.ok(e); assert.equal(e.suffix, 'b'); assert.equal(e.letter, null);
     });
     await t('B7: MZ preserved as ONE combined type — never split into a separate M and Z entry', () => {
-      assert.ok(!r.sections[0].entries.some(e => e.folderName === '05aM' || e.folderName === '05aZ'));
+      assert.ok(!r.sections[0].entries.some(e => (e.folderNameOptions || []).some(o => o.folderName === '05aM' || o.folderName === '05aZ')));
     });
     await t('B8: repeated sequence numbers across the two cities are not flagged as duplicates', () => {
       assert.deepStrictEqual(r.sections[0].duplicates, []);
@@ -256,15 +264,16 @@ let _parse;
     const r = await _parse(pdf);
     assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderName), ['01Q', '02M', '10Q']);
   });
-  await t('C2: 5aMZ / 5bMZ -> 05aMZ / 05bMZ through the real parser', async () => {
+  await t('C2: 5aMZ / 5bMZ -> 05aMZ / 05bMZ through the real parser (as the pending folder-name-choice option — MZ is no longer automatic)', async () => {
     const pdf = buildTable([y => dataRow(y, '5a', 'Person', 'MZ', 'X-0001'), y => dataRow(y, '5b', 'Person', 'MZ', 'X-0002')]);
     const r = await _parse(pdf);
-    assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderName), ['05aMZ', '05bMZ']);
+    assert.deepStrictEqual(r.sections[0].entries.map(e => e.folderNameOptions[0].folderName), ['05aMZ', '05bMZ']);
   });
-  await t('C3: an uppercase source suffix still normalizes to a lowercase folder name', () => {
+  await t('C3: an uppercase source suffix still normalizes to a lowercase folder name (in the pending MZ choice option)', () => {
     const { entry } = P._normalizeEntry({ kind: 'data', sequenceRaw: '5A', sharaf: 'MZ' }, 1, 1);
     assert.ok(entry);
-    assert.equal(entry.folderName, '05aMZ', 'canonical output must be lowercase regardless of source case');
+    assert.equal(entry.folderName, null);
+    assert.equal(entry.folderNameOptions[0].folderName, '05aMZ', 'canonical output must be lowercase regardless of source case');
     assert.equal(entry.suffix, 'a');
   });
 
@@ -659,12 +668,14 @@ let _parse;
     assert.ok(r.sections[0].excludedRows.some(x => x.reason === 'unrecognized-sharaf' && x.sharaf === 'A3'),
       'A3 must never be silently treated as Aqeeqa — the marker handling is scoped to exactly A/A1/A2');
   });
-  await t('J4: an explicit "AQ" already printed in the PDF is never marked needsAqConfirmation (existing behavior preserved)', async () => {
+  await t('J4: an explicit "AQ" already printed in the PDF is never marked needsAqConfirmation, but DOES need the standing-rule folder-name choice (only Q/M/Z are automatic)', async () => {
     const pdf = buildTable([y => dataRow(y, '1', 'Person One', 'AQ', 'TCA-0001')]);
     const r = await _parse(pdf);
     const entry = r.sections[0].entries[0];
-    assert.equal(entry.folderName, '01AQ');
-    assert.equal(entry.needsAqConfirmation, undefined, 'an explicit AQ must never require operator confirmation');
+    assert.equal(entry.needsAqConfirmation, undefined, 'an explicit AQ must never require the AQ-grouping confirmation specifically');
+    assert.equal(entry.folderName, null, 'no automatic name — only Q/M/Z get one for free');
+    assert.equal(entry.needsFolderNameChoice, true);
+    assert.deepStrictEqual(entry.folderNameOptions.map(o => o.folderName), ['01AQ']);
   });
   await t('J5: two different Sr numbers sharing the SAME marker text are both tagged, independently of each other', async () => {
     const pdf = buildTable([
@@ -933,6 +944,87 @@ let _parse;
     const r = await _parse(pdf);
     assert.deepStrictEqual(r.sections[0].entries[0].nikahMarkers, []);
     assert.ok(r.sections[0].excludedRows.some(x => x.reason === 'unrecognized-sharaf' && x.sharaf === 'N0'));
+  });
+
+  // ═══════════════════ GROUP O — numbered Majmui Ziyafat markers, and the standing rule that
+  // only an explicit Q/M/Z primary gets an automatic folder name. Confirmed directly against
+  // the real Tuesday-evening-Kandivali reference PDF ("Tue Eve Kan.pdf") — page 1's own Sr 01
+  // merged cell spans two Nikah rows (N-1/N-2), then a bare Sr-number row with no Sharaf at
+  // all (Mode/Time/Map only), then a third Nikah row (N-3), then "MZ-1" — no Q/M/Z anywhere in
+  // the visit. ═══════════════════
+  console.log('=== GROUP O: numbered Majmui Ziyafat markers and the folder-name-choice standing rule ===');
+  await t('O1: the real Tue-Eve-Kandivali Sr 01 acceptance shape — two Nikah rows BEFORE the bare Sr number, a third Nikah AFTER, then a numbered MZ marker with no number of its own — resolves to ONE entry needing a folder-name choice among MZ/N/MZ-N', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'Escort A', x: centeredNameX('Escort A'), y }, { text: 'N-1', x: COL.sharaf, y }, { text: 'KAN-0094', x: COL.code, y }], // Nikah rows print BEFORE the Sr number
+      y => [{ text: 'Escort B', x: centeredNameX('Escort B'), y }, { text: 'N-2', x: COL.sharaf, y }, { text: 'KAN-0095', x: COL.code, y }],
+      y => [{ text: '1', x: COL.no, y }, { text: 'Car', x: COL.floor, y }], // bare Sr number, no Sharaf at all — Mode/Time/Map only in the real PDF
+      y => [{ text: 'Escort C', x: centeredNameX('Escort C'), y }, { text: 'N-3', x: COL.sharaf, y }, { text: 'KAN-0123', x: COL.code, y }],
+      y => [{ text: 'Person One', x: centeredNameX('Person One'), y }, { text: 'MZ-1', x: COL.sharaf, y }, { text: 'KAN-0151', x: COL.code, y }],
+      y => dataRow(y, '2', 'Person Two', 'Q', 'KAN-0111'),
+    ]);
+    const r = await _parse(pdf);
+    assert.equal(r.sections[0].excludedRows.length, 0, 'none of the four Sr-01 rows should produce any warning once fully reconstructed');
+    assert.equal(r.sections[0].entries.length, 2, 'exactly one entry for Sr 01, one for Sr 02 — never four separate rows');
+    const sr01 = r.sections[0].entries[0];
+    assert.equal(sr01.number, 1);
+    assert.deepStrictEqual(sr01.nikahMarkers, [1, 2, 3]);
+    assert.deepStrictEqual(sr01.mzMarkers, [1]);
+    assert.equal(sr01.folderName, null, 'no automatic name — the operator has not chosen yet');
+    assert.equal(sr01.needsFolderNameChoice, true);
+    assert.deepStrictEqual(sr01.folderNameOptions.map(o => o.folderName), ['01MZ', '01N', '01MZ-N']);
+    assert.deepStrictEqual(sr01.folderNameOptions.map(o => o.key), ['MZ', 'N', 'MZ-N']);
+    const sr02 = r.sections[0].entries[1];
+    assert.equal(sr02.folderName, '02Q', 'Sr 02 is an ordinary Q visit, completely unaffected');
+    assert.deepStrictEqual(sr02.nikahMarkers, [], 'Sr 02 never inherits Sr 01\'s own markers');
+  });
+  await t('O2: numbered MZ forms with and without a hyphen, and multi-digit, are all recognized ("MZ2", "MZ-3", "MZ4")', async () => {
+    for (const [marker, expected] of [['MZ2', 2], ['MZ-3', 3], ['MZ4', 4]]) {
+      const pdf = buildTable([y => dataRow(y, '7', 'Person', marker, 'X-0001')]);
+      const r = await _parse(pdf);
+      assert.deepStrictEqual(r.sections[0].entries[0].mzMarkers, [expected], `"${marker}" must parse to occurrence ${expected}`);
+      assert.equal(r.sections[0].excludedRows.length, 0, `"${marker}" must never be reported as unrecognized-sharaf`);
+    }
+  });
+  await t('O3: a visit with ONLY a single numbered MZ marker (no Nikah) still requires the operator to choose "07MZ" — never auto-applied, even though it is the only sensible option', async () => {
+    const pdf = buildTable([y => dataRow(y, '7', 'Person', 'MZ-1', 'X-0001')]);
+    const r = await _parse(pdf);
+    const e = r.sections[0].entries[0];
+    assert.equal(e.folderName, null);
+    assert.equal(e.needsFolderNameChoice, true);
+    assert.deepStrictEqual(e.folderNameOptions, [{ key: 'MZ', label: 'Majmui Ziyafat', letters: 'MZ', folderName: '07MZ' }]);
+  });
+  await t('O4: a visit whose ONLY content is Nikah markers and a number (no MZ, no Q/M/Z) requires choosing "01N"', async () => {
+    const pdf = buildTable([
+      y => [{ text: 'Escort A', x: centeredNameX('Escort A'), y }, { text: 'N-1', x: COL.sharaf, y }, { text: 'X-0001', y, x: COL.code }],
+      y => [{ text: '1', x: COL.no, y }],
+      y => dataRow(y, '2', 'Person Two', 'Q', 'X-0002'),
+    ]);
+    const r = await _parse(pdf);
+    const sr01 = r.sections[0].entries.find(e => e.number === 1);
+    assert.equal(sr01.folderName, null);
+    assert.deepStrictEqual(sr01.folderNameOptions, [{ key: 'N', label: 'Nikah', letters: 'N', folderName: '01N' }]);
+  });
+  await t('O5: explicit standalone "O" (Olda) also requires the standing-rule choice, offering a single option "07O"', async () => {
+    const pdf = buildTable([y => dataRow(y, '7', 'Person', 'O', 'X-0001')]);
+    const r = await _parse(pdf);
+    const e = r.sections[0].entries[0];
+    assert.equal(e.folderName, null);
+    assert.deepStrictEqual(e.folderNameOptions, [{ key: 'O', label: 'Olda', letters: 'O', folderName: '07O' }]);
+  });
+  await t('O6: preserved established behavior — a visit with a real primary Q plus a Nikah marker (Sr 06 shape) is NEVER gated by the standing rule and stays automatically named', async () => {
+    // Type-first, number on the next row, then a bare "N" row — the real multi-row shape (a
+    // self-contained 'data' row would close its pending immediately, before the trailing N
+    // could attach).
+    const pdf = buildTable([
+      y => [{ text: 'Person', x: centeredNameX('Person'), y }, { text: 'Q', x: COL.sharaf, y }, { text: 'KAN-0136', x: COL.code, y }],
+      y => [{ text: '6', x: COL.no, y }],
+      y => naRow(y, 'Escort', 'KAN-0137'),
+    ]);
+    const r = await _parse(pdf);
+    const e = r.sections[0].entries[0];
+    assert.equal(e.folderName, '06Q');
+    assert.equal(e.needsFolderNameChoice, undefined);
+    assert.deepStrictEqual(e.nikahMarkers, [null]);
   });
 
   console.log(`\n${passed} check(s) passed.`);

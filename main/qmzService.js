@@ -15,7 +15,7 @@ const PathUtils = require('../renderer/pathUtils.js');
 // MX Creative Console command validation (see qmzSequenceFormat.js's own header comment for
 // why this extraction exists — a real drift between this file's SEQ_RE and commandManager.js's
 // own independent copy was found and fixed in Stage 5's review).
-const { SEQ_RE, LETTER_MAX, MAX_SEQUENCE_NUMBER } = require('../renderer/qmzSequenceFormat.js');
+const { SEQ_RE, LETTER_MAX, MAX_SEQUENCE_NUMBER, validateFolderLabel } = require('../renderer/qmzSequenceFormat.js');
 // QMZ workspace maintenance — reuses the SAME centralised hidden/protected-file mechanism
 // already applied to event.json/event.metadata.json throughout main.js/metadataSyncService.js,
 // rather than inventing a QMZ-specific one. See readState()/saveState()'s own comments for why
@@ -52,7 +52,13 @@ function _stripPcPrefix(name) {
 // "QMZ Sequence Enhancements" adds O (Olda) and AQ (Aqeeqa); MZ's label changes from the
 // original "Majlis + Ziyafat" to "Majmui Ziyafat" (MZ itself is NOT a new code — only its
 // display label changes; see docs/DEC-011-style precedent this task continues).
-const LETTER_TYPE = { Q: 'Qadam', M: 'Majlis', Z: 'Ziyafat', MZ: 'Majmui Ziyafat', O: 'Olda', AQ: 'Aqeeqa' };
+// "Standing rule: automatic folder name only for an explicit Q/M/Z primary" adds N (Nikah,
+// chosen only when a visit's ONLY recognized content is Nikah marker(s) — ordinary Nikah on a
+// visit that already has a real Q/M/Z primary never uses this; it stays a chip only, same as
+// before) and the compound "MZ-N" (the same visit's Majmui Ziyafat AND Nikah markers, both
+// named together) — see renderer/qmzSequenceFormat.js's own SEQ_RE comment and
+// qmzProgramPdfParser.js's needsFolderNameChoice comment for the full rationale.
+const LETTER_TYPE = { Q: 'Qadam', M: 'Majlis', Z: 'Ziyafat', MZ: 'Majmui Ziyafat', O: 'Olda', AQ: 'Aqeeqa', N: 'Nikah', 'MZ-N': 'Majmui Ziyafat & Nikah' };
 // Q/M/Z's specific ceilings (50/51/52) predate this feature and have no
 // discoverable rationale anywhere in the codebase, commit history or product
 // docs (git blame → commit b56f6ba, "feat(qmz): add QMZ Sequence Manager",
@@ -219,6 +225,41 @@ function parseCode(code) {
 
 function letterToType(letter) {
   return LETTER_TYPE[String(letter ?? '').toUpperCase()] ?? null;
+}
+
+/**
+ * Like parseCode(), but ALSO recognizes a LABELED sequence folder — "02Z-Maghrib Isha
+ * Namaz", "01Q-AQ-Family Visit", "01MZ-N-Evening Bethak" — see createSequence()'s own
+ * `label` param comment for how these are created ("Add an optional, free-typing Folder
+ * label"). Every existing unlabeled (or "-AQ"-suffixed) folder name already matches
+ * parseCode() directly and is returned unchanged (label: ''); only a name parseCode()
+ * itself rejects is tried again with a label peeled off. Tries each hyphen position from
+ * the LAST one backward to the FIRST, so "01Q-AQ-My Label" correctly recognizes "01Q-AQ"
+ * as the base (the LONGEST valid prefix, found on the very first — rightmost — hyphen
+ * tried) rather than stopping at the shorter, also-technically-valid "01Q"; a label that
+ * itself contains a hyphen (e.g. "02Z-Morning-Session") is handled the same way — the
+ * rightmost split's left side ("02Z-Morning") fails parseCode(), so the next hyphen left
+ * is tried ("02Z"), which succeeds. Returns null for anything that is not a sequence
+ * folder at all (no hyphen position's left side ever parses), exactly like parseCode()
+ * does for its own narrower shape — never a loose/fuzzy match. The result's `.code`/
+ * `.folderName` are the FULL (label-inclusive) directory name; `.label` is '' for an
+ * unlabeled folder, the recovered label text otherwise.
+ */
+function parseLabeledCode(dirName) {
+  const direct = parseCode(dirName);
+  if (direct) return { ...direct, label: '' };
+  let searchFrom = dirName.length;
+  for (;;) {
+    const hyphenIdx = dirName.lastIndexOf('-', searchFrom - 1);
+    if (hyphenIdx <= 0) return null; // no more hyphens to try, or one with nothing to its left
+    const base = dirName.slice(0, hyphenIdx);
+    const label = dirName.slice(hyphenIdx + 1);
+    if (label) {
+      const parsed = parseCode(base);
+      if (parsed) return { ...parsed, code: dirName, folderName: dirName, label };
+    }
+    searchFrom = hyphenIdx;
+  }
 }
 
 // Runs `worker` over `items` with at most `limit` concurrent in flight at
@@ -571,7 +612,7 @@ async function _classifyOtherFolders(qmzRoot) {
   for (const dir of childDirs) {
     if (dir === UNSEQUENCED) continue;
     if (dir === ENROUTE_DIR) continue; // Stage 4 — Enroute is a known destination, never an adoption candidate
-    if (SEQ_RE.test(dir)) continue;
+    if (parseLabeledCode(dir)) continue; // recognizes a labeled sequence folder too — see that function's own comment
     other.push(dir);
   }
   return other;
@@ -639,8 +680,8 @@ async function scanRoot(qmzRoot) {
         log(`[qmz-diag] scanRoot child=${JSON.stringify(pg)} classified=PHOTOGRAPHER canonical=${JSON.stringify(_stripPcPrefix(pg))} mediaCount=${files.length}`);
         unsequenced[pg] = { count: files.length, files };
       }
-    } else if (SEQ_RE.test(dir)) {
-      const parsed = parseCode(dir);
+    } else if (parseLabeledCode(dir)) {
+      const parsed = parseLabeledCode(dir); // see that function's own comment — recognizes a labeled sequence folder too, not just the exact parseCode() shape
       const pgDirs = await listChildDirs(path.join(qmzRoot, dir));
       const photographers = {};
       for (const pg of pgDirs) {
@@ -807,11 +848,20 @@ function validateSequenceInput(number, letter, suffix = '', aqeeqaIncluded = fal
 // (e.g. a PDF reimport) only ever ADDS Nikah when newly identified — it is never removed by
 // a later import that simply doesn't mention it (see this function's own `already` branch);
 // the only way to remove it is the operator's own explicit action (removeSequenceNikah).
-async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah = false, aqeeqaIncluded = false } = {}) {
+async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah = false, aqeeqaIncluded = false, nameChoiceSiblingLetters = [], label = '' } = {}) {
   const v = validateSequenceInput(number, letter, suffix, aqeeqaIncluded);
   if (!v.ok) return v;
   ({ number, letter, suffix, aqeeqaIncluded } = v);
-  const code = v.code;
+  const baseCode = v.code; // the visit's own identity code — NEVER includes the label
+
+  // "Add an optional, free-typing Folder label" — appended with one hyphen to the resolved
+  // identity code, trimmed of surrounding whitespace, Unicode/internal-space preserved
+  // (validateFolderLabel's own job); an empty label adds nothing at all, so `code` degrades to
+  // exactly `baseCode` for every pre-existing caller that never passes one.
+  const labelCheck = validateFolderLabel(label);
+  if (!labelCheck.ok) return labelCheck;
+  const trimmedLabel = labelCheck.label;
+  const code = trimmedLabel ? `${baseCode}-${trimmedLabel}` : baseCode; // the literal folder name actually created on disk
   const dir  = path.join(qmzRoot, code);
 
   // "QMZ Sequence Enhancements" — insertion-position conflict check. A manually-inserted
@@ -855,6 +905,42 @@ async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah =
     }
   }
 
+  // "Standing rule: automatic folder name only for an explicit Q/M/Z primary" — a visit with
+  // no default primary offers the operator several possible chosen names for the SAME Sr
+  // (e.g. "01MZ"/"01N"/"01MZ-N") — re-importing the same PDF and choosing a DIFFERENT name the
+  // second time must surface a conflict rather than silently create a second folder for the
+  // same real-world visit, mirroring the AQ-included sibling check immediately above (same
+  // reasoning, same `conflict` status, same never-auto-rename guarantee). `letter` itself is
+  // never in its own sibling list — callers pass every OTHER option the operator could have
+  // chosen for this visit, never the one actually being created.
+  for (const siblingLetter of nameChoiceSiblingLetters) {
+    if (siblingLetter === letter) continue;
+    const nameChoiceSiblingCode = formatCode(number, siblingLetter, suffix, false);
+    if (nameChoiceSiblingCode === code) continue;
+    const nameChoiceSibling = state.sequences.find(s => s.code === nameChoiceSiblingCode);
+    if (nameChoiceSibling) {
+      return {
+        ok: false, status: 'conflict',
+        error: `${nameChoiceSibling.code} already exists for this visit (sequence ${number}${suffix}). Choosing a different folder name would create a second, separate folder (${code}) for the same visit — resolve ${nameChoiceSibling.code} manually first if the name should change.`,
+      };
+    }
+  }
+
+  // "Add an optional, free-typing Folder label" — re-importing the SAME visit (identified by
+  // number/letter/suffix, never by the label text itself) under a DIFFERENT label must never
+  // silently create a second folder or rename the existing one — surfaced as a conflict
+  // instead, mirroring every other sibling-check precedent above. The AQ-included check above
+  // already intercepts the one case where this looser `startsWith` match could otherwise
+  // false-positive (an AQ-suffixed sibling of the SAME base, no label involved at all), so
+  // this never double-reports that case under the wrong message.
+  const labelSibling = state.sequences.find(s => s.number === number && s.letter === letter && s.suffix === suffix && s.code !== code && (s.code === baseCode || s.code.startsWith(`${baseCode}-`)));
+  if (labelSibling) {
+    return {
+      ok: false, status: 'conflict',
+      error: `${labelSibling.code} already exists for this visit. A different label would create a second, separate folder (${code}) for the same visit — resolve ${labelSibling.code} manually first (e.g. rename it) if the label should change.`,
+    };
+  }
+
   // Stage 4 ("PDF-Assisted QMZ Workspace Folder Generation") needs to tell an operator
   // whether this call actually created a new folder or found one already there (Phase 9's
   // per-folder creation report: "01Q — Created" vs "01Q — Already exists") — checked BEFORE
@@ -872,6 +958,7 @@ async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah =
   let stateChanged = false;
   if (!already) {
     const record = { code, number, letter, suffix, type: LETTER_TYPE[letter] };
+    if (trimmedLabel) record.label = trimmedLabel; // the operator's own typed text, recoverable without re-parsing it out of `code`
     const activities = [];
     if (hasNikah) activities.push('Nikah');
     // Aqeeqa is already part of `code` itself ("01Q-AQ") — recorded here too, mirroring
@@ -1033,7 +1120,7 @@ async function createReviewedSequences(qmzRoot, entries, { includeEnroute = fals
       results.push({ number, letter, suffix, code: p.code, status: 'duplicate-in-request' });
       continue;
     }
-    const r = await createSequence(qmzRoot, p.v.number, p.v.letter, p.v.suffix, { hasNikah: !!p.input.hasNikah, aqeeqaIncluded: !!p.v.aqeeqaIncluded });
+    const r = await createSequence(qmzRoot, p.v.number, p.v.letter, p.v.suffix, { hasNikah: !!p.input.hasNikah, aqeeqaIncluded: !!p.v.aqeeqaIncluded, nameChoiceSiblingLetters: p.input.nameChoiceSiblingLetters || [], label: p.input.label || '' });
     if (r.ok) {
       results.push({ number: p.v.number, letter: p.v.letter, suffix: p.v.suffix, code: r.code, status: r.status });
     } else {
@@ -1069,7 +1156,9 @@ async function createReviewedSequences(qmzRoot, entries, { includeEnroute = fals
 // batch re-tagging or renumbering is attempted here.
 
 async function editSequenceType(qmzRoot, code, newLetter) {
-  const parsed = parseCode(code);
+  // parseLabeledCode() — a labeled sequence ("02Z-Maghrib Isha Namaz") must still be
+  // editable; see that function's own comment and moveFilesToSequence()'s identical fix.
+  const parsed = parseLabeledCode(code);
   if (!parsed) return { ok: false, error: `Invalid sequence code: ${code}` };
   newLetter = String(newLetter ?? '').toUpperCase();
   if (!LETTER_TYPE[newLetter]) return { ok: false, error: `Invalid letter: ${newLetter}` };
@@ -1090,7 +1179,7 @@ async function editSequenceType(qmzRoot, code, newLetter) {
   // changes only the TYPE, never the number, suffix, or Aqeeqa-included state (there is no
   // caller/UI need for changing those yet, and silently discarding either would be exactly
   // the "silently discard suffixes"/information-loss this extension must not do).
-  const newCode = formatCode(parsed.number, newLetter, parsed.suffix, parsed.aqeeqaIncluded);
+  const newCode = formatCode(parsed.number, newLetter, parsed.suffix, parsed.aqeeqaIncluded) + (parsed.label ? `-${parsed.label}` : ''); // preserve any manual folder label across a type edit
   const state   = await readState(qmzRoot);
   if (state.sequences.some(s => s.code === newCode)) {
     return { ok: false, error: `Sequence ${newCode} already exists.` };
@@ -1135,7 +1224,7 @@ async function editSequenceType(qmzRoot, code, newLetter) {
 // "positively identified" addition path — see createSequence()'s own comment). No files are
 // moved; this edits qmz-sequences.json only.
 async function removeSequenceNikah(qmzRoot, code) {
-  const parsed = parseCode(code);
+  const parsed = parseLabeledCode(code); // a labeled sequence must still be editable — see that function's own comment
   if (!parsed) return { ok: false, error: `Invalid sequence code: ${code}` };
 
   const state = await readState(qmzRoot);
@@ -1155,7 +1244,7 @@ async function removeSequenceNikah(qmzRoot, code) {
 }
 
 async function removeSequence(qmzRoot, code) {
-  const parsed = parseCode(code);
+  const parsed = parseLabeledCode(code); // a labeled sequence must still be removable — see that function's own comment
   if (!parsed) return { ok: false, error: `Invalid sequence code: ${code}` };
 
   if (await _sequenceHasFiles(qmzRoot, code)) {
@@ -1391,7 +1480,12 @@ async function _cleanupEmptySourceDirsAndUnsequencedRoot(qmzRoot, moved) {
 }
 
 async function moveFilesToSequence(qmzRoot, filePaths, sequenceCode, photographerName) {
-  if (!parseCode(sequenceCode)) return { ok: false, error: `Invalid sequence code: ${sequenceCode}` };
+  // parseLabeledCode() (not the narrower parseCode()) — "Add an optional, free-typing
+  // Folder label" means a real, already-created sequence's own folder name can carry a
+  // label suffix ("02Z-Maghrib Isha Namaz") that plain parseCode() alone does not
+  // recognize; see that function's own comment. Every existing unlabeled code is still
+  // accepted exactly as before (parseLabeledCode() tries parseCode() first, unchanged).
+  if (!parseLabeledCode(sequenceCode)) return { ok: false, error: `Invalid sequence code: ${sequenceCode}` };
   const pgCheck = validatePhotographerName(photographerName);
   if (!pgCheck.ok) return pgCheck;
   const destDir = path.join(qmzRoot, sequenceCode, photographerName);
