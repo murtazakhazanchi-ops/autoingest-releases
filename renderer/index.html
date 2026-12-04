@@ -7334,9 +7334,21 @@
   .qpr-warning-row.qpr-info-row { background: var(--blue-dim); }
   .qpr-table-toolbar { display: flex; align-items: center; gap: 8px; padding-top: 4px; }
   .qpr-sel-count { flex: 1; text-align: right; font-size: 0.76rem; color: var(--subtext); }
+  /* Root cause of "the operator sees no sequence rows" (confirmed directly via a live
+     measurement: this element's own rendered height was 2px with all 27 rows still present
+     in the DOM) — `.qpr-body` is itself a flex column with `overflow-y: auto`, and per the
+     CSS flexbox spec a flex item's own AUTOMATIC minimum size collapses to 0 the moment that
+     item ALSO sets `overflow` to something other than visible (exactly what this element's
+     own `overflow-y: auto` does) — so whenever the OTHER `.qpr-body` children above it (the
+     On-Chance/Aqeeqa confirmation panels, in particular — up to 8 full panels in the real
+     Kandivali-morning PDF) are tall enough to exceed the modal's own bounded height, flexbox
+     squeezes ONLY this element toward zero before anything else, since every sibling WITHOUT
+     `overflow` set keeps its own full natural height as its floor. `flex-shrink: 0` plus an
+     explicit `min-height` (enough for several rows) fixes this unconditionally — independent
+     of however many confirmation panels/questions sit above it, verified down to 1 question. */
   .qpr-entry-list {
     border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--bg-secondary);
-    max-height: 320px; overflow-y: auto;
+    max-height: 320px; min-height: 220px; flex-shrink: 0; overflow-y: auto;
   }
   /* Select | Sr | Sharaf | Folder name + event chips | Folder label | Status — one explicit
      horizontal row for every entry, ordinary (02Q) or four-chip (01MZ-N) alike. The modal's
@@ -7345,7 +7357,10 @@
      never wraps to a second line regardless of how many event chips a visit carries (see the
      chip-summary collapse in _qprRenderEntryTable for how that's kept true). */
   .qpr-entry-row {
-    display: grid; grid-template-columns: 22px 46px 68px minmax(150px, 1fr) 150px 98px;
+    /* Status column widened from 98px to 148px to fit the row-confirmation mode's own
+       "Took place" / "Skip" toggle (see .qpr-oc-row-toggle) without a second line — every
+       other row's plain status pill just gets a little extra breathing room either side. */
+    display: grid; grid-template-columns: 22px 46px 68px minmax(150px, 1fr) 150px 148px;
     align-items: center; gap: 10px;
     padding: 7px 10px; font-size: 0.78rem; color: var(--text); border-bottom: 1px solid var(--border-subtle);
   }
@@ -7431,6 +7446,32 @@
   .qpr-aq-status.pending   { background: var(--yellow-dim, rgba(255,204,0,0.12)); color: var(--yellow); }
   .qpr-aq-status.confirmed { background: var(--green-dim, rgba(52,199,89,0.12)); color: var(--green); }
   .qpr-aq-status.declined  { background: var(--red-dim, rgba(255,59,48,0.12)); color: var(--red); }
+  /* "Six or more: show one compact summary above the list... put the occurrence controls
+     directly in each affected sequence row" — replaces up to dozens of full confirmation
+     panels (eight for the real Kandivali-morning PDF) with a single line, carrying the
+     progress count as plain text so answering never changes this block's own height. */
+  .qpr-oc-summary {
+    border: 1px solid var(--border-subtle); border-radius: 10px; padding: 8px 12px;
+    background: var(--blue-dim); display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; font-size: 0.8rem; color: var(--text);
+  }
+  .qpr-oc-summary-progress { font-weight: 700; color: var(--blue); white-space: nowrap; }
+  /* Row-confirmation mode's own in-row choice — compact enough for the widened 148px status
+     column (see .qpr-entry-row's own comment), each half independently focusable/keyboard-
+     operable, with the active half carrying its own border/fill so the current answer reads
+     at a glance without relying on color alone (title/aria-pressed carry the same fact for
+     assistive tech). Clicking the OTHER half at any time changes the answer — neither button
+     is ever disabled once answered. */
+  .qpr-oc-row-toggle { display: flex; gap: 4px; width: 100%; }
+  .qpr-oc-row-btn {
+    flex: 1; min-width: 0; font-size: 0.66rem; font-weight: 700; line-height: 1.2;
+    padding: 4px 2px; border-radius: 6px; border: 1px solid var(--border-subtle);
+    background: var(--card-bg); color: var(--subtext); cursor: pointer;
+  }
+  .qpr-oc-row-btn:hover { border-color: var(--blue); color: var(--text); }
+  .qpr-oc-row-btn:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+  .qpr-oc-row-btn.active { background: var(--green-dim, rgba(52,199,89,0.12)); border-color: var(--green); color: var(--green); }
+  .qpr-oc-row-btn.skip.active { background: var(--red-dim, rgba(255,59,48,0.12)); border-color: var(--red); color: var(--red); }
   /* "Make the chosen folder name obvious" — a real radio group of selectable cards, styled
      like this app's other button/card surfaces (.card-bg / .border-subtle / .blue). The
      selected option is the ONLY place this confirmation lives now — a visible checkmark plus

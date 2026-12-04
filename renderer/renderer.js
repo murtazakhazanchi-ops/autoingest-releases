@@ -10888,6 +10888,15 @@ function _qprSetOcDecision(sectionId, entryKey, decision) {
   _qprOcDecisions.set(sectionId, bucket);
 }
 
+// "Apply this threshold to the TOTAL number of distinct On Chance visits DETECTED in the
+// PDF" — this is entry.onChance itself, set once at parse time and never mutated by an
+// answer, so the mode this picks never flips back and forth as the operator works through
+// the list (the explicit "controls stay in place as answers are given" requirement) — eight
+// On-Chance visits stay in row-confirmation mode even after seven of them are answered.
+const QPR_OC_ROW_MODE_THRESHOLD = 6;
+function _qprOcEntries(section) { return section.entries.filter(e => e.onChance); }
+function _qprOcRowModeActive(section) { return _qprOcEntries(section).length >= QPR_OC_ROW_MODE_THRESHOLD; }
+
 // ── "Standing rule: automatic folder name only for an explicit Q/M/Z primary" — the
 // generalized folder-name CHOICE, independent of (and orthogonal to) both AQ and On-Chance.
 // Keyed per entry exactly like them. ───────────────────────────────────────────────────────
@@ -11307,10 +11316,28 @@ function _qprRenderAqConfirmations() {
   const section = _qprActiveSection();
   if (!section) { el.innerHTML = ''; return; }
 
-  const needsAny = section.entries.filter(e => e.needsAqConfirmation || e.onChance || e.needsFolderNameChoice);
-  if (!needsAny.length) { el.innerHTML = ''; return; }
+  // "Fix the disappearing sequence list" (0 / 1-5 / 6+ threshold) — at six or more detected
+  // On-Chance visits, a full confirmation panel per visit is what was filling the whole modal
+  // (eight full panels for the real Kandivali-morning PDF, confirmed via a live measurement
+  // that left the actual sequence table at 2px tall) and does not scale — those entries step
+  // OUT of this per-entry block entirely once row mode is active; their own confirmation now
+  // lives inline in the entry table itself (see _qprRenderEntryTable's own ocToggleHtml), and
+  // ONE compact summary line replaces the eight panels below. Below six, nothing changes here
+  // at all — the existing per-visit question-and-buttons block is kept exactly as before.
+  const ocRowMode = _qprOcRowModeActive(section);
+  const needsAny = section.entries.filter(e => e.needsAqConfirmation || e.needsFolderNameChoice || (e.onChance && !ocRowMode));
+  if (!needsAny.length && !ocRowMode) { el.innerHTML = ''; return; }
 
-  el.innerHTML = needsAny.map((entry) => {
+  const ocSummaryHtml = ocRowMode ? (() => {
+    const ocEntries = _qprOcEntries(section);
+    const reviewed = ocEntries.filter(e => _qprOcStateFor(section.id, _qprEntryKey(e)) !== 'pending').length;
+    return `<div class="qpr-oc-summary" role="status">
+        <span class="qpr-oc-summary-text">${ocEntries.length} sequences are marked On Chance. Confirm whether each visit took place in its sequence row.</span>
+        <span class="qpr-oc-summary-progress">${reviewed} of ${ocEntries.length} reviewed</span>
+      </div>`;
+  })() : '';
+
+  el.innerHTML = ocSummaryHtml + needsAny.map((entry) => {
     const key = _qprEntryKey(entry);
     const blocks = [];
     if (entry.needsFolderNameChoice) {
@@ -11360,7 +11387,7 @@ function _qprRenderAqConfirmations() {
           ${statusHtml}
         </div>`);
     }
-    if (entry.onChance) {
+    if (entry.onChance && !ocRowMode) {
       const ocState = _qprOcStateFor(section.id, key);
       const ocStatusHtml = ocState === 'took-place'
         ? `<span class="qpr-aq-status confirmed">Took place</span>`
@@ -11459,6 +11486,7 @@ function _qprRenderEntryTable() {
 
   const duplicateCounts = _qprEffectiveDuplicates(section);
   const selected = _qprSelections.get(section.id) || new Set();
+  const ocRowMode = _qprOcRowModeActive(section);
   // Phase 5E-11/12: preserve original PDF sequence order — never reordered by selection or correction.
   const rows = section.entries.map(entry => {
     const key = _qprEntryKey(entry);
@@ -11499,6 +11527,18 @@ function _qprRenderEntryTable() {
             : isDuplicate
               ? `<span class="qpr-status-pill duplicate" title="Duplicate folder name within this section">Duplicate</span>`
               : `<span class="qpr-status-pill valid">Valid</span>`;
+    // Row-confirmation mode: "give each On-Chance row a compact, keyboard-accessible choice
+    // ('Took place'/'Skip')... clearly show the current answer and allow it to be changed" —
+    // this REPLACES the passive status pill for this row (rather than sitting beside it) so
+    // the column stays one compact cell, the same "Select | Sr | Sharaf | Folder name+chips |
+    // Folder label | Status" six-column shape every other row keeps. Only takes over when the
+    // row is otherwise valid — an invalid/bad-label row still needs its own error shown here,
+    // not an occurrence choice that could not be acted on anyway.
+    const ocToggleHtml = (entry.onChance && ocRowMode && !eff.invalid && labelValidation.ok) ? `
+      <span class="qpr-oc-row-toggle" role="group" aria-label="Did sequence ${_qprEsc(srDisplay)} take place?">
+        <button type="button" class="qpr-oc-row-btn${ocState === 'took-place' ? ' active' : ''}" data-key="${_qprEsc(key)}" data-decision="took-place" aria-pressed="${ocState === 'took-place'}">Took place</button>
+        <button type="button" class="qpr-oc-row-btn skip${ocState === 'skipped' ? ' active' : ''}" data-key="${_qprEsc(key)}" data-decision="skipped" aria-pressed="${ocState === 'skipped'}">Skip</button>
+      </span>` : null;
     // Nikah is additional information about this sequence, never part of its folder code
     // (the primary Sharaf alone always determines that) and never its own column — a
     // compact text-only indicator inside the already-flexible folder-name cell, per the fix
@@ -11557,7 +11597,12 @@ function _qprRenderEntryTable() {
     // already show this (numbered) more usefully, so this generic badge steps aside rather
     // than duplicating the same information two different ways on the same row.
     const aqMarkerHtml = (entry.needsAqConfirmation && !showAqConfirmedChips) ? ` <span class="qpr-aq-marker-badge" title="Source Sharaf value(s) in the PDF">Sharaf: ${_qprEsc(entry.sourceMarkers.join(', '))}</span>` : '';
-    const ocHtml = entry.onChance ? ` <span class="qpr-aq-marker-badge" title="Marked On Chance in the PDF">On Chance</span>` : '';
+    // Row-confirmation mode (six or more On-Chance visits detected) moves the actual
+    // confirmation INTO this row (see ocToggleHtml below, in the status column) — the plain
+    // "On Chance" text badge steps aside here so the same fact is never shown twice on one
+    // row. Below six, this badge is the whole story (unchanged) and the question/buttons stay
+    // in the panel above the table, exactly as before.
+    const ocHtml = (entry.onChance && !ocRowMode) ? ` <span class="qpr-aq-marker-badge" title="Marked On Chance in the PDF">On Chance</span>` : '';
     chipsHtml = `${chipsHtml}${aqMarkerHtml}${ocHtml}`;
     // The code portion lives in its OWN span (`.qpr-folder-name-code`) so the folder-label
     // input's own `input` handler can update just this text node directly — never
@@ -11617,7 +11662,7 @@ function _qprRenderEntryTable() {
         </select>
         ${folderHtml}
         ${labelFieldHtml}
-        ${statusHtml}
+        ${ocToggleHtml || statusHtml}
       </div>`;
   }).join('');
   listEl.innerHTML = rows;
@@ -11693,6 +11738,30 @@ function _qprCloseChipPopovers() {
 }
 
 function _qprHandleEntryListClick(e) {
+  const ocRowBtn = e.target.closest('.qpr-oc-row-btn');
+  if (ocRowBtn) {
+    const section = _qprActiveSection();
+    const entry = section && section.entries.find(x => _qprEntryKey(x) === ocRowBtn.dataset.key);
+    if (!section || !entry) return;
+    // "Preserve... the operator's scroll position when an answer changes" — answering reruns
+    // _qprRenderAqConfirmations() (the summary's own progress count changes) and
+    // _qprRenderEntryTable() (this row's own re-render), both full innerHTML replacements of
+    // their containers; captured and restored explicitly here rather than assumed, since the
+    // real failure this whole feature exists to fix was exactly this class of "the operator
+    // scrolled, then something reset it."
+    const listEl = document.getElementById('qprEntryList');
+    const bodyEl = document.getElementById('qprBody');
+    const savedListScroll = listEl ? listEl.scrollTop : null;
+    const savedBodyScroll = bodyEl ? bodyEl.scrollTop : null;
+    _qprSetOcDecision(section.id, ocRowBtn.dataset.key, ocRowBtn.dataset.decision);
+    _qprApplyGateTransition(section, entry);
+    _qprRenderAqConfirmations();
+    _qprRenderEntryTable();
+    _qprUpdateCreateButtonState();
+    if (listEl && savedListScroll != null) listEl.scrollTop = savedListScroll;
+    if (bodyEl && savedBodyScroll != null) bodyEl.scrollTop = savedBodyScroll;
+    return;
+  }
   const btn = e.target.closest('.qpr-chip-summary-btn');
   if (btn) {
     const pop = document.getElementById(btn.getAttribute('aria-controls'));
