@@ -425,14 +425,6 @@ function assertClean(payload, fx, label) {
     // EQI-4 Safe Source Cleanup: review, run, history, progress.
     'sourceCleanupReview', 'sourceCleanupRun', 'sourceCleanupHistory', 'onSourceCleanupProgress'];
   // EQI-4 Safe Source Cleanup: the old permanent-delete source cleanup handler is replaced by a refusal.
-  // Companion stabilization: the import transaction is wrapped so its source reads register as source I/O, and
-  // Source Cleanup's busy check becomes per source (an import reading THIS source), replacing the global one.
-  const STAB_MAIN_CHANGED = [
-    '-async function _commitImportTransaction(event, {',
-    '-  busyReason: () => {',
-    "-    if (_importTxActive > 0 || companionService.isImportRunning()) return 'An import is running — clean up when it has finished.';",
-    "-    if (exifService.hasActiveBatch()) return 'Metadata is still being written to imported photos — clean up when it has finished.';",
-  ];
   const EQI4_MAIN_CHANGED = [
     "-ipcMain.handle('files:deleteFromSource', async (_event, files, sourceRoot) => {",
     "-  if (!Array.isArray(files) || !sourceRoot || typeof sourceRoot !== 'string') {",
@@ -547,7 +539,7 @@ function assertClean(payload, fx, label) {
       // EQI-1 (AI-FEAT-064 / AI-RM-016, owner-approved milestone, not Q5): the companion gets the
       // import-index / photographer-list dependencies, Dump import entries are marked, and Dump
       // imports get their own learning workflow label — exactly these lines change.
-      const allowedRemoved = f === 'main/main.js' ? ['-});', ...EQI1_MAIN_CHANGED, ...EQI31_MAIN_CHANGED, ...EQI4_MAIN_CHANGED, ...STAB_MAIN_CHANGED] : EQI31_PRELOAD_CHANGED;
+      const allowedRemoved = f === 'main/main.js' ? ['-});', ...EQI1_MAIN_CHANGED, ...EQI31_MAIN_CHANGED, ...EQI4_MAIN_CHANGED] : EQI31_PRELOAD_CHANGED;
       assert.deepEqual(lines.filter(l => l.startsWith('-')).sort(), [...allowedRemoved].sort(), `${f}: nothing removed`);
     }
     const pre = execFileSync('git', ['diff', '-U0', base, '--', 'main/preload.js'], { cwd: ROOT, encoding: 'utf8' });
