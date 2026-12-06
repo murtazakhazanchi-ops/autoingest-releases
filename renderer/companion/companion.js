@@ -48,8 +48,11 @@
     'no-event': 'Choose an event first.',
     'no-photographer': 'Choose the photographer first.',
     'nothing-new': 'No new photos to import for this date.',
-    'busy': 'AutoIngest is busy — try again when the current task finishes.',
+    'busy': 'This card is already being imported — wait for its copy to finish.',
     'source-detached': 'The card was removed.',
+    'source-changed': 'A different card is now in the reader — check the card and plan the import again.',
+    'cleanup-running': 'Source Cleanup is working on this card — import when it has finished.',
+    'cancelled': 'The queued import was cancelled.',
     'assessment-unavailable': 'The card changed — wait for the check to finish, then try again.',
     'event-changed': 'The event changed in AutoIngest — check the event and try again.',
     'event-unreadable': "This event's information could not be read. Open AutoIngest to check it.",
@@ -189,6 +192,8 @@
   /** One line for the card overview (the expanded view shows the full progress). */
   function dumpResultText(op) {
     if (op.state === 'refused' || op.state === 'cancelled') return DUMP_REASONS[op.reason] || 'The import did not run.';
+    if (op.state === 'pending' && op.stage === 'queued') return 'Queued — starts when the card being copied now has finished copying.';
+    if (op.state === 'pending' && op.sourceReleased) return 'Imported and verified — metadata is being written in the background. The card can be ejected.';
     if (op.state === 'pending') return 'Event Dump import in progress…';
     const t = op.totals || { files: {} };
     const head = op.state === 'completed' ? 'Imported' : op.state === 'failed' ? 'Import failed' : 'Imported with issues';
@@ -346,6 +351,158 @@
     notice.dataset.state = a && a.handoff ? a.handoff.state : '';
   }
 
+  // ── Card state, Eject Card and Source Cleanup (companion workflow stabilization) ──
+
+  /** One honest state per card, from main's real source I/O and import stage. */
+  function cardState(src) {
+    const a = src.assessment || {};
+    const op = a.dump && a.dump.op;
+    const ej = a.eject;
+    if (ej && ej.state === 'ejecting') return ['ejecting', 'Ejecting…'];
+    if (op && op.state === 'pending' && !op.sourceReleased) {
+      if (op.stage === 'queued') return ['queued', op.queuePosition > 1 ? `Queued · #${op.queuePosition}` : 'Queued'];
+      if (op.stage === 'copying') return ['importing', 'Importing'];
+      if (op.stage === 'finalizing') return ['verifying', 'Verifying Source Transfer'];
+      if (op.stage === 'waiting-decision') return ['attention', 'Needs Attention'];
+      return ['preparing', 'Preparing'];
+    }
+    if (a.sourceBusy) return ['importing', 'Importing'];   // e.g. a Divide Between Events import
+    if (a.cleanup && a.cleanup.state === 'running') return ['busy', 'Cleaning Up'];
+    if (op && (op.state === 'failed' || op.state === 'partial')) return ['attention', 'Needs Attention'];
+    if (ej && ej.eligible && (op && op.sourceReleased)) return ['eject', op.state === 'pending' ? 'Metadata Queued · Ready to Eject' : 'Ready to Eject'];
+    if (!a.summary) return ['preparing', 'Preparing'];
+    return ['ready', 'Ready'];
+  }
+
+  function renderChip(chip, src) {
+    const [state, text] = cardState(src);
+    chip.hidden = false;
+    chip.dataset.state = state;
+    chip.textContent = text;
+  }
+
+  /** Eject Card button + its result line, for one card. */
+  function renderEject(btn, msg, src) {
+    const ej = (src.assessment || {}).eject || null;
+    btn.hidden = !ej;
+    if (!ej) { msg.hidden = true; return; }
+    if (!ej.supported) {
+      btn.disabled = true;
+      btn.title = ej.message;
+      msg.hidden = true;
+      return;
+    }
+    btn.disabled = !ej.eligible || ej.state === 'ejecting';
+    btn.textContent = ej.state === 'ejecting' ? 'Ejecting…' : 'Eject Card';
+    btn.title = ej.eligible ? 'Eject this card safely (only this card)' : ej.message;
+    const show = ej.state === 'busy' || ej.state === 'refused' || ej.state === 'failed';
+    msg.hidden = !show;
+    msg.textContent = show ? ej.message : '';
+    msg.dataset.state = ej.state;
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const r = await api.ejectCard(src.sourceId);
+      if (r && !r.ok) { msg.hidden = false; msg.textContent = r.message || 'Ejection Failed'; msg.dataset.state = r.state || 'failed'; }
+    };
+  }
+
+  /** Inline Source Cleanup review for one card (the main window's EQI-4 engine; counts and reasons only). */
+  function renderCleanup(btn, host, src) {
+    const c = (src.assessment || {}).cleanup;
+    btn.hidden = !c;
+    if (!c) { host.hidden = true; return; }
+    const id = src.sourceId;
+    btn.disabled = c.state === 'reviewing' || c.state === 'running';
+    btn.textContent = c.state === 'reviewing' ? 'Checking…' : 'Clean Up Source…';
+    btn.onclick = () => { api.cleanupReview(id); };
+    host.hidden = c.state === 'idle';
+    if (host.hidden) { host.replaceChildren(); return; }
+    const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+    const parts = [el('p', 'scx-title', 'Clean Up Source')];
+    const close = () => { const b = el('button', 'btn btn-quiet btn-small', 'Close'); b.type = 'button'; b.onclick = () => api.cleanupClose(id); return b; };
+    if (c.state === 'reviewing') {
+      const p = c.progress && c.progress.total ? ` ${c.progress.done.toLocaleString()} of ${plural(c.progress.total, 'file')}` : '';
+      parts.push(el('p', 'scx-line', `Verifying imported files against their archive copies…${p}`));
+    } else if (c.state === 'refused') {
+      for (const b of c.blockers) parts.push(el('p', 'scx-block', b));
+      const row = el('div', 'scx-actions'); row.append(close()); parts.push(row);
+    } else if (c.state === 'review') {
+      const n = c.counts || { eligibleFiles: 0, eligibleAssets: 0, eligibleBytes: 0, excluded: 0, unimported: 0 };
+      parts.push(el('p', 'scx-line scx-main', n.eligibleFiles
+        ? `${plural(n.eligibleAssets, 'photo')} (${plural(n.eligibleFiles, 'file')}, ${window.ImportProgress.bytes(n.eligibleBytes)}) verified in the archive — can be moved to the card's Trash.`
+        : 'Nothing on this card can be cleaned up yet.'));
+      const stays = [];
+      if (n.excluded) stays.push(`${plural(n.excluded, 'imported file')} kept`);
+      if (n.unimported) stays.push(`${plural(n.unimported, 'file')} not imported by AutoIngest — kept`);
+      if (stays.length) parts.push(el('p', 'scx-line', stays.join(' · ')));
+      if (c.reasons && c.reasons.length) {
+        const ul = el('ul', 'scx-reasons');
+        for (const r of c.reasons) ul.append(el('li', null, `${r.count.toLocaleString()} · ${r.reason}`));
+        parts.push(ul);
+      }
+      for (const b of c.blockers) parts.push(el('p', 'scx-block', b));
+      const can = n.eligibleFiles > 0 && !c.blockers.length;
+      const row = el('div', 'scx-actions');
+      if (can) {
+        const lab = el('label', 'scx-confirm');
+        const box = document.createElement('input'); box.type = 'checkbox';
+        lab.append(box, document.createTextNode(' Move these files to the card\'s Trash (recoverable with Put Back; nothing is deleted)'));
+        parts.push(lab);
+        const go = el('button', 'btn btn-primary btn-small', `Move ${plural(n.eligibleFiles, 'File', 'Files')} to Trash`); go.type = 'button';
+        go.disabled = true;
+        box.onchange = () => { go.disabled = !box.checked; };
+        go.onclick = () => { go.disabled = true; api.cleanupRun(id); };
+        row.append(close(), go);
+      } else row.append(close());
+      parts.push(row);
+    } else if (c.state === 'running') {
+      const p = c.progress || { done: 0, total: 0 };
+      parts.push(el('p', 'scx-line', `Moving verified files to the card's Trash… ${p.done.toLocaleString()} of ${p.total.toLocaleString()}`));
+    } else if (c.state === 'done') {
+      const m = c.summary || {};
+      parts.push(el('p', 'scx-line scx-main', `${plural(m.trashed || 0, 'file')} moved to the card's Trash.`));
+      if (m.notRemoved) parts.push(el('p', 'scx-line', `${plural(m.notRemoved, 'file')} kept on the card (not verified at cleanup time).`));
+      if (m.attention) parts.push(el('p', 'scx-block', `${plural(m.attention, 'file')} need attention — check the card in Finder.`));
+      parts.push(el('p', 'scx-line', 'Finder → the card\'s Trash → Put Back restores a file. Empty the Trash to free the space.'));
+      const row = el('div', 'scx-actions'); row.append(close()); parts.push(row);
+    }
+    host.dataset.state = c.state;
+    host.replaceChildren(...parts);
+  }
+
+  /** Background bar: metadata of released cards, the queue and recent ejections — on every view. */
+  const bgOpen = { v: false };
+  function renderBackground(snapshot) {
+    const bg = $('bg');
+    const items = snapshot.background || [];
+    const queue = snapshot.queue || [];
+    const ejects = snapshot.ejectNotices || [];
+    const writing = items.filter(b => b.state === 'pending');
+    const done = items.filter(b => b.state !== 'pending');
+    bg.hidden = !items.length && !queue.length && !ejects.length;
+    if (bg.hidden) return;
+    let total = 0, n = 0;
+    for (const b of writing) { total += b.metadata.total; n += b.metadata.done; }
+    const head = [];
+    if (writing.length) head.push(`Writing metadata in the background · ${n.toLocaleString()} of ${plural(total, 'file')}`);
+    else if (done.length) head.push(done.some(b => b.state !== 'completed') ? 'Background metadata finished — some imports need attention' : 'Background metadata complete');
+    if (queue.length) head.push(`${plural(queue.length, 'card')} queued`);
+    if (ejects.length && !writing.length && !queue.length) head.push(`${ejects[ejects.length - 1].label} — ${ejects[ejects.length - 1].message}`);
+    $('bg-text').textContent = head.join(' · ');
+    bg.dataset.state = writing.length ? 'writing' : done.some(b => b.state !== 'completed') ? 'attention' : 'done';
+    const bar = $('bg-bar');
+    bar.setAttribute('aria-expanded', bgOpen.v ? 'true' : 'false');
+    bar.onclick = () => { bgOpen.v = !bgOpen.v; renderBackground(snap); };
+    const ul = $('bg-list');
+    ul.hidden = !bgOpen.v;
+    const li = (text, state) => { const e = document.createElement('li'); e.textContent = text; e.dataset.state = state; return e; };
+    const META_DONE = { completed: 'metadata written', 'completed-with-errors': 'metadata needs attention — see Metadata Audit', partial: 'partly imported — open AutoIngest', failed: 'import failed — open AutoIngest' };
+    ul.replaceChildren(
+      ...items.map(b => li(`${b.sourceLabel} → ${b.events.map(e => e.eventId).join(', ')} · ${b.state === 'pending' ? `metadata ${b.metadata.done.toLocaleString()} of ${b.metadata.total.toLocaleString()}` : (META_DONE[b.state] || b.state)}`, b.state)),
+      ...queue.map(q => li(`${q.sourceLabel} · queued #${q.position} → ${q.events.join(', ')}`, 'queued')),
+      ...ejects.map(e => li(`${e.label} — ${e.message}`, 'ejected')));
+  }
+
   function rowFor(src) {
     let row = rows.get(src.sourceId);
     if (!row) {
@@ -355,6 +512,9 @@
     }
     row.querySelector('.card-label').textContent = src.label;
     row.querySelector('.card-disambiguator').textContent = src.labelCollision && src.disambiguator ? src.disambiguator : '';
+    renderChip(row.querySelector('.card-chip'), src);
+    renderEject(row.querySelector('.eject-btn'), row.querySelector('.eject-msg'), src);
+    renderCleanup(row.querySelector('.cleanup-btn'), row.querySelector('.scx'), src);
     renderAssessment(row, src);
     return row;
   }
@@ -627,7 +787,12 @@
       if (s.counts.uncertain) sub.push(`${s.counts.uncertain.toLocaleString()} without a reliable date stay on the card`);
       $('xp-counts-sub').textContent = sub.join(' · ');
     }
-    const lock = !!(a.handoffPending || (d && d.op && d.op.state === 'pending') || g.busy || g.creatorOpen);
+    // Only THIS card's own source transfer (or a dialog) locks its controls. Another card's import, and
+    // metadata written in the background after this card was released, never do.
+    const ownTransfer = !!(d && d.op && d.op.state === 'pending' && !d.op.sourceReleased);
+    const lock = !!(a.handoffPending || ownTransfer || g.creatorOpen);
+    renderEject($('xp-eject'), $('xp-eject-msg'), src);
+    renderCleanup($('xp-cleanup'), $('xp-scx'), src);
     $('xp-earlier-row').hidden = !d || d.counts.earlierNew === 0;
     if (d) {
       const earlier = $('xp-earlier');
@@ -643,8 +808,9 @@
     renderEventTags($('xp-event-tags'), g.event);
     $('xp-event-coll').textContent = g.event ? `Collection ${g.event.collectionName}` : '';
     $('xp-change-event').textContent = g.event ? 'Change Event' : 'Choose Event';
-    $('xp-change-event').disabled = lock;
-    $('xp-new-event').disabled = lock;
+    // Change / Create event never redirects a running or queued import (each import holds its own plan).
+    $('xp-change-event').disabled = !!(a.handoffPending || g.creatorOpen);
+    $('xp-new-event').disabled = !!(a.handoffPending || g.creatorOpen);
 
     // Photographer — the confirmed choice lives in main; typing never replaces it.
     const chosen = (d && d.photographer) || null;
@@ -669,19 +835,21 @@
 
     // Pinned action. EQI-2.1: while an import runs, the structured progress replaces the button.
     const op = d && d.op;
-    const pending = !!(op && op.state === 'pending');
+    const pending = ownTransfer;
     const btn = $('xp-import');
     const ready = !!(d && d.ready && g.event && d.photographer && d.counts.toImport > 0);
     btn.hidden = pending;
-    btn.disabled = lock || !ready || !!g.busy;
-    btn.textContent = d && d.counts.toImport > 0 ? `Import ${plural(d.counts.toImport, 'File', 'Files')} to Dump` : 'Import to Dump';
+    btn.disabled = lock || !ready;
+    // Another card is copying: this one is queued and starts by itself when that copy has finished.
+    btn.dataset.queue = g.busy ? 'yes' : '';
+    btn.textContent = d && d.counts.toImport > 0 ? `${g.busy ? 'Queue' : 'Import'} ${plural(d.counts.toImport, 'File', 'Files')} to Dump` : 'Import to Dump';
     btn.title = !g.event ? DUMP_REASONS['no-event'] : !(d && d.photographer) ? DUMP_REASONS['no-photographer'] : '';
     btn.onclick = () => { api.dumpImport(src.sourceId); };
     // EQI-2: the optional division — an outlined secondary action under the one-step import.
     const divideRow = $('xp-divide-row');
     divideRow.hidden = pending;
     const divide = $('xp-divide');
-    divide.disabled = lock || !(d && d.ready) || !g.event || !!g.busy;
+    divide.disabled = lock || !(d && d.ready) || !g.event;
     divide.title = !g.event ? 'Choose an event first — its collection holds the events you divide into' : 'Assign time ranges or selected photos of this card to several events';
     divide.onclick = async () => {
       const r = await api.setView('divide', src.sourceId);
@@ -712,6 +880,7 @@
     for (const el of document.querySelectorAll('.view-compact')) el.hidden = view !== 'compact';
     for (const el of document.querySelectorAll('.view-expanded')) el.hidden = view !== 'expanded';
     for (const el of document.querySelectorAll('.view-divide')) el.hidden = view !== 'divide';
+    renderBackground(snapshot);
     renderCompact(snapshot.sources);
     if (view !== 'divide') window.CompanionDivide.hide();
     if (src && view === 'expanded') renderExpanded(src);

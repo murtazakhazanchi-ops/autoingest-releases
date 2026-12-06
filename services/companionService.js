@@ -72,6 +72,7 @@ const IPC_HANDLE_CHANNELS = [
   'companion:setView', 'companion:listEvents', 'companion:chooseEvent',
   'companion:divideCommand', 'companion:divideEvents', 'companion:divideAssets', 'companion:divideThumbs',
   'companion:divideReview', 'companion:divideImport', 'companion:importDecision',
+  'companion:ejectCard', 'companion:cleanupReview', 'companion:cleanupRun', 'companion:cleanupClose', 'companion:cancelQueued',
 ];
 
 const ASSETS_DIR = path.join(__dirname, '..', 'assets');
@@ -100,6 +101,19 @@ let _dump = null;                // EQI-1 Event Dump controller (eventDumpCompan
 let _divide = null;              // EQI-2 Divide Photos Between Events (eventDumpDivide.js)
 let _imports = null;             // EQI-2.1 imports in the main process, no main window (companionImportService.js)
 let _creator = null;             // EQI-2.1 the companion's own Event Creator window (eventCreatorWindow.js)
+let _sourceIo = null;            // sourceIoRegistry: which operations still need a card
+let _ejector = null;             // volumeEjectService
+let _cleanup = null;             // EQI-4 Source Cleanup service (review / run) — the same engine as the main window
+/** sourceId → { state: 'ejecting'|'refused'|'failed', message, at } (a successful eject is a notice: the card is gone) */
+const _ejects = new Map();
+/** Recent successful ejections, shown after the card has left the list: { label, state, message, at } */
+let _ejectNotices = [];
+/**
+ * sourceId → companion Source Cleanup state: { state: 'reviewing'|'review'|'running'|'done'|'refused', mountpoint, volumeDev,
+ * reviewId, counts, reasons, blockers, progress, summary, at }. Bound to ONE attachment (sourceId + volume device id).
+ */
+const _cleanups = new Map();
+const EJECT_NOTICE_MS = 60000;
 /**
  * EQI-1.1 adaptive popup: 'compact' card overview, or 'expanded' Event Dump for one card. Kept in
  * main, so closing and reopening the popup (or a resize) restores the working context.
@@ -173,7 +187,37 @@ function _assessmentView(sourceId) {
   // EQI-2: the division of THIS card's photos, only while it is the card on screen (names/times/counts).
   view.divide = _divide && _view.mode === 'divide' && _view.sourceId === sourceId ? _divide.view(sourceId) : null;
   view.divideRunning = !!(_divide && _divide.isRunning(sourceId));
+  view.sourceBusy = !!(_imports && _imports.hasSourceWork(sourceId));
+  view.eject = _ejectView(sourceId);
+  view.cleanup = _cleanupView(sourceId);
   return view;
+}
+
+/**
+ * Path-free eject eligibility for one card, from real source I/O (never from the Import button's state).
+ * The full check (volume identity, protected roots, macOS device facts) runs again when Eject is pressed.
+ */
+function _ejectView(sourceId) {
+  const card = _attachedCard(sourceId);
+  const cur = _ejects.get(sourceId);
+  if (cur && cur.state === 'ejecting') return { supported: true, eligible: false, state: 'ejecting', message: 'Ejecting…' };
+  if (!_ejector || !_ejector.supported()) return { supported: false, eligible: false, state: 'unsupported', message: 'Use the operating system\'s Safely Remove Hardware to remove this card' };
+  if (!card) return { supported: true, eligible: false, state: 'gone', message: '' };
+  const kinds = _sourceIo ? _sourceIo.activeFor(card.mountpoint) : [];
+  const busy = kinds.includes('import') ? 'Cannot Eject — Import Still Reading Card'
+    : kinds.includes('queued') ? 'Cannot Eject — an import for this card is queued'
+    : kinds.includes('cleanup') ? 'Cannot Eject — Cleanup in Progress'
+    : kinds.includes('identify') ? 'Cannot Eject — AutoIngest is still reading camera details from the card' : null;
+  if (busy) return { supported: true, eligible: false, state: 'busy', message: busy };
+  if (cur && Date.now() - cur.at < NOTICE_TTL_MS) return { supported: true, eligible: true, state: cur.state, message: cur.message };
+  return { supported: true, eligible: true, state: 'ready', message: 'Ready to Eject' };
+}
+
+function _cleanupView(sourceId) {
+  const c = _cleanups.get(sourceId);
+  if (!c) return _cleanup ? { state: 'idle' } : null;
+  return { state: c.state, counts: c.counts || null, reasons: c.reasons || [], blockers: c.blockers || [], progress: c.progress || null,
+    summary: c.summary || null, verified: c.verified || null, fsType: c.fsType || null };
 }
 
 /**
@@ -202,7 +246,14 @@ function _photographerSuggestion(job) {
 
 function _snapshot() {
   const snap = buildSnapshot(_monitor ? _monitor.getLatest() : null, new Date(), _assessmentView);
-  return { ...snap, dump: _dump ? _dump.globalView() : null, view: { ..._view } };
+  _ejectNotices = _ejectNotices.filter(n => Date.now() - n.at < EJECT_NOTICE_MS);
+  return {
+    ...snap, dump: _dump ? _dump.globalView() : null, view: { ..._view },
+    // Background destination metadata (released cards) and the source-transfer queue — never tied to the selected card.
+    background: _imports ? _imports.backgroundView() : [],
+    queue: _imports ? _imports.queueView() : [],
+    ejectNotices: _ejectNotices.map(n => ({ label: n.label, state: n.state, message: n.message, at: n.at })),
+  };
 }
 
 function _pushSnapshot() {
@@ -299,6 +350,34 @@ function _registerIpc() {
     if (Object.keys(p).some(k => !['sourceId', 'choice'].includes(k)) || typeof p.sourceId !== 'string' || !SOURCE_ID_RE.test(p.sourceId) || typeof p.choice !== 'string') return { ok: false, reason: 'invalid' };
     return _imports.decide(p.sourceId, p.choice);
   });
+  // Eject Card / Source Cleanup / queue — every payload is { sourceId } (plus confirm for cleanup).
+  ipcMain.handle('companion:ejectCard', (event, payload) => {
+    if (!_isFromPopup(event)) return { ok: false, reason: 'invalid' };
+    return _ejectCard(payload);
+  });
+  ipcMain.handle('companion:cleanupReview', (event, payload) => {
+    if (!_isFromPopup(event)) return { ok: false, reason: 'invalid' };
+    return _cleanupReview(payload);
+  });
+  ipcMain.handle('companion:cleanupRun', (event, payload) => {
+    if (!_isFromPopup(event)) return { ok: false, reason: 'invalid' };
+    return _cleanupRun(payload);
+  });
+  ipcMain.handle('companion:cleanupClose', (event, payload) => {
+    if (!_isFromPopup(event)) return { ok: false, reason: 'invalid' };
+    const id = _sourceIdOf(payload);
+    if (!id) return { ok: false, reason: 'invalid' };
+    const c = _cleanups.get(id);
+    if (c && c.state === 'running') return { ok: false, reason: 'running' };
+    _cleanups.delete(id);
+    _pushSnapshot();
+    return { ok: true };
+  });
+  ipcMain.handle('companion:cancelQueued', (event, payload) => {
+    if (!_isFromPopup(event) || !_imports) return { ok: false, reason: 'invalid' };
+    const id = _sourceIdOf(payload);
+    return id ? _imports.cancelQueued(id, 'cancelled') : { ok: false, reason: 'invalid' };
+  });
   ipcMain.handle('companion:quit', (event) => {
     if (!_isFromPopup(event)) return { ok: false };
     hidePopup();
@@ -306,6 +385,128 @@ function _registerIpc() {
     setImmediate(() => app.quit());
     return { ok: true };
   });
+}
+
+function _sourceIdOf(payload, extra = []) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  if (Object.keys(p).some(k => !['sourceId', ...extra].includes(k))) return null;
+  return typeof p.sourceId === 'string' && SOURCE_ID_RE.test(p.sourceId) ? p.sourceId : null;
+}
+
+/** The volume identity of a card as it was selected/assessed (device id), or now if it was never assessed. */
+async function _volumeDevOf(card) {
+  const job = _assessor ? _assessor.get(card.sourceId) : null;
+  if (job && job.identity && Number.isFinite(job.identity.dev)) return job.identity.dev;
+  const st = await _statMount(card.mountpoint);
+  return st ? st.dev : null;
+}
+
+/**
+ * Eject Card: ONLY the selected attachment (sourceId → its mount point and volume identity). The card's
+ * read-only assessment is stopped first; imports, queued imports and cleanup refuse (sourceIoRegistry).
+ * Background metadata for the card's earlier imports never blocks ejection and is never cancelled.
+ */
+async function _ejectCard(payload) {
+  const sourceId = _sourceIdOf(payload);
+  if (!sourceId) return { ok: false, state: 'refused', code: 'invalid' };
+  const card = _attachedCard(sourceId);
+  if (!card) return { ok: false, state: 'refused', code: 'not-mounted', message: 'The card is no longer mounted' };
+  if (!_ejector) return { ok: false, state: 'refused', code: 'unsupported' };
+  const cur = _ejects.get(sourceId);
+  if (cur && cur.state === 'ejecting') return { ok: false, state: 'refused', code: 'in-progress', message: 'Ejecting…' };
+  const c = _cleanups.get(sourceId);
+  if (c && c.state === 'running') return _ejectResult(sourceId, card, { ok: false, state: 'refused', code: 'cleanup-running', message: 'Cannot Eject — Cleanup in Progress' });
+  const volumeDev = await _volumeDevOf(card);
+  const pre = await _ejector.check({ mountpoint: card.mountpoint, volumeDev });
+  if (!pre.ok) return _ejectResult(sourceId, card, { ok: false, state: 'refused', code: pre.code, message: pre.message });
+  _ejects.set(sourceId, { state: 'ejecting', message: 'Ejecting…', at: Date.now() });
+  _pushSnapshot();
+  if (_assessor) await _assessor.quiesce(sourceId);
+  const res = await _ejector.eject({ mountpoint: card.mountpoint, volumeDev });
+  _log(`[companion] eject ${res.ok ? res.state : `${res.state}:${res.code}`}`);
+  if (!res.ok && _assessor) _assessor.resume(card);
+  return _ejectResult(sourceId, card, res);
+}
+
+function _ejectResult(sourceId, card, res) {
+  if (res.ok) {
+    _ejects.delete(sourceId);
+    _cleanups.delete(sourceId);
+    _ejectNotices = [..._ejectNotices.filter(n => Date.now() - n.at < EJECT_NOTICE_MS), { label: card.label, state: res.state, message: res.message || 'Safe to Remove', at: Date.now() }].slice(-6);
+    if (_monitor && typeof _monitor.pollNow === 'function') _monitor.pollNow();   // the card leaves the list now, not at the next poll
+  } else {
+    _ejects.set(sourceId, { state: res.state, message: res.message || 'Ejection Failed', at: Date.now() });
+  }
+  _pushSnapshot();
+  return res;
+}
+
+/** Path-free review shape for the popup: counts and excluded reasons (grouped), never file paths. */
+function _groupReasons(list) {
+  const m = new Map();
+  for (const f of list || []) m.set(f.reason, (m.get(f.reason) || 0) + 1);
+  return [...m.entries()].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count).slice(0, 8);
+}
+
+/**
+ * Companion Source Cleanup — review. The SAME EQI-4 engine as the main window (evidence, per-asset
+ * verification against the archive copy, recoverable Trash, journal). Scoped to this one attachment.
+ */
+async function _cleanupReview(payload) {
+  const sourceId = _sourceIdOf(payload);
+  if (!sourceId || !_cleanup) return { ok: false, reason: 'invalid' };
+  const card = _attachedCard(sourceId);
+  if (!card) return { ok: false, reason: 'source-detached' };
+  const cur = _cleanups.get(sourceId);
+  if (cur && (cur.state === 'reviewing' || cur.state === 'running')) return { ok: false, reason: 'busy' };
+  const volumeDev = await _volumeDevOf(card);
+  const entry = { state: 'reviewing', mountpoint: card.mountpoint, volumeDev, progress: null, at: Date.now() };
+  _cleanups.set(sourceId, entry);
+  _pushSnapshot();
+  let r;
+  try {
+    r = await _cleanup.review(card.mountpoint, { sourceLabel: card.label, onProgress: (p) => { entry.progress = { done: p.done, total: p.total }; _pushSnapshot(); } });
+  } catch {
+    r = { ok: false, blockers: ['The card could not be reviewed.'] };
+  }
+  if (_cleanups.get(sourceId) !== entry) return { ok: false, reason: 'source-detached' };
+  if (!r || !r.ok) {
+    Object.assign(entry, { state: 'refused', blockers: (r && r.blockers) || ['The card could not be reviewed.'], counts: null });
+  } else {
+    Object.assign(entry, {
+      state: 'review', reviewId: r.reviewId, blockers: r.blockers || [], counts: r.counts, fsType: r.source && r.source.fsType,
+      reasons: _groupReasons(r.excluded), verified: { bytes: r.counts.verifiedBytes, image: r.counts.verifiedImage },
+    });
+  }
+  entry.progress = null;
+  _pushSnapshot();
+  return { ok: !!(r && r.ok) };
+}
+
+/** Companion Source Cleanup — run, only with the operator's explicit confirmation, on the reviewed attachment. */
+async function _cleanupRun(payload) {
+  const sourceId = _sourceIdOf(payload, ['confirm']);
+  if (!sourceId || !_cleanup || !payload || payload.confirm !== true) return { ok: false, reason: 'invalid' };
+  const entry = _cleanups.get(sourceId);
+  if (!entry || entry.state !== 'review' || !entry.reviewId) return { ok: false, reason: 'no-review' };
+  const card = _attachedCard(sourceId);
+  if (!card || card.mountpoint !== entry.mountpoint) return { ok: false, reason: 'source-detached' };
+  if ((await _volumeDevOf(card)) !== entry.volumeDev) return { ok: false, reason: 'source-changed' };
+  if (entry.blockers && entry.blockers.length) return { ok: false, reason: 'blocked' };
+  entry.state = 'running';
+  entry.progress = { done: 0, total: entry.counts ? entry.counts.eligibleFiles : 0 };
+  _pushSnapshot();
+  let r;
+  try {
+    r = await _cleanup.run(entry.reviewId, { onProgress: (p) => { entry.progress = { done: p.done, total: p.total, trashed: p.trashed }; _pushSnapshot(); } });
+  } catch {
+    r = { ok: false, blockers: ['Cleanup stopped unexpectedly — review the card again.'] };
+  }
+  entry.reviewId = null;
+  if (r && r.ok) Object.assign(entry, { state: 'done', summary: r.summary, progress: null });
+  else Object.assign(entry, { state: 'refused', blockers: (r && r.blockers) || ['Cleanup did not run.'], progress: null });
+  _pushSnapshot();
+  return { ok: !!(r && r.ok), summary: r && r.summary };
 }
 
 /** The main window's active-event report — accepted only from the main window itself. */
@@ -594,6 +795,8 @@ function _onPoll(latest) {
     _ops.delete(id);
     if (_dump) _dump.forget(id);
     if (_divide) _divide.forget(id);
+    if (!(_cleanups.get(id) && _cleanups.get(id).state === 'running')) _cleanups.delete(id);
+    _ejects.delete(id);
     if (_view.sourceId === id) { _view = { mode: 'compact', sourceId: null }; _resizePopup(); }
     _seenSourceIds.delete(id);
   }
@@ -667,9 +870,13 @@ function _contextMenu() {
  *        ensureLocalMirror, updateEventJson, checkLocks, clearSelfStaleLock, appendSyncJob, activeUser,
  *        resolveEvent, persistLastEvent, lastEvent
  */
-function init({ monitor, openApp, log, isImported = () => false, listPhotographers = () => [], scanEvents = null, registryForSuggestions = null, onRegistryChange = null, archiveStatus = null, journalDir = null, importDeps = null }) {
+function init({ monitor, openApp, log, isImported = () => false, listPhotographers = () => [], scanEvents = null, registryForSuggestions = null, onRegistryChange = null, archiveStatus = null, journalDir = null, importDeps = null, sourceIo = null, ejector = null, cleanup = null }) {
   if (_tray) return;
   _monitor = monitor;
+  _sourceIo = sourceIo;
+  _ejector = ejector;
+  _cleanup = cleanup;
+  if (_sourceIo && _sourceIo.onChange) _sourceIo.onChange(() => _pushSnapshot());
   _listPhotographers = listPhotographers;
   _registryForSuggestions = registryForSuggestions;
   // CAM-001: the registry becoming ready (or failing) re-renders every card's suggestion at once.
@@ -724,6 +931,21 @@ function init({ monitor, openApp, log, isImported = () => false, listPhotographe
     track: (kind, fn) => operatorActivity.wrap(kind, fn),
     onChange: _pushSnapshot,
     log: _log,
+    sourceIo: _sourceIo || undefined,
+    // A queued card starts when no other import/sync/transfer/checksum is in flight (dialogs do not count).
+    canStart: () => !operatorActivity.activeKinds().some(k => k !== 'dialog'),
+    // The queued job's card must still be the planned attachment, with the same volume identity.
+    verifySource: async (plan) => {
+      const card = _attachedCard(plan.sourceId);
+      if (!card || !plan.source || card.mountpoint !== plan.source.path) return 'source-detached';
+      // Never read a card while Source Cleanup is moving its files to the Trash.
+      if (_sourceIo && _sourceIo.activeFor(card.mountpoint).includes('cleanup')) return 'cleanup-running';
+      if (Number.isFinite(plan.source.volumeDev)) {
+        const st = await _statMount(card.mountpoint);
+        if (!st || st.dev !== plan.source.volumeDev) return 'source-changed';
+      }
+      return null;
+    },
   });
   _creator = createEventCreatorWindow({ BrowserWindow, ipcMain, windowRegistry, log: _log });
   _creator.register();
@@ -818,6 +1040,10 @@ function shutdown() {
   for (const ev of ['display-added', 'display-removed', 'display-metrics-changed']) screen.removeListener(ev, _resizePopup);
   _selections.clear();
   _ops.clear();
+  _ejects.clear();
+  _cleanups.clear();
+  _ejectNotices = [];
+  _sourceIo = null; _ejector = null; _cleanup = null;
   _reviewStarting = false;
   if (_monitor) { _monitor.release(MONITOR_CONSUMER); _monitor = null; }
   _unregisterIpc();

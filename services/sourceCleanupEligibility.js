@@ -41,7 +41,8 @@ function under(root, p) {
  * @param {string} args.sourceRoot
  * @param {Array<{ path: string, size?: number }>} args.files  every media/sidecar file now on the source
  * @param {Map<string, object>} args.evidence  sourceCleanupEvidence.forSource()
- * @param {object} args.io  { realpath, stat, sha256, imageHash, fingerprint, canonicalOf(entry) → { path } | { reason } }
+ * @param {object} args.io  { realpath, stat, sha256, imageHash, fingerprint, canonicalOf(entry) → { path } | { reason },
+ *                            pendingWrite?(archivePath) → true while metadata for that copy is queued or being written }
  * @param {(p: {done:number,total:number}) => void} [args.onProgress]
  * @returns {Promise<{ files: object[], assets: object[], eligible: object[], excluded: object[], unimported: object[] }>}
  */
@@ -77,6 +78,8 @@ async function assess({ sourceRoot, files, evidence, io, onProgress }) {
     if (!dst.isFile()) { r.reason = 'Archive copy is not a file'; return r; }
     if (dst.dev === st.dev && dst.ino === st.ino) { r.reason = 'Source and archive copy are the same file'; return r; }
     if (under(realRoot, canon.path)) { r.reason = 'Archive copy is inside the source'; return r; }
+    // A copy whose metadata is still queued/being written is compared only after that write has finished.
+    if (io.pendingWrite && io.pendingWrite(canon.path)) { r.reason = 'Metadata is still being written to its archive copy — clean up when it has finished'; return r; }
     // Content: identical bytes, or — the copy's metadata was written by AutoIngest — identical image data.
     try {
       if (dst.size === st.size) {

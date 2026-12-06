@@ -43,7 +43,10 @@ const DONE_KEEP = 100;
  * @param {(localEventPath: string, nasRoot: string) => Promise<object>} deps.resolveArchiveEvent
  * @param {(localEventPath: string) => Promise<object|null>} deps.readManifest
  * @param {(eventPath: string, file: string) => string} deps.relKey
- * @param {() => string|null} deps.busyReason  an import, Sort Dump, sync or metadata run that makes cleanup unsafe
+ * @param {(sourceRoot: string) => string|null} deps.busyReason  an operation still reading THIS source (an import copying
+ *        from it, or one queued for it) that makes cleanup unsafe. Metadata writing elsewhere is not a reason: a file
+ *        whose archive copy still has metadata pending is excluded per file (io.pendingWrite).
+ * @param {{ begin: Function, end: Function }} [deps.sourceIo]  sourceIoRegistry — a review (reading every file) and a running cleanup register 'cleanup'
  * @param {(root: string) => Promise<Array<{path:string,size:number}>>} deps.listSource
  * @param {(msg: string) => void} [deps.log]
  * @param {object} [deps.testHooks]  { crashAfterTrash(n) } — tests only
@@ -196,9 +199,16 @@ function createSourceCleanupService(deps) {
     const rootOk = await fsp.stat(sourceRoot).then(s => s.isDirectory(), () => false);
     if (!rootOk) return { ok: false, blockers: ['The source is no longer available (card removed or renamed).'], recovered };
     const cap = await deps.trash.capability(sourceRoot);
-    const busy = deps.busyReason();
-    const [files, evidence] = await Promise.all([deps.listSource(sourceRoot), deps.evidence.forSource(deps.userData, sourceRoot)]);
-    const a = await deps.eligibility.assess({ sourceRoot, files, evidence, io: eligibilityIo(), onProgress });
+    const busy = deps.busyReason(sourceRoot);
+    // The review reads (hashes) every source file: it is source I/O for as long as it runs (Eject refuses).
+    const reviewIo = deps.sourceIo ? deps.sourceIo.begin('cleanup', sourceRoot) : 0;
+    let files, evidence, a;
+    try {
+      [files, evidence] = await Promise.all([deps.listSource(sourceRoot), deps.evidence.forSource(deps.userData, sourceRoot)]);
+      a = await deps.eligibility.assess({ sourceRoot, files, evidence, io: eligibilityIo(), onProgress });
+    } finally {
+      if (deps.sourceIo) deps.sourceIo.end(reviewIo);
+    }
     const id = `sc-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
     const eligibleAssets = a.assets.filter(x => x.eligible);
     const byPath = new Map(a.files.map(f => [f.path, f]));
@@ -233,13 +243,15 @@ function createSourceCleanupService(deps) {
     if (running) return { ok: false, blockers: ['A cleanup is already running.'] };
     const refusal = scopeRefusal(rv.sourceRoot);
     if (refusal) return { ok: false, blockers: [refusal] };
-    const busy = deps.busyReason();
+    const busy = deps.busyReason(rv.sourceRoot);
     if (busy) return { ok: false, blockers: [busy] };
     const cap = await deps.trash.capability(rv.sourceRoot);
     if (!cap.ok) return { ok: false, blockers: [cap.reason] };
     if (!rv.assets.length) return { ok: false, blockers: ['Nothing is eligible for cleanup.'] };
     if (!(await _lock())) return { ok: false, blockers: ['Another AutoIngest window or instance is cleaning a source — try again when it finishes.'] };
     running = rv.sourceRoot;
+    // The card is in use until the last Trash move is journaled: Eject Card refuses meanwhile.
+    const ioToken = deps.sourceIo ? deps.sourceIo.begin('cleanup', rv.sourceRoot) : 0;
     const id = `sc-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
     const file = path.join(journalDir, `${id}.json`);
     const doc = {
@@ -301,6 +313,7 @@ function createSourceCleanupService(deps) {
       return { ok: true, id, summary: doc.summary, files: doc.files.map(f => ({ rel: path.relative(rv.sourceRoot, f.path), state: f.state, error: f.error || null, trashPath: f.trashPath || null, partialAsset: !!f.partialAsset, size: f.size })) };
     } finally {
       running = null;
+      if (deps.sourceIo) deps.sourceIo.end(ioToken);
       await _unlock();
     }
   }

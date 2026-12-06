@@ -449,6 +449,10 @@ function _startCompanion() {
           eventName: ev.eventName, safeEventName: path.basename(ev.eventPath) }),
         lastEvent: () => settings.getLastEvent(),
       },
+      // Companion workflow stabilization: source-I/O registry, safe Eject Card and the EQI-4 cleanup engine.
+      sourceIo,
+      ejector: volumeEject,
+      cleanup: { review: (root, opts) => sourceCleanup.review(root, opts), run: (id, opts) => sourceCleanup.run(id, opts) },
     });
   } catch (err) {
     log(`[main] companion failed to start: ${err.message}`);
@@ -590,6 +594,13 @@ ipcMain.handle('drive:eject', async (event, mountpoint) => {
   const platform = process.platform;
   const safe     = path.normalize(mountpoint);
   log(`Eject requested: ${safe}`);
+
+  // Companion workflow stabilization: never eject a card an import, a queued import or Source Cleanup still
+  // needs (the same source-I/O rule as the menu-bar Eject Card).
+  if (platform === 'darwin') {
+    const chk = await volumeEject.check({ mountpoint: safe });
+    if (!chk.ok && ['import-reading', 'import-queued', 'cleanup-running', 'identify-reading', 'protected'].includes(chk.code)) throw new Error(chk.message);
+  }
 
   // Patch 28: clear any pending thumb watchdog timers before unmounting
   perf.clearThumbTimers();
@@ -1248,7 +1259,37 @@ async function _countedImport(fn) {
  * @param {object} [hooks]  EQI-2.1 instrumentation: onProgress(copyProgress), onCopyStart/onCopyEnd
  *        (byte progress), onMetadata(progress) — observers only, never change the transaction.
  */
-async function _commitImportTransaction(event, {
+// Companion workflow stabilization: one registry of operations that still need a SOURCE volume (card / drive /
+// folder). Eject Card and Source Cleanup decide from it — never from a global import/metadata flag.
+const sourceIo = require('../services/sourceIoRegistry').shared;
+const volumeEject = require('../services/volumeEjectService').createVolumeEjectService({
+  execFile: (cmd, args, opts) => new Promise((resolve, reject) => {
+    execFile(cmd, args, { ...opts, encoding: 'utf8' }, (err, stdout, stderr) => {
+      if (err) { err.stdout = stdout; err.stderr = stderr; reject(err); } else resolve({ stdout, stderr });
+    });
+  }),
+  statMount: (p) => fsp.stat(p).then(st => ({ dev: st.dev, ino: st.ino }), () => null),
+  sourceIo,
+  protectedRoots: () => [settings.getNasRoot(), settings.getMainArchiveRoot(), settings.getLocalStagingRoot(), app.getPath('userData')],
+});
+
+/**
+ * Every import transaction registers the source it reads for exactly as long as it runs: copy, verify,
+ * atomic event.json commit and the cleanup evidence (which re-reads source fingerprints). The metadata batch
+ * it queues afterwards writes the DESTINATION only and is not source I/O.
+ */
+async function _commitImportTransaction(event, params = {}, hooks = null) {
+  const roots = new Set();
+  const src = params && params.source && typeof params.source === 'object' ? params.source.path : null;
+  if (typeof src === 'string' && src) roots.add(src);
+  for (const j of (params && Array.isArray(params.fileJobs) ? params.fileJobs : [])) {
+    if (j && typeof j.src === 'string') roots.add(path.dirname(j.src));
+    if (roots.size > 256) break;
+  }
+  return sourceIo.track('import', [...roots], () => _commitImportTransactionCore(event, params, hooks));
+}
+
+async function _commitImportTransactionCore(event, {
   fileJobs,
   eventJsonPath,
   groups,
@@ -3922,16 +3963,21 @@ const sourceCleanup = require('../services/sourceCleanupService').createSourceCl
     sha256: (p) => _sha256File(p),
     imageHash: (p) => require('../services/captureDateReader').readImageDataHash(p),
     fingerprint: (p) => sourceCleanupEvidence.fingerprint(p),
+    pendingWrite: (dest) => exifService.isDestinationPending(dest),
   },
   roots: () => ({ nasRoot: settings.getNasRoot(), mainArchiveRoot: settings.getMainArchiveRoot(), stagingRoot: settings.getLocalStagingRoot() }),
   resolveArchiveEvent: (localEventPath, nasRoot) => archiveSyncService.resolveArchiveEventPath(localEventPath, nasRoot),
   readManifest: (localEventPath) => localSyncManifest.readManifest(localEventPath),
   relKey: (eventPath, file) => require('../services/eventMetadataIntent').fileRelKey(eventPath, file),
-  busyReason: () => {
-    if (_importTxActive > 0 || companionService.isImportRunning()) return 'An import is running — clean up when it has finished.';
-    if (exifService.hasActiveBatch()) return 'Metadata is still being written to imported photos — clean up when it has finished.';
+  // Only work that still needs THIS source refuses cleanup. Metadata written to the archive copies is
+  // not source I/O: a file whose copy still has metadata pending is excluded per file (io.pendingWrite).
+  busyReason: (root) => {
+    const kinds = sourceIo.activeFor(root);
+    if (kinds.includes('import')) return 'An import is still reading this source — clean up when it has finished copying.';
+    if (kinds.includes('queued')) return 'An import for this source is queued — clean up after it has copied.';
     return null;
   },
+  sourceIo,
   listSource: (root) => _listCleanupSource(root),
   log,
   // Test seam (live crash test): honoured only under a test identity, never by the production app.

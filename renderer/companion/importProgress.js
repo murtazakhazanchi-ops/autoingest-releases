@@ -33,11 +33,12 @@ window.ImportProgress = (function () {
   }
 
   const STAGE = {
+    queued: 'Queued',
     preparing: 'Preparing',
     'waiting-decision': 'Waiting for your decision',
     copying: 'Copying & verifying',
-    finalizing: 'Saving event record',
-    metadata: 'Writing metadata',
+    finalizing: 'Verifying source transfer',
+    metadata: 'Import committed — writing metadata in the background',
   };
   const STATUS = { waiting: 'Waiting', copying: 'Copying', completed: 'Imported', 'completed-with-errors': 'Imported with errors', failed: 'Failed', 'not-started': 'Not started' };
   const META = { writing: 'writing metadata', complete: 'metadata written', 'needs-review': 'metadata needs review', 'some-failed': 'metadata failed for some files', 'not-run': 'metadata off', unconfirmed: 'metadata not confirmed — check Metadata Audit' };
@@ -62,6 +63,9 @@ window.ImportProgress = (function () {
       const rate = op.stalled ? 'Waiting…' : op.calculating || !op.speedBps ? 'Calculating…' : speed(op.speedBps);
       const eta = op.etaSec != null && !op.stalled ? `About ${duration(op.etaSec)} left` : null;
       return { label: STAGE.copying, detail: [rate, eta].filter(Boolean).join(' · ') };
+    }
+    if (op.stage === 'queued') {
+      return { label: STAGE.queued, detail: `${op.queuePosition > 1 ? `Position ${op.queuePosition} · ` : ''}starts when the card being copied now has finished copying` };
     }
     if (op.stage === 'metadata' || op.stage === 'finalizing') {
       const m = metaCounts(op);
@@ -198,6 +202,8 @@ window.ImportProgress = (function () {
         + (t.files.skipped ? ` · ${t.files.skipped.toLocaleString()} skipped` : '') + (t.files.failed ? ` · ${t.files.failed.toLocaleString()} failed` : '')));
     host.append(stats);
     if (s.detail) host.append(el('p', 'ip-rate', s.detail));
+    // Source transfer finished: nothing reads the card any more — say so, plainly.
+    if (op.sourceReleased) host.append(el('p', 'ip-released', 'Card released — you can eject it or import another card. Metadata continues in the background.'));
     host.append(track(op));
     if (op.decision) host.append(decisionPanel(op, opts.onDecide));
     if (opts.showEvents && op.events.length > 1) host.append(eventRows(op));

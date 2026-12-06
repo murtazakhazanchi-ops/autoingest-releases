@@ -21,6 +21,15 @@
       </div>
     </header>
 
+    <!-- Background activity (every view): destination metadata of released cards, the import queue and
+         recent ejections — compact, never a modal, never tied to the selected card. -->
+    <section class="bg" id="bg" aria-live="polite" aria-label="Background activity" hidden>
+      <button type="button" class="bg-bar" id="bg-bar" aria-expanded="false" aria-controls="bg-list">
+        <span class="bg-dot" aria-hidden="true"></span><span class="bg-text" id="bg-text"></span><span class="bg-chev" aria-hidden="true">▾</span>
+      </button>
+      <ul class="bg-list" id="bg-list" hidden></ul>
+    </section>
+
     <!-- ── Compact: card overview ───────────────────────────────────────────── -->
     <section class="status view-compact" aria-live="polite" aria-labelledby="status-heading">
       <h2 id="status-heading" class="status-heading">Checking for cards…</h2>
@@ -59,6 +68,12 @@
               <p class="xp-counts-sub" id="xp-counts-sub"></p>
             </div>
           </div>
+          <div class="card-tools xp-tools">
+            <button type="button" class="btn btn-quiet btn-small" id="xp-cleanup" title="Review which imported files on this card are verified in the archive and can be moved to the Trash">Clean Up Source…</button>
+            <button type="button" class="btn btn-quiet btn-small" id="xp-eject">Eject Card</button>
+          </div>
+          <p class="eject-msg" id="xp-eject-msg" role="status" aria-live="polite" hidden></p>
+          <div class="scx" id="xp-scx" role="region" aria-label="Clean Up Source" hidden></div>
           <label class="dump-earlier-row" id="xp-earlier-row" hidden>
             <input type="checkbox" id="xp-earlier">
             <span id="xp-earlier-text"></span>
@@ -240,7 +255,16 @@
           <span class="card-label"></span>
           <span class="card-meta"><span class="status-dot" aria-hidden="true"></span><span class="card-status">Detected</span> · Memory card<span class="card-disambiguator"></span></span>
         </div>
+        <!-- Card state from main's real source I/O: Ready / Queued / Importing / Verifying / Ready to Eject … -->
+        <span class="card-chip" hidden></span>
       </div>
+      <!-- Per-card tools: Source Cleanup (EQI-4 engine) and Eject Card (safe, this card only). -->
+      <div class="card-tools">
+        <button type="button" class="btn btn-quiet btn-small cleanup-btn" title="Review which imported files on this card are verified in the archive and can be moved to the Trash">Clean Up Source…</button>
+        <button type="button" class="btn btn-quiet btn-small eject-btn">Eject Card</button>
+      </div>
+      <p class="eject-msg" role="status" aria-live="polite" hidden></p>
+      <div class="scx" role="region" aria-label="Clean Up Source" hidden></div>
 
       <!-- Q3: cameras found on this card — names and counts only, never serial numbers. -->
       <div class="cameras" hidden>

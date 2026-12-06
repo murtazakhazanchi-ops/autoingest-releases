@@ -961,6 +961,23 @@ function hasActiveBatch() {
 }
 
 /**
+ * Companion workflow stabilization: true while metadata for this DESTINATION file is queued or being written
+ * (Source Cleanup compares that copy only after the write has finished; nothing else waits on it).
+ * @param {string} dest
+ */
+function isDestinationPending(dest) {
+  if (typeof dest !== 'string' || !dest) return false;
+  const want = path.resolve(_normalizeArchivePath(dest));
+  for (const b of _batches.values()) {
+    if (!b || (b.done + b.skipped + b.failed) >= b.total) continue;
+    for (const f of b.files) {
+      if ((f.status === 'pending' || f.status === 'writing') && path.resolve(_normalizeArchivePath(f.dest)) === want) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Gracefully shuts down the ExifTool process pool. Call during app quit.
  * @returns {Promise<void>}
  */
@@ -1041,7 +1058,7 @@ function classifyForVerification(destPath) {
 }
 
 module.exports = {
-  applyBatch, retryFailed, getBatchStatus, hasActiveBatch, shutdown, readFileTags, readGroupedTags, resumeFrozenFile,
+  applyBatch, retryFailed, getBatchStatus, hasActiveBatch, isDestinationPending, shutdown, readFileTags, readGroupedTags, resumeFrozenFile,
   classifyForVerification, compareReadback: _compareReadback, buildEvidence: _buildEvidence,
   RAW_EXTENSIONS, VIDEO_EXTENSIONS,
   // The sanctioned, explicit-approval-only Creator/Artist/By-line correction channel

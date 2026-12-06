@@ -38,6 +38,12 @@ contextBridge.exposeInMainWorld('companion', {
   divideImport:    (sourceId) => ipcRenderer.invoke('companion:divideImport', { sourceId }),
   // EQI-2.1 — the operator's answer to an import decision (busy archive folder): 'recheck' | 'clear' | 'cancel'
   importDecision:  (sourceId, choice) => ipcRenderer.invoke('companion:importDecision', { sourceId, choice }),
+  // Companion workflow stabilization — Eject Card (this card only), Source Cleanup (EQI-4 engine), queue.
+  ejectCard:       (sourceId) => ipcRenderer.invoke('companion:ejectCard', { sourceId }),
+  cleanupReview:   (sourceId) => ipcRenderer.invoke('companion:cleanupReview', { sourceId }),
+  cleanupRun:      (sourceId) => ipcRenderer.invoke('companion:cleanupRun', { sourceId, confirm: true }),
+  cleanupClose:    (sourceId) => ipcRenderer.invoke('companion:cleanupClose', { sourceId }),
+  cancelQueued:    (sourceId) => ipcRenderer.invoke('companion:cancelQueued', { sourceId }),
   /** @param {(snapshot: object) => void} cb @returns {() => void} unsubscribe */
   onSnapshot: (cb) => {
     const listener = (_e, snapshot) => cb(snapshot);
