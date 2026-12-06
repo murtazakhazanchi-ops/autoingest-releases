@@ -374,6 +374,10 @@ const add = (ev, additions, extra = {}) => {
       'services/sourceCleanupEvidence.js', 'services/sourceCleanupEligibility.js', 'services/trashService.js', 'services/sourceCleanupService.js',
       'services/archiveSyncService.js', 'main/exifService.js', 'renderer/sourceCleanup.js',
       'test/eqi4SourceCleanup.test.js', 'test/eqi4SourceCleanupLive.test.js', 'test/eqi4TrashVolumes.test.js',
+      // Companion stabilization (nonblocking metadata, Eject Card, multi-card queue): the source-I/O registry,
+      // safe eject, volume identity at detection, assessment quiesce/resume, per-card attachment identity, tests.
+      'services/sourceIoRegistry.js', 'services/volumeEjectService.js', 'main/driveDetector.js', 'services/cardAssessmentService.js',
+      'services/sourceMonitorService.js', 'test/companionStabilization.test.js', 'test/companionMultiCardLive.test.js', 'test/metadataManifestOrdering.test.js',
     ]);
     assert.deepEqual(changed.filter(f => !allowed.has(f)), []);
   });

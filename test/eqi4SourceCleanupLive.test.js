@@ -155,7 +155,10 @@ const tree = (root) => {
   const waitIdle = async (root) => {   // metadata is written to the archive copies after an import — cleanup waits for it
     for (let i = 0; i < 240; i++) {
       const v = await main.evaluate(async (r) => window.api.sourceCleanupReview({ sourceRoot: r }), root);
-      if (v && v.ok && !(v.blockers || []).some(b => /Metadata|import is running/.test(b))) return true;
+      // companion stabilization: metadata no longer blocks cleanup globally — a file whose archive copy still has
+      // metadata pending is excluded with that reason (per file), so wait until no file carries it
+      if (v && v.ok && !(v.blockers || []).some(b => /Metadata|import is running|still reading/.test(b))
+        && !(v.excluded || []).some(f => /Metadata is still being written/.test(f.reason))) return true;
       await sleep(1000);
     }
     return false;

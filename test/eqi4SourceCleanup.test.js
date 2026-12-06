@@ -96,6 +96,7 @@ function service(env, state = {}, extra = {}) {
       await walk(r); return out;
     },
     testHooks: extra.testHooks || null,
+    ...(extra.sourceIo ? { sourceIo: extra.sourceIo } : {}),
   });
 }
 
@@ -346,6 +347,25 @@ function service(env, state = {}, extra = {}) {
     const r2 = await svc.run((await svc.review(env.card)).reviewId);
     assert.equal(r2.summary.trashed, 1);
     assert.equal(fs.existsSync(lock), false, 'lock released');
+  });
+
+  await t('companion stabilization: the review (hashing every file) and the run register the card as source I/O; released after', async () => {
+    const { createSourceIoRegistry } = require('../services/sourceIoRegistry');
+    const io = createSourceIoRegistry();
+    const seen = [];
+    io.onChange(() => seen.push(io.activeFor(env0.card).join(',')));
+    const env0 = await setup();
+    const a = await put(env0.card, 'DCIM/100/IMG_0001.JPG', bytes(7));
+    await importFiles(env0, [a]);
+    const svc = service(env0, {}, { sourceIo: io });
+    const rv = await svc.review(env0.card);
+    assert.ok(seen.includes('cleanup'), 'review registered');
+    assert.deepEqual(io.activeFor(env0.card), [], 'released after the review');
+    seen.length = 0;
+    const r = await svc.run(rv.reviewId);
+    assert.equal(r.ok, true);
+    assert.ok(seen.includes('cleanup'), 'run registered');
+    assert.deepEqual(io.activeFor(env0.card), [], 'released after the run');
   });
 
   console.log(`eqi4SourceCleanup: ${passed} passed`);

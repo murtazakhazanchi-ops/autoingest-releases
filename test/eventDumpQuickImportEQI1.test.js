@@ -176,6 +176,7 @@ const mkdirs = async (root, rels) => { for (const r of rels) await fsp.mkdir(pat
     const importService = {
       isRunning: () => running,
       runningSourceId: () => (running ? 'src-1' : null),
+      hasSourceWork: (id) => running && id === 'src-1',
       view: (sourceId) => (sourceId === 'src-1' ? svcView : null),
       forget: () => {},
       run(plan) {
@@ -244,15 +245,21 @@ const mkdirs = async (root, rels) => { for (const r of rels) await fsp.mkdir(pat
     assert.equal((await h.c.startImport({ sourceId: 'src-1' })).reason, 'no-photographer');
     assert.equal(h.c.cardView('src-1', job).op.reason, 'no-photographer', 'a refusal is shown on the card');
     assert.equal((await h.c.startImport({ sourceId: 'src-2' })).reason, 'source-detached');
+    // Companion workflow stabilization: other AutoIngest work no longer refuses the import — the import
+    // service queues it (its own source transfer is what refuses: see 'one import at a time' below).
     h = harness({ isBusy: () => true });
     h.c.onWorkspaceEvent({ eventPath: '/Arc/Coll/Ev', eventName: 'Ev' });
     h.c.setOptions({ sourceId: 'src-1', photographer: 'Ali Bhai' });
-    assert.equal((await h.c.startImport({ sourceId: 'src-1' })).reason, 'busy');
+    const queued = h.c.startImport({ sourceId: 'src-1' });
+    await new Promise(r => setImmediate(r));
+    assert.equal(h.runs.length, 1, 'handed to the import service, which queues it');
+    h.finish({ state: 'refused', reason: 'cancelled' });
+    assert.equal((await queued).reason, 'cancelled');
     h = harness({ isImported: () => true });
     h.c.onWorkspaceEvent({ eventPath: '/Arc/Coll/Ev', eventName: 'Ev' });
     h.c.setOptions({ sourceId: 'src-1', photographer: 'Ali Bhai' });
     assert.equal((await h.c.startImport({ sourceId: 'src-1' })).reason, 'nothing-new');
-    assert.equal(h.runs.length, 0, 'nothing was ever handed to the import service');
+    assert.equal(h.runs.length, 0, 'nothing was handed to this harness\'s import service');
   });
 
   await t('EQI-2.1 startImport hands the import service ONE single-event plan: the new files with sizes, the event, the confirmed photographer — no main window', async () => {
@@ -264,7 +271,7 @@ const mkdirs = async (root, rels) => { for (const r of rels) await fsp.mkdir(pat
     assert.equal(h.runs.length, 1);
     const plan = h.runs[0];
     assert.deepEqual({ ...plan, batches: plan.batches.map(b => ({ ...b, files: [...b.files].sort((x, y) => x.path.localeCompare(y.path)) })) }, {
-      sourceId: 'src-1', kind: 'single', source: { label: 'EOS_DIGITAL', path: '/Volumes/CARD' }, localFirstEvent: false, collectionName: 'Coll',
+      sourceId: 'src-1', kind: 'single', source: { label: 'EOS_DIGITAL', path: '/Volumes/CARD', volumeDev: null }, localFirstEvent: false, collectionName: 'Coll',
       batches: [{ eventId: 'Ev', eventPath: '/Arc/Coll/Ev', photographer: 'Ali Bhai', files: [{ path: '/Volumes/CARD/DCIM/A1.CR2', size: 100 }, { path: '/Volumes/CARD/DCIM/A2.CR2', size: 100 }] }],
     });
     assert.equal((await h.c.startImport({ sourceId: 'src-1' })).reason, 'busy', 'one import at a time');

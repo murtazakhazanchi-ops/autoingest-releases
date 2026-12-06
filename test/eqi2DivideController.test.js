@@ -39,6 +39,7 @@ function harness(over = {}) {
   const importService = {
     isRunning: () => !!running,
     runningSourceId: () => (running ? running.sourceId : null),
+    hasSourceWork: (id) => !!running && running.sourceId === id,
     view: () => svcView,
     forget: () => {},
     run(plan) {
@@ -199,7 +200,7 @@ const setup = async (h) => {
     assert.equal(h.sent.length, 1);
     const plan = h.sent[0];
     assert.deepEqual([plan.kind, plan.sourceId, plan.collectionName, plan.localFirstEvent], ['multi', 'src-1', 'Coll', false]);
-    assert.deepEqual(plan.source, { label: 'EOS_DIGITAL', path: '/Volumes/CARD' });
+    assert.deepEqual(plan.source, { label: 'EOS_DIGITAL', path: '/Volumes/CARD', volumeDev: null });
     assert.deepEqual(plan.batches.map(b => [b.eventId, b.eventPath, b.photographer, b.files.length]),
       [[EA, path.join(COLL, EA), 'Ali Bhai', 3], [EB, path.join(COLL, EB), 'Ali Bhai', 2]]);
     const all = plan.batches.flatMap(b => b.files.map(f => f.path));
