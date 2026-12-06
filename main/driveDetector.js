@@ -168,9 +168,13 @@ async function listAllDrives() {
     for (const mp of drive.mountpoints) {
       if (!mp.path) continue;
       dcimChecks.push(
-        hasDCIM(mp.path).then(ok => ok ? {
+        hasDCIM(mp.path).then(async ok => ok ? {
           label:       mp.label || drive.description || 'Unnamed Drive',
           mountpoint:  mp.path,
+          // Volume identity of THIS mount (device id): a card ejected and another inserted under the same
+          // label/mount point is a different attachment, never the same card.
+          volumeDev:   await fs.promises.stat(mp.path).then(st => st.dev, () => null),
+          device:      drive.device || '',
           size:        drive.size        || 0,
           description: drive.description || '',
           busType:     drive.busType     || '',

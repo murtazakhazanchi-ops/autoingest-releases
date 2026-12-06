@@ -148,7 +148,10 @@ async function _resolveEvidence(allFiles, { signal }) {
   const companion = require('./companionService');
   const cached = await companion.findAssessedRecords(sized).catch(() => new Map());
   if (cached.size === sized.length) return { records: sized.map(f => cached.get(f.src)), unread: 0, source: 'cache', ...dc };
-  const records = await _assess(sized.map(f => ({ key: f.src, read: f.src, size: f.size })), signal);
+  // These reads are on the SOURCE (card): registered so Eject Card waits for them (never cut mid-read).
+  const srcDirs = [...new Set(sized.map(f => path.dirname(f.src)))].slice(0, 256);
+  const records = await require('./sourceIoRegistry').shared.track('identify', srcDirs,
+    () => _assess(sized.map(f => ({ key: f.src, read: f.src, size: f.size })), signal));
   if (!records || records.length !== sized.length) return { records: [], unread: files.length, source: 'unavailable' };
   return { records, unread: 0, source: 'read', ...dc };
 }

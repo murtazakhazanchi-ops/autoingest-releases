@@ -132,6 +132,7 @@ function createEventDumpController(deps) {
       } : null,
       photographers: _photographers(),
       lastPhotographer: _lastPhotographer,
+      // Source transfer running or queued (any card). Metadata in the background never counts.
       busy: deps.importService.isRunning(),
       creatorOpen: _creatorOpen,
     };
@@ -222,11 +223,11 @@ function createEventDumpController(deps) {
       return { state: 'refused', reason: 'invalid' };
     }
     const { sourceId } = p;
-    if (deps.importService.isRunning()) return { state: 'refused', reason: 'busy' };
+    // Only THIS card's own transfer (running or queued) refuses; another card's import queues this one.
+    if (deps.importService.hasSourceWork(sourceId)) return { state: 'refused', reason: 'busy' };
     _refusals.delete(sourceId);
     const card = deps.getCard(sourceId);
     if (!card) return _refuse(sourceId, 'source-detached');
-    if (deps.isBusy()) return _refuse(sourceId, 'busy');
     if (!_event) return _refuse(sourceId, 'no-event');
     const opts = _optionsFor(sourceId);
     if (!opts.photographer || !_photographers().includes(opts.photographer)) return _refuse(sourceId, 'no-photographer');
@@ -239,7 +240,7 @@ function createEventDumpController(deps) {
     const photographer = opts.photographer;
     log(`[event-dump] import started: ${plan.files.length} file(s) → event Dump (no main window)`);
     const final = await deps.importService.run({
-      sourceId, kind: 'single', source: { label: card.label, path: card.mountpoint },
+      sourceId, kind: 'single', source: { label: card.label, path: card.mountpoint, volumeDev: job.identity ? job.identity.dev : null },
       localFirstEvent: !!(ev.pendingSync || ev.localFirst), collectionName: ev.collectionName,
       batches: [{ eventId: path.basename(ev.eventPath), eventPath: ev.eventPath, photographer, files: plan.files }],
     });
@@ -255,7 +256,7 @@ function createEventDumpController(deps) {
    * main application). On success the new event becomes the destination; on cancel nothing changes.
    */
   async function openEventCreator() {
-    if (deps.importService.isRunning()) return { state: 'refused', reason: 'busy' };
+    // A running or queued import keeps the event it was planned with (immutable plan); a new event never redirects it.
     if (typeof deps.openEventCreator !== 'function') return { state: 'refused', reason: 'unavailable' };
     // The creator opens in the companion's collection: AutoIngest's last event is the companion's.
     if (_event && deps.persistLastEvent) { try { await deps.persistLastEvent(_event); } catch { /* opens at the last remembered event */ } }
@@ -309,7 +310,7 @@ function createEventDumpController(deps) {
     const p = payload && typeof payload === 'object' ? payload : {};
     if (Object.keys(p).some(k => k !== 'folderName') || typeof p.folderName !== 'string') return { state: 'refused', reason: 'invalid' };
     if (!_listed || !_listed.names.has(p.folderName)) return { state: 'refused', reason: 'not-listed' };
-    if (deps.importService.isRunning()) return { state: 'refused', reason: 'busy' };
+    // Changing the destination never touches a running or queued import (each holds its own event snapshot).
     const ev = await deps.resolveEvent({ collectionPath: _listed.collectionPath, collectionName: _listed.collectionName, folderName: p.folderName }).catch(() => null);
     if (!ev) return { state: 'refused', reason: 'event-unavailable' };
     _setEvent(ev, 'chosen in the companion');

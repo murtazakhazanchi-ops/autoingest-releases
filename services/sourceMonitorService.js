@@ -39,9 +39,12 @@ function createAttachmentTracker() {
     const result = [];
     for (const card of cards || []) {
       if (!card || typeof card.mountpoint !== 'string' || !card.mountpoint) continue;
-      if (next.has(card.mountpoint)) continue; // one entry per mount
-      const sourceId = _byMount.get(card.mountpoint) || `src-${_nextId++}`;
-      next.set(card.mountpoint, sourceId);
+      // One entry per mount. The key includes the volume's device id when known: a different card mounted
+      // at the same path (same label, swapped between two polls) gets a NEW sourceId — never the old card's.
+      const key = Number.isFinite(card.volumeDev) ? `${card.mountpoint}\u0000${card.volumeDev}` : card.mountpoint;
+      if (next.has(key)) continue;
+      const sourceId = _byMount.get(key) || `src-${_nextId++}`;
+      next.set(key, sourceId);
       result.push({ ...card, sourceId });
     }
     _byMount = next; // detached mounts are forgotten: reinsertion gets a fresh id

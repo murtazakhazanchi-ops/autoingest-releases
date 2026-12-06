@@ -31,6 +31,10 @@ const { createTransferTracker, SAMPLE_MS } = require('./transferStats');
 
 const PUSH_MS = 250;
 const META_SILENCE_MS = 10 * 60 * 1000;
+const QUEUE_POLL_MS = 500;
+/** A finished import stays in the background list this long (so its outcome is visible after the card is gone). */
+const BACKGROUND_KEEP_MS = 10 * 60 * 1000;
+const NO_SOURCE_IO = { begin: () => 0, end: () => {} };
 const SAFE_NAME = (n) => typeof n === 'string' && n.length > 0 && !/[\\/]/.test(n) && n !== '.' && n !== '..';
 
 /**
@@ -49,10 +53,23 @@ const SAFE_NAME = (n) => typeof n === 'string' && n.length > 0 && !/[\\/]/.test(
  * @param {(kind: string, fn: Function) => Function} [deps.track]   operatorActivity.wrap
  * @param {() => void} deps.onChange
  * @param {(msg: string) => void} [deps.log]
+ * @param {{ begin: Function, end: Function }} [deps.sourceIo]  sourceIoRegistry (which operations still need a card)
+ * @param {() => boolean} [deps.canStart]   no other AutoIngest import/sync/transfer/checksum in flight
+ * @param {(plan: object) => Promise<string|null>|string|null} [deps.verifySource]  null when the card is still the
+ *        planned one; otherwise the refusal reason ('source-detached' / 'source-changed')
  */
-function createCompanionImportService(deps) {
+function createCompanionImportService(deps0) {
+  const deps = { sourceIo: NO_SOURCE_IO, ...deps0 };
   const log = deps.log || (() => {});
   const track = deps.track || ((kind, fn) => fn);
+  const canStart = deps.canStart || (() => true);
+  /** queued source transfers, in order: { op, queuedToken, start, cancel } */
+  const _queue = [];
+  /** every op until it has finished and aged out (background metadata list) */
+  const _all = new Set();
+  let _seq = 0;
+  let _pumpTimer = null;
+  let _tracking = false;
   /** sourceId → operation (kept after it ends, so a reopened popup still shows the outcome) */
   const _ops = new Map();
   let _running = null;
@@ -75,6 +92,7 @@ function createCompanionImportService(deps) {
       id: op.id, kind: op.kind, state: op.state, stage: op.stage, reason: op.reason, detail: op.detail,
       mode: op.mode, decision: op.decision ? { ...op.decision, folders: [...op.decision.folders] } : null,
       startedAt: op.startedAt, finishedAt: op.finishedAt, current: op.current,
+      sourceReleased: op.sourceReleased, queuePosition: op.stage === 'queued' ? _queue.findIndex(q => q.op === op) + 1 : 0,
       totals: { totalBytes: stats.totalBytes, transferredBytes: stats.transferredBytes, processedBytes: stats.processedBytes,
         copiedBytes: stats.copiedBytes, skippedBytes: stats.skippedBytes, failedBytes: stats.failedBytes, files: stats.files },
       speedBps: stats.speedBps, etaSec: stats.etaSec, calculating: stats.calculating, stalled: stats.stalled,
@@ -88,8 +106,13 @@ function createCompanionImportService(deps) {
     };
   }
 
-  const isRunning = () => !!_running;
+  /** True while a SOURCE transfer runs or one is queued (metadata writing in the background does not count). */
+  const isRunning = () => !!_running || _queue.length > 0;
   const runningSourceId = () => (_running ? _running.sourceId : null);
+  /** True while THIS card has an import copying from it or queued for it. */
+  const hasSourceWork = (sourceId) => (!!_running && _running.sourceId === sourceId) || _queue.some(q => q.op.sourceId === sourceId);
+  /** True while this service holds an operator-activity 'import' (its own source phase). */
+  const isTracking = () => _tracking;
 
   /** The operator's answer to a pending decision (popup). */
   function decide(sourceId, choice) {
@@ -109,18 +132,50 @@ function createCompanionImportService(deps) {
     return new Promise((resolve) => { op._resolveDecision = (c) => { op.decision = null; resolve(c); }; });
   }
 
+  /** Deep copy, deep-frozen: a queued job can never be changed by later UI selections. */
+  function _snapshotPlan(plan) {
+    const copy = JSON.parse(JSON.stringify(plan));
+    const freeze = (o) => { if (o && typeof o === 'object') { Object.values(o).forEach(freeze); Object.freeze(o); } return o; };
+    return freeze(copy);
+  }
+
+  function _pump() {
+    if (_running || !_queue.length || _pumpTimer) return;
+    if (!canStart()) { _pumpTimer = setTimeout(() => { _pumpTimer = null; _pump(); }, QUEUE_POLL_MS); return; }
+    const next = _queue.shift();
+    deps.sourceIo.end(next.queuedToken);
+    _running = next.op;          // claimed synchronously: nothing else can start in between
+    next.start();
+  }
+
+  /** Cancels a queued (not yet started) import for this card. */
+  function cancelQueued(sourceId, reason = 'cancelled') {
+    const i = _queue.findIndex(q => q.op.sourceId === sourceId);
+    if (i < 0) return { ok: false, reason: 'not-queued' };
+    const [q] = _queue.splice(i, 1);
+    deps.sourceIo.end(q.queuedToken);
+    q.cancel(reason);
+    _push();
+    return { ok: true };
+  }
+
   /**
-   * Imports a plan: one batch per (event, photographer). Resolves once the import is FINISHED
-   * (every transaction and metadata batch), with the terminal state.
-   * @param {{ sourceId: string, kind: 'single'|'multi', source: {label:string,path:string},
+   * Imports a plan: one batch per (event, photographer). The plan is snapshotted (immutable) when it is
+   * accepted. When another card's SOURCE transfer runs, it waits in the queue. The card is released as
+   * soon as its source-dependent phase (copy, verify, durable transaction, cleanup evidence) has ended;
+   * metadata then continues in the background. Resolves once the import is FINISHED (every transaction
+   * and metadata batch), with the terminal state.
+   * @param {{ sourceId: string, kind: 'single'|'multi', source: {label:string,path:string,volumeDev?:number},
    *           localFirstEvent: boolean, collectionName: string,
    *           batches: Array<{ eventId: string, eventPath: string, photographer: string, files: Array<{path:string,size:number}> }> }} plan
    */
-  async function run(plan) {
-    if (_running) return { state: 'refused', reason: 'busy' };
+  async function run(planIn) {
+    if (!planIn || hasSourceWork(planIn.sourceId)) return { state: 'refused', reason: 'busy' };
+    const plan = _snapshotPlan(planIn);
     const op = {
-      id: `ci-${Date.now().toString(36)}`, kind: plan.kind, sourceId: plan.sourceId, state: 'pending', stage: 'preparing',
+      id: `ci-${Date.now().toString(36)}-${(++_seq).toString(36)}`, kind: plan.kind, sourceId: plan.sourceId, state: 'pending', stage: 'preparing',
       reason: null, detail: null, mode: null, decision: null, startedAt: Date.now(), finishedAt: null, current: -1,
+      sourceLabel: (plan.source && plan.source.label) || 'Memory card', sourceReleased: false, sourceReleasedAt: null,
       tracker: createTransferTracker({ statSize: deps.statSize }),
       events: plan.batches.map(b => ({ eventId: b.eventId, photographer: b.photographer, status: 'waiting', error: null, metadata: null, batchId: null, sync: null })),
     };
@@ -130,26 +185,89 @@ function createCompanionImportService(deps) {
       for (const f of b.files) sizeBySrc.set(f.path, Number(f.size) || 0);
     }
     _ops.set(plan.sourceId, op);
-    _running = op;
-    _push();
+    _all.add(op);
     let sampler = null;
+    let sourceToken = 0;
+    const releaseSource = () => {
+      if (_running === op) _running = null;
+      if (sourceToken) { deps.sourceIo.end(sourceToken); sourceToken = 0; }
+      if (!op.sourceReleased) { op.sourceReleased = true; op.sourceReleasedAt = Date.now(); }
+      setImmediate(_pump);
+    };
     const finish = (state, reason = null, detail = null) => {
       op.state = state; op.reason = reason; op.detail = detail; op.finishedAt = Date.now();
       if (state === 'refused' || state === 'failed') op.stage = state;
       if (sampler) { clearInterval(sampler); sampler = null; }
-      if (_running === op) _running = null;
+      releaseSource();
       _push();
       return { state, reason };
     };
+
+    // ── wait for this card's turn (another card's source transfer, or other AutoIngest work) ──
+    if (_running || _queue.length || !canStart()) {
+      op.stage = 'queued';
+      _push();
+      const turn = await new Promise((resolve) => {
+        _queue.push({ op, queuedToken: deps.sourceIo.begin('queued', plan.source && plan.source.path), start: () => resolve('go'), cancel: (why) => resolve(why) });
+        _pump();
+      });
+      if (turn !== 'go') return finish('refused', turn);
+      op.stage = 'preparing';
+    } else {
+      _running = op;
+    }
+    // The card must still be the card this job was planned for (attached, same volume identity).
+    if (deps.verifySource) {
+      const why = await Promise.resolve(deps.verifySource(plan)).catch(() => 'source-detached');
+      if (why) return finish('refused', why);
+    }
+    sourceToken = deps.sourceIo.begin('import', plan.source && plan.source.path);
+    _push();
+    let phase;
     try {
-      return await track('import', () => _run(plan, op, sizeBySrc, finish, (s) => { sampler = s; }))();
+      _tracking = true;
+      phase = await track('import', () => _sourcePhase(plan, op, sizeBySrc, finish, (s) => { sampler = s; }))();
     } catch (err) {
       log(`[companion-import] failed: ${(err && (err.code || err.name)) || 'error'}`);   // never the message: it can carry paths
       return finish('failed', 'error', ImportSessionRunner.cleanMessage(err).slice(0, 200));
+    } finally {
+      _tracking = false;
+    }
+    if (phase.terminal) return phase.terminal;
+    // ── Phase A is over: no source reads remain for this import. Release the card; metadata continues. ──
+    if (sampler) { clearInterval(sampler); sampler = null; }
+    op.current = -1;
+    op.stage = 'metadata';
+    releaseSource();
+    log('[companion-import] source transfer finished — card released; metadata continues in the background');
+    _push();
+    try {
+      return await _metadataPhase(op, phase.result, phase.items, finish);
+    } catch (err) {
+      log(`[companion-import] metadata phase failed: ${(err && (err.code || err.name)) || 'error'}`);
+      return finish('completed-with-errors', 'metadata-unconfirmed');
     }
   }
 
-  async function _run(plan, op, sizeBySrc, finish, setSampler) {
+  /** Phase B: destination metadata only (never the source). */
+  async function _metadataPhase(op, result, items, finish) {
+    await _waitMetadata(op);
+    const statuses = result.events.map(e => e.status);
+    op.events.forEach((ev, i) => { ev.status = (result.events.find(x => x.eventKey === items[i].eventKey) || { status: 'not-started' }).status; });
+    // Never "completed" unless metadata is confirmed: a failed or unconfirmed batch is an issue to review.
+    const metaFailed = op.events.some(ev => ev.metadata && (ev.metadata.state === 'some-failed' || ev.metadata.state === 'unconfirmed'));
+    const state = result.status === 'aborted' ? (statuses.some(s => s === 'completed' || s === 'completed-with-errors') ? 'partial' : 'failed')
+      : statuses.every(s => s === 'completed') ? (metaFailed ? 'completed-with-errors' : 'completed')
+      : statuses.every(s => s === 'completed' || s === 'completed-with-errors') ? 'completed-with-errors'
+      : statuses.some(s => s === 'completed' || s === 'completed-with-errors') ? 'partial' : 'failed';
+    op.stage = 'done';
+    log(`[companion-import] ${state}: ${statuses.join(',')}`);
+    return finish(state, result.fatal || null);
+  }
+
+  /** Phase A: everything that needs the source card — pre-flight, copy, verify, durable transaction. */
+  async function _sourcePhase(plan, op, sizeBySrc, finishIn, setSampler) {
+    const finish = (...a) => ({ terminal: finishIn(...a) });
     // ── pre-flight (same rules as the workspace's Event Dump import) ──
     for (const b of plan.batches) {
       if (!SAFE_NAME(b.eventId) || path.basename(b.eventPath) !== b.eventId) return finish('refused', 'invalid');
@@ -268,23 +386,7 @@ function createCompanionImportService(deps) {
         return summary;
       },
     });
-    op.current = -1;
-    op.stage = 'metadata';
-    _push();
-
-    // finished only when every committed event's metadata batch has finished too
-    await _waitMetadata(op);
-    const statuses = result.events.map(e => e.status);
-    op.events.forEach((ev, i) => { ev.status = (result.events.find(x => x.eventKey === items[i].eventKey) || { status: 'not-started' }).status; });
-    // Never "completed" unless metadata is confirmed: a failed or unconfirmed batch is an issue to review.
-    const metaFailed = op.events.some(ev => ev.metadata && (ev.metadata.state === 'some-failed' || ev.metadata.state === 'unconfirmed'));
-    const state = result.status === 'aborted' ? (statuses.some(s => s === 'completed' || s === 'completed-with-errors') ? 'partial' : 'failed')
-      : statuses.every(s => s === 'completed') ? (metaFailed ? 'completed-with-errors' : 'completed')
-      : statuses.every(s => s === 'completed' || s === 'completed-with-errors') ? 'completed-with-errors'
-      : statuses.some(s => s === 'completed' || s === 'completed-with-errors') ? 'partial' : 'failed';
-    op.stage = 'done';
-    log(`[companion-import] ${state}: ${statuses.join(',')}`);
-    return finish(state, result.fatal || null);
+    return { result, items };
   }
 
   /** Local First mirror + destination remap — the workspace's _sessPrepareEvent rule. */
@@ -384,9 +486,42 @@ function createCompanionImportService(deps) {
     });
   }
 
-  function forget(sourceId) { if (!_running || _running.sourceId !== sourceId) _ops.delete(sourceId); }
+  /**
+   * A card was removed. A queued import for it is cancelled (it would read a card that is gone); a running
+   * source transfer keeps its op (the runner's own source-disconnected stop reports it); an import whose card
+   * was already released keeps running in the background list — its metadata is never cancelled.
+   */
+  function forget(sourceId) {
+    if (_queue.some(q => q.op.sourceId === sourceId)) cancelQueued(sourceId, 'source-detached');
+    if (_running && _running.sourceId === sourceId) return;
+    _ops.delete(sourceId);
+  }
 
-  return { run, view, decide, isRunning, runningSourceId, forget };
+  /**
+   * Path-free list of imports whose card was released and whose destination metadata is still being written
+   * (or finished within BACKGROUND_KEEP_MS) — independent of which card is selected or still attached.
+   */
+  function backgroundView() {
+    const now = Date.now();
+    const out = [];
+    for (const op of _all) {
+      if (op.finishedAt && now - op.finishedAt > BACKGROUND_KEEP_MS) { _all.delete(op); continue; }
+      if (!op.sourceReleased || op.state === 'refused') continue;
+      let done = 0, total = 0, failed = 0, writing = 0;
+      for (const e of op.events) if (e.metadata) { done += e.metadata.done || 0; total += e.metadata.total || 0; failed += e.metadata.failed || 0; if (e.metadata.state === 'writing') writing++; }
+      out.push({
+        id: op.id, sourceLabel: op.sourceLabel, state: op.state, stage: op.stage, finishedAt: op.finishedAt,
+        metadata: { done, total, failed, writing },
+        events: op.events.map(e => ({ eventId: e.eventId, photographer: e.photographer, status: e.status, metadata: e.metadata ? e.metadata.state : null })),
+      });
+    }
+    return out.sort((a, b) => (a.finishedAt ? 1 : 0) - (b.finishedAt ? 1 : 0));
+  }
+
+  /** Path-free queue (in order) — card label and event names only. */
+  function queueView() { return _queue.map((q, i) => ({ position: i + 1, sourceId: q.op.sourceId, sourceLabel: q.op.sourceLabel, events: q.op.events.map(e => e.eventId) })); }
+
+  return { run, view, decide, isRunning, runningSourceId, hasSourceWork, isTracking, cancelQueued, forget, backgroundView, queueView };
 }
 
 module.exports = { createCompanionImportService };

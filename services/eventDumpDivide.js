@@ -227,7 +227,7 @@ function createDivideController(deps) {
   const _session = (p) => (p && typeof p.sourceId === 'string' && SOURCE_ID_RE.test(p.sourceId) && deps.getCard(p.sourceId) ? _sessions.get(p.sourceId) || null : null);
   const _range = (s, id) => (typeof id === 'string' && ID_RE.test(id) ? s.ranges.find(r => r.id === id) || null : null);
   const _ok = (s) => { s.notice = null; s.rev++; deps.pushSnapshot(); return { ok: true }; };
-  const _busy = (sourceId) => !!deps.importService && deps.importService.runningSourceId() === sourceId;
+  const _busy = (sourceId) => !!deps.importService && (deps.importService.hasSourceWork ? deps.importService.hasSourceWork(sourceId) : deps.importService.runningSourceId() === sourceId);
 
   /** Opens (or resumes) the division for a card. Needs the active event: it names the collection. */
   function open(sourceId) {
@@ -513,11 +513,11 @@ function createDivideController(deps) {
     const { sourceId } = p;
     const s = _sessions.get(sourceId);
     if (!s) return { state: 'refused', reason: 'invalid' };
-    if (deps.importService.isRunning()) return { state: 'refused', reason: 'busy' };
+    // Only THIS card's own transfer (running or queued) refuses; another card's import queues this one.
+    if (deps.importService.hasSourceWork(sourceId)) return { state: 'refused', reason: 'busy' };
     const refuse = (reason, detail = null) => { _record(sourceId, { state: 'refused', reason, detail, events: [], progress: null }); return { state: 'refused', reason }; };
     const card = deps.getCard(sourceId);
     if (!card) return refuse('source-detached');
-    if (deps.isBusy()) return refuse('busy');
     const job = await deps.verifyJob(sourceId);
     if (!job || !deps.getCard(sourceId)) return refuse('assessment-unavailable');
     const assets = _assetsFor(s, job);
@@ -558,7 +558,7 @@ function createDivideController(deps) {
     log(`[event-divide] plan import started: ${plan.length} event batch(es), ${total} file(s) (no main window)`);
     s.rev++;
     const final = await deps.importService.run({
-      sourceId, kind: 'multi', source: { label: card.label, path: card.mountpoint },
+      sourceId, kind: 'multi', source: { label: card.label, path: card.mountpoint, volumeDev: job.identity ? job.identity.dev : null },
       localFirstEvent: !!(ev && path.dirname(ev.eventPath) === s.collectionPath && (ev.pendingSync || ev.localFirst)),
       collectionName: s.collectionName, batches: plan,
     });
@@ -574,7 +574,7 @@ function createDivideController(deps) {
 
   const _journal = (rec) => { try { if (deps.journal) deps.journal(rec); } catch { /* best effort */ } };
 
-  function isRunning(sourceId) { return !!deps.importService && deps.importService.runningSourceId() === sourceId; }
+  function isRunning(sourceId) { return _busy(sourceId); }
   function forget(sourceId) { _sessions.delete(sourceId); _ops.delete(sourceId); }
   function has(sourceId) { return _sessions.has(sourceId); }
 

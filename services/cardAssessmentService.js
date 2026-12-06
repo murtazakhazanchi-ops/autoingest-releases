@@ -277,6 +277,29 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, statMoun
     return _jobs.get(sourceId) === job ? job : null;
   }
 
+  /**
+   * Before ejecting a card: stops this card's own read-only assessment (if it is still reading) and waits
+   * until no read is in flight on it. A complete job reads nothing and is left alone.
+   * @returns {Promise<{ stopped: boolean, idle: boolean }>}
+   */
+  async function quiesce(sourceId, timeoutMs = 10000) {
+    const job = _jobs.get(sourceId);
+    if (!job || job.state === 'complete' || job.state === 'error') return { stopped: false, idle: true };
+    _cancel(job, 'eject requested');
+    const until = Date.now() + timeoutMs;
+    while (_running === job && Date.now() < until) await sleep(50);
+    return { stopped: true, idle: _running !== job };
+  }
+
+  /** After a refused/failed eject: a card whose assessment was stopped is assessed afresh. */
+  function resume(card) {
+    const job = card && _jobs.get(card.sourceId);
+    if (!job || !job.cancelled) return;
+    _jobs.delete(card.sourceId);
+    _enqueue(_newJob(card));
+    _emit(true);
+  }
+
   function shutdown() {
     _stopped = true;
     if (_emitTimer) { clearTimeout(_emitTimer); _emitTimer = null; }
@@ -298,7 +321,7 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, statMoun
     };
   }
 
-  return { sync, revalidate, get, verify, shutdown, getDiagnostics };
+  return { sync, revalidate, get, verify, quiesce, resume, shutdown, getDiagnostics };
 }
 
 module.exports = { createCardAssessor, DEFAULT_CONCURRENCY };
