@@ -773,8 +773,15 @@ function applyBatch(batchId, copiedFiles, context, emitFn) {
   // manifest does, closing the race where a crash mid-batch could leave completed work
   // invisible to both resume and the durable-counts system (no manifest → not found by
   // listActiveBatchIds → never revisited).
+  //
+  // The manifest write itself STARTS NOW, not when this job reaches the front of the queue: the queue
+  // is shared, so behind an earlier batch's file jobs a second batch's manifest would otherwise wait
+  // for all of them — and a crash in that window (a second import committed while the first one's
+  // metadata is still being written) left the second batch with no durable record, never resumed.
+  // The ordering guarantee above is unchanged: this job still awaits the manifest before anything else.
+  const manifestWritten = _writeBatchManifest(batchId, resolved.map((r, i) => ({ file: copiedFiles[i], ...r })), context);
   _enqueue(async () => {
-    await _writeBatchManifest(batchId, resolved.map((r, i) => ({ file: copiedFiles[i], ...r })), context);
+    await manifestWritten;
 
     let preflightErr = null;
     try {
