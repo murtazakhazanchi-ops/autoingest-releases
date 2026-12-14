@@ -86,7 +86,7 @@ function createHelpers({ projectRoot, packaged = false }) {
   async function backToOverview(page) {
     if (await page.evaluate(() => document.querySelector('.popup').dataset.view === 'compact')) return;
     await page.click('#back-btn');
-    await page.waitForFunction(() => document.querySelector('.popup').dataset.view === 'compact', null, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelector('.popup').dataset.view === 'compact', null, { timeout: 10000, polling: 100 });
   }
 
   /** Types into the photographer search and chooses the EXACT existing name from the suggestions. */

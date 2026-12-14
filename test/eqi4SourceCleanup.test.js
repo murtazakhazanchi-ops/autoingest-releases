@@ -325,7 +325,7 @@ function service(env, state = {}, extra = {}) {
     const state = {};
     const svc = service(env, state);
     const rep = await svc.recover();
-    assert.deepEqual(rep[0].summary, { trashed: 1, notRemoved: 2, attention: 1, bytes: size });
+    assert.deepEqual(rep[0].summary, { trashed: 1, deleted: 0, notRemoved: 2, attention: 1, bytes: size });
     assert.equal(state.trashed || 0, 0, 'recovery never moved anything');
     assert.equal(fs.existsSync(ps[1]) && fs.existsSync(ps[3]), true);
     assert.equal(fs.readdirSync(path.join(env.userData, 'source-cleanup', 'journal')).filter(n => n.endsWith('.json')).length, 0, 'journal finished');

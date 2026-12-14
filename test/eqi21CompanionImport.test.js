@@ -131,7 +131,9 @@ const summaryOf = (params, { copied = null, errors = 0, batch = 'b' } = {}) => {
     assert.equal(commits.length, 0, 'nothing copied');
     blocked = [{ photographerFolderName: 'Ali Bhai', lockedBy: 'THIS-MAC', lockPath: '/Arc/.lock2' }];
     done = svc.run(plan());
-    await until(() => svc.view('src-1').decision);
+    const t0 = Date.now();
+    await until(() => svc.view('src-1').decision, 10000);   // parallel imports: re-checked ~5 s first (a releasing own lock)
+    assert.ok(Date.now() - t0 >= 4000, 'this computer\'s own lock is re-checked before the operator is asked');
     assert.equal(svc.view('src-1').decision.sameDevice, true);
     blocked = [];
     svc.decide('src-1', 'clear');
@@ -142,6 +144,20 @@ const summaryOf = (params, { copied = null, errors = 0, batch = 'b' } = {}) => {
     commits[1].resolve({ copied: 0, skipped: 0, errors: 0, copiedFiles: [], skippedFiles: [], metadataBatchId: null });
     const r = await done;
     assert.equal(r.state, 'partial');
+  });
+
+  await t('this computer\'s own lock released moments later (a queued card behind the same folder) → no decision, the import proceeds', async () => {
+    let blocked = [{ photographerFolderName: 'Ali Bhai', lockedBy: 'THIS-MAC', lockPath: '/Arc/.lock3' }];
+    setTimeout(() => { blocked = []; }, 700);
+    const { svc, calls, commits } = rig({ checkLocks: async () => ({ blocked, currentDeviceName: 'THIS-MAC' }) });
+    const done = svc.run(plan());
+    await until(() => commits.length === 1, 6000);
+    assert.equal(svc.view('src-1').decision, null, 'never asked');
+    assert.deepEqual(calls.cleared || [], [], 'nothing cleared');
+    commits[0].reject(new Error('stop'));
+    await until(() => commits.length === 2);
+    commits[1].resolve({ copied: 0, skipped: 0, errors: 0, copiedFiles: [], skippedFiles: [], metadataBatchId: null });
+    await done;
   });
 
   await t('partial failure: a failing event is isolated, the other stays valid; a removed card stops the rest', async () => {

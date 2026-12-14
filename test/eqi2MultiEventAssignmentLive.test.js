@@ -397,9 +397,16 @@ async function dview(app) {
       `two cameras: each camera's photographer must be chosen — never all as the card's first camera (${J(dv.cameras.map(c => c.label))})`);
     await withPopup(app, async (page) => {
       const id = await addRange(page); await setTimes(page, id, '09:00:00', '11:00:00'); await chooseEvent(page, id, E2);
-      const sels = page.locator('#dv-ph-body select');
+      // Each camera's photographer is the same type-ahead combobox as Event Dump: type, then choose the existing name.
+      const inputs = page.locator('#dv-ph-body input[role=combobox]');
       const labels = await page.$$eval('#dv-ph-body .dv-cam-name', els => els.map(e => e.textContent));
-      for (let i = 0; i < labels.length; i++) await sels.nth(i).selectOption(/Canon/.test(labels[i]) ? P1 : P2);
+      for (let i = 0; i < labels.length; i++) {
+        const name = /Canon/.test(labels[i]) ? P1 : P2;
+        await inputs.nth(i).fill(name.slice(0, 6));
+        const opt = page.locator('#dv-ph-body .combo-list:not([hidden]) .combo-item', { hasText: name }).first();
+        await opt.waitFor({ timeout: 5000 });
+        await opt.dispatchEvent('mousedown');
+      }
       await waitFor(async () => (await dview(app)).dv.review.blockers.length === 0, 5000);
       await shoot(page, shots, '8-per-camera'); shotsTaken.push('8-per-camera');
     });

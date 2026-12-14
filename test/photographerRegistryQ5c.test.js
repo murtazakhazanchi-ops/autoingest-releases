@@ -425,6 +425,19 @@ function assertClean(payload, fx, label) {
     // EQI-4 Safe Source Cleanup: review, run, history, progress.
     'sourceCleanupReview', 'sourceCleanupRun', 'sourceCleanupHistory', 'onSourceCleanupProgress'];
   // EQI-4 Safe Source Cleanup: the old permanent-delete source cleanup handler is replaced by a refusal.
+  // Parallel multi-card import: main.js lines that predate Q5b and were rewritten (job-scoped copy control,
+  // serialized import-index saves, Deep Verify only for the main window's own imports, the same-event
+  // status rule, the companion's metadata hooks).
+  const PARALLEL_MAIN_CHANGED = [
+    "-const { copyFiles, copyFileJobs, setPaused, getFileHash, abortCopy } = require('./fileManager');",
+    "-async function saveImportIndex() {",
+    "-  // Store for optional post-import checksum verification",
+    "-  lastImportedFiles = result.copiedFiles || [];",
+    "-      if (_accumulateFrom) lastImportedFiles = _accumulateFrom.concat(result.copiedFiles || []);",
+    "-      lastImportedSessionId = (typeof importSessionId === 'string' && importSessionId) ? importSessionId : null;",
+    "-          const changes = { status: 'complete', updatedAt: Date.now() };",
+    "-",   // diff realignment of one blank line around the rewritten Deep Verify block
+  ];
   const EQI4_MAIN_CHANGED = [
     "-ipcMain.handle('files:deleteFromSource', async (_event, files, sourceRoot) => {",
     "-  if (!Array.isArray(files) || !sourceRoot || typeof sourceRoot !== 'string') {",
@@ -539,7 +552,7 @@ function assertClean(payload, fx, label) {
       // EQI-1 (AI-FEAT-064 / AI-RM-016, owner-approved milestone, not Q5): the companion gets the
       // import-index / photographer-list dependencies, Dump import entries are marked, and Dump
       // imports get their own learning workflow label — exactly these lines change.
-      const allowedRemoved = f === 'main/main.js' ? ['-});', ...EQI1_MAIN_CHANGED, ...EQI31_MAIN_CHANGED, ...EQI4_MAIN_CHANGED] : EQI31_PRELOAD_CHANGED;
+      const allowedRemoved = f === 'main/main.js' ? ['-});', ...EQI1_MAIN_CHANGED, ...EQI31_MAIN_CHANGED, ...EQI4_MAIN_CHANGED, ...PARALLEL_MAIN_CHANGED] : EQI31_PRELOAD_CHANGED;
       assert.deepEqual(lines.filter(l => l.startsWith('-')).sort(), [...allowedRemoved].sort(), `${f}: nothing removed`);
     }
     const pre = execFileSync('git', ['diff', '-U0', base, '--', 'main/preload.js'], { cwd: ROOT, encoding: 'utf8' });
@@ -621,6 +634,12 @@ function assertClean(payload, fx, label) {
       // safe eject, volume identity at detection, assessment quiesce/resume, per-card attachment identity, tests.
       'services/sourceIoRegistry.js', 'services/volumeEjectService.js', 'main/driveDetector.js', 'services/cardAssessmentService.js',
       'services/sourceMonitorService.js', 'test/companionStabilization.test.js', 'test/companionMultiCardLive.test.js', 'test/metadataManifestOrdering.test.js',
+      // Parallel multi-card import + companion refinement: job-scoped copy controls and process-wide destination
+      // claims (fileManager), same-event transaction coordination, serialized Local First manifest writes, the
+      // shared photographer combobox, Delete Permanently, and tests.
+      'services/eventTxCoordinator.js', 'services/localSyncManifest.js', 'renderer/companion/photographerCombo.js',
+      'services/photographerSequenceService.js',   // its Local First manifest rewrite now runs inside the per-event chain
+      'test/parallelImportEngine.test.js', 'test/permanentDeleteCleanup.test.js', 'test/companionParallelLive.test.js', 'test/exifPoolShutdownRead.test.js',
     ]);
     assert.deepEqual(changed.filter(f => !allowed.has(f) && !f.startsWith('.claude/')), []);
   });

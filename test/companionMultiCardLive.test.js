@@ -12,7 +12,7 @@
 //      completes against Card A's archive files; Card B inserted at the SAME mount point with the SAME label →
 //      a new card (new id, no inherited photographer), assessed and imported while A's metadata still runs
 //   C  Cards C and D mounted together → both listed; different photographers and events; C held in its source
-//      phase by another computer's archive lock → D queued; Eject refused for both (reading / queued); the UI
+//      phase by another computer's archive lock → D copies in the second slot meanwhile (parallel imports); Eject refused for both (reading / queued); the UI
 //      selection changes while D waits → D still imports to its own event as its own photographer; no
 //      cross-contamination; D ejected while C stays mounted
 //   E  Source Cleanup from the companion: per-file metadata wait reason, review counts, explicit confirmation,
@@ -117,7 +117,16 @@ async function shoot(page, dir, name) {
   const insert = (key, mnt, label) => { drives.set(key, [mnt, label]); setDrives(); };
   const remove = (key) => { drives.delete(key); setDrives(); };
 
-  const snap = async () => (await diag(app)).snapshot;
+  // Playwright's evaluate can lose its result promise to GC under load ("Resulting promise was garbage
+  // collected") — a harness transport fault, not an app result: retry that one error only.
+  const snap = async () => {
+    for (let i = 0; ; i++) {
+      try { return (await diag(app)).snapshot; } catch (e) {
+        if (i >= 4 || !/garbage collected/.test(String(e && e.message))) throw e;
+        await sleep(200);
+      }
+    }
+  };
   const srcBy = async (pred) => ((await snap()).sources || []).find(pred) || null;
   const srcId = async (sourceId) => srcBy(s => s.sourceId === sourceId);
   const assessedCount = async () => ((await snap()).sources || []).filter(s => s.assessment && s.assessment.state === 'complete').length;
@@ -197,7 +206,7 @@ async function shoot(page, dir, name) {
         eject: document.getElementById('xp-eject').disabled, chip: document.querySelector('.card-chip')?.textContent, bg: document.getElementById('bg-text').textContent, bgHidden: document.getElementById('bg').hidden,
         released: !!document.querySelector('#xp-ip .ip-released') }));
       check(!ui.change && !ui.create && !ui.eject, `Change Event, Create New Event and Eject Card are enabled while metadata runs (${J(ui)})`);
-      check(!ui.bgHidden && /Writing metadata in the background/.test(ui.bg) && ui.released, `compact background metadata indicator and "card released" note (${ui.bg})`);
+      check(!ui.bgHidden && /^Metadata: (Writing|Finishing|\d+ batch)/.test(ui.bg) && ui.released, `compact metadata status bar and "card released" note (${ui.bg})`);
       await shoot(page, shots, '1-expanded-card-released-metadata-background');
       const ch = await chooseEvent(page, E2);
       check(ch && ch.state === 'completed', `Change Event to another event while metadata runs (${J(ch)})`);
@@ -354,18 +363,20 @@ async function shoot(page, dir, name) {
       await select(page, idD); await chooseEvent(page, E2); await pickPhotographer(page, P1);
       await page.waitForFunction(() => !document.getElementById('xp-import').disabled, null, { timeout: 15000 });
       const label = await page.textContent('#xp-import');
-      check(/^Queue /.test(label), `while Card C is in its source phase, Card D's action says Queue (${label})`);
+      // parallel imports: C waiting for another computer's lock holds ONE copy slot; D (another destination) starts at once
+      check(!/^Queue /.test(label), `while Card C waits in its source phase, Card D can start in the second slot (${label})`);
       await page.click('#xp-import');
     });
-    const qD = await waitFor(async () => { const o = await opOf(idD); return o && o.stage === 'queued' ? o : null; }, 15000);
-    check(!!qD && qD.queuePosition === 1, `Card D is queued behind Card C (${J(qD && { stage: qD.stage, pos: qD.queuePosition })})`);
-    // the UI selection changes while D waits
-    await withPopup(app, async (page) => { await select(page, idD); await chooseEvent(page, E1); await page.evaluate((id) => window.companion.setDumpOptions(id, { photographer: 'Testhusain Bhai' }), idD); });
+    const runD = await waitFor(async () => { const o = await opOf(idD); return o && (o.stage === 'copying' || o.sourceReleased) ? o : null; }, 30000, 100);
+    check(!!runD && runD.stage !== 'queued', `Card D copies while Card C waits for the lock (${J(runD && { stage: runD.stage })})`);
     const ejC = await withPopup(app, (page) => page.evaluate((id) => window.companion.ejectCard(id), idC));
-    const ejD = await withPopup(app, (page) => page.evaluate((id) => window.companion.ejectCard(id), idD));
     check(ejC && !ejC.ok && ejC.message === 'Cannot Eject — Import Still Reading Card' && isMounted(volC), `Eject refused while Card C's import still needs the card: ${ejC && ejC.message}`);
-    check(ejD && !ejD.ok && /queued/.test(ejD.message) && isMounted(volD), `Eject refused for queued Card D: ${ejD && ejD.message}`);
-    await withPopup(app, async (page) => { await backToOverview(page); await shoot(page, shots, '5-compact-multi-card-queued'); });
+    const dDoneFirst = await waitFor(async () => { const o = await opOf(idD); return o && o.sourceReleased ? o : null; }, 120000, 200);
+    const cStill = await opOf(idC);
+    check(!!dDoneFirst && cStill && !cStill.sourceReleased, `Card D finished its copy while Card C still waited (C stage ${cStill && cStill.stage})`);
+    // the UI selection changes after D's job started: the running job must not follow
+    await withPopup(app, async (page) => { await select(page, idD); await chooseEvent(page, E1); await page.evaluate((id) => window.companion.setDumpOptions(id, { photographer: 'Testhusain Bhai' }), idD); });
+    await withPopup(app, async (page) => { await backToOverview(page); await shoot(page, shots, '5-compact-multi-card-parallel'); });
     await fsp.rm(lockPath);
     await withPopup(app, async (page) => { await select(page, idC); await page.click('#xp-ip .ip-decision button:has-text("Check Again")'); });
     const doneC = await waitFor(async () => { const o = await opOf(idC); return o && o.state !== 'pending' ? o : null; }, 120000, 500);
@@ -374,10 +385,10 @@ async function shoot(page, dir, name) {
     const cIn = await listFiles(dumpOf(E1, P3));
     const dIn = await listFiles(dumpOf(E2, P1));
     check(cIn.filter(f => /^CCC_/.test(path.basename(f)) && /\.(JPG|CR3)$/.test(f)).length === 16 && !cIn.some(f => /DDD_/.test(f)), `Card C → ${E1}/Dump/${P3}: 16 files, none of D's`);
-    check(dIn.filter(f => /^DDD_/.test(path.basename(f)) && /\.(JPG|CR3)$/.test(f)).length === 10 && !dIn.some(f => /CCC_/.test(f)), `queued Card D kept its own plan: ${E2}/Dump/${P1}, 10 files (the selection changed while it waited)`);
+    check(dIn.filter(f => /^DDD_/.test(path.basename(f)) && /\.(JPG|CR3)$/.test(f)).length === 10 && !dIn.some(f => /CCC_/.test(f)), `Card D kept its own plan: ${E2}/Dump/${P1}, 10 files (the selection changed afterwards)`);
     check(!fs.existsSync(dumpOf(E1, 'Testhusain Bhai')) || !(await listFiles(dumpOf(E1, P3))).some(f => /DDD_/.test(f)), 'nothing of Card D followed the later UI selection');
     const artD = await artistOf(path.join(dumpOf(E2, P1), dIn.find(f => f.endsWith('.JPG'))));
-    check(artD === P1, `Card D metadata carries its queued photographer (${artD})`);
+    check(artD === P1, `Card D metadata carries its planned photographer (${artD})`);
     const ejD2 = await withPopup(app, (page) => page.evaluate((id) => window.companion.ejectCard(id), idD));
     check(ejD2 && ejD2.ok && !isMounted(volD) && isMounted(volC), `Card D ejected; Card C stays mounted (${J(ejD2)})`);
     images.splice(images.findIndex(([, m]) => m === volD), 1);

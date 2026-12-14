@@ -105,57 +105,142 @@ const summaryOf = (params, batch) => ({ copied: params.fileJobs.length, skipped:
     assert.deepEqual([(await a).state, (await b).state], ['completed', 'completed']);
   });
 
-  await t('two cards: the second is QUEUED (serial source transfers), its plan is an immutable snapshot, and it starts when the first card is released', async () => {
+  // Parallel imports (replaces the RC.13 serial-only rule): two cards copy AT ONCE; a third card — or a card
+  // writing the same event + photographer folder as a copying card — waits in the queue.
+  await t('two cards copy at the same time; a THIRD card is queued, its plan is an immutable snapshot, and it starts when a slot frees', async () => {
     const { svc, commits, io } = rig();
-    const pa = planFor('src-1', 'CARD_A', EA, 'Ali Bhai');
-    const pb = planFor('src-2', 'CARD_B', EB, 'Zainab Bai');
-    const a = svc.run(pa);
-    await until(() => commits.length === 1);
-    const b = svc.run(pb);
-    await until(() => svc.view('src-2') && svc.view('src-2').stage === 'queued');
-    assert.equal(svc.view('src-2').queuePosition, 1);
-    assert.deepEqual(io.activeFor('/Volumes/CARD_B'), ['queued'], 'a queued card may not be ejected');
-    assert.equal(svc.run(planFor('src-2', 'CARD_B', EA, 'X')).constructor, Promise);
-    assert.deepEqual(await svc.run(planFor('src-2', 'CARD_B', EA, 'X')), { state: 'refused', reason: 'busy' }, 'one job per card');
-    // The UI changes its selection while B waits: the queued job must not follow.
-    pb.batches[0].photographer = 'Someone Else'; pb.batches[0].eventPath = `${COLL}/${EA}`; pb.batches[0].eventId = EA;
-    await new Promise(r => setTimeout(r, 20));
-    assert.equal(commits.length, 1, 'never two source transfers at once');
-    commits[0].resolve(summaryOf(commits[0].params, 'bA'));
+    const a = svc.run(planFor('src-1', 'CARD_A', EA, 'Ali Bhai'));
+    const b = svc.run(planFor('src-2', 'CARD_B', EB, 'Zainab Bai'));
     await until(() => commits.length === 2);
-    assert.equal(commits[1].params.photographer, 'Zainab Bai', 'queued photographer unchanged');
-    assert.match(commits[1].params.eventJsonPath, /Majlis-Ziyafat$/, 'queued destination unchanged');
-    assert.ok(commits[1].params.fileJobs.every(j => j.src.startsWith('/Volumes/CARD_B/')), 'only Card B files');
+    assert.deepEqual(io.activeFor('/Volumes/CARD_A'), ['import']);
+    assert.deepEqual(io.activeFor('/Volumes/CARD_B'), ['import']);
+    assert.deepEqual(svc.runningSourceIds().sort(), ['src-1', 'src-2'], 'both cards are copying');
+    assert.equal(svc.wouldQueue(), true, 'both copy slots are taken');
+    const pc = planFor('src-3', 'CARD_C', EA, 'Husain Bhai');
+    const c = svc.run(pc);
+    await until(() => svc.view('src-3') && svc.view('src-3').stage === 'queued');
+    assert.equal(svc.view('src-3').queuePosition, 1);
+    assert.equal(svc.view('src-3').queueReason, 'two-copying');
+    assert.deepEqual(io.activeFor('/Volumes/CARD_C'), ['queued'], 'a queued card may not be ejected');
+    assert.deepEqual(await svc.run(planFor('src-3', 'CARD_C', EA, 'X')), { state: 'refused', reason: 'busy' }, 'one job per card');
+    // The UI changes its selection while C waits: the queued job must not follow.
+    pc.batches[0].photographer = 'Someone Else'; pc.batches[0].eventPath = `${COLL}/${EB}`; pc.batches[0].eventId = EB;
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(commits.length, 2, 'never more than two source transfers at once');
+    commits[0].resolve(summaryOf(commits[0].params, 'bA'));
+    await until(() => commits.length === 3);
+    assert.equal(commits[2].params.photographer, 'Husain Bhai', 'queued photographer unchanged');
+    assert.match(commits[2].params.eventJsonPath, /Waaz-Hall$/, 'queued destination unchanged');
+    assert.ok(commits[2].params.fileJobs.every(j => j.src.startsWith('/Volumes/CARD_C/')), 'only Card C files');
     commits[1].resolve(summaryOf(commits[1].params, 'bB'));
-    for (const [c, id] of [[commits[0], 'bA'], [commits[1], 'bB']]) c.hooks.onMetadata({ batchId: id, event: 'batch_complete', done: 2, failed: 0, total: 2 });
-    assert.deepEqual([(await a).state, (await b).state], ['completed', 'completed']);
+    commits[2].resolve(summaryOf(commits[2].params, 'bC'));
+    for (const [cm, id] of [[commits[0], 'bA'], [commits[1], 'bB'], [commits[2], 'bC']]) cm.hooks.onMetadata({ batchId: id, event: 'batch_complete', done: 2, failed: 0, total: 2 });
+    assert.deepEqual([(await a).state, (await b).state, (await c).state], ['completed', 'completed', 'completed']);
+  });
+
+  await t('a card writing the SAME event + photographer folder as an unfinished import (copying OR still writing metadata) waits; a different photographer in the same event copies at once', async () => {
+    const { svc, commits } = rig();
+    const a = svc.run(planFor('src-1', 'CARD_A', EA, 'Ali Bhai'));
+    await until(() => commits.length === 1);
+    const b = svc.run(planFor('src-2', 'CARD_B', EA, 'Ali Bhai'));
+    await until(() => svc.view('src-2') && svc.view('src-2').stage === 'queued');
+    assert.equal(svc.view('src-2').queueReason, 'same-destination');
+    const c = svc.run(planFor('src-3', 'CARD_C', EA, 'Zainab Bai'));
+    await until(() => commits.length === 2);
+    assert.equal(commits[1].params.photographer, 'Zainab Bai', 'same event, other photographer: copying in parallel');
+    commits[0].hooks.onMetadata({ batchId: 'bA', event: 'batch_start', total: 2 });
+    commits[0].resolve(summaryOf(commits[0].params, 'bA'));
+    await until(() => svc.view('src-1').stage === 'metadata');
+    await new Promise(r => setTimeout(r, 1200));   // > the queue poll: B is re-evaluated while A's metadata runs
+    assert.equal(commits.length, 2, 'A released its card but still writes metadata into that folder (a direct-NAS import holds its archive lock until then): B still waits');
+    assert.equal(svc.view('src-2').stage, 'queued');
+    assert.equal(svc.view('src-2').queueReason, 'same-destination');
+    commits[0].hooks.onMetadata({ batchId: 'bA', event: 'batch_complete', done: 2, failed: 0, total: 2 });
+    await until(() => commits.length === 3);
+    assert.equal(commits[2].params.photographer, 'Ali Bhai', 'B starts once A has finished');
+    commits[1].resolve(summaryOf(commits[1].params, 'bC'));
+    commits[2].resolve(summaryOf(commits[2].params, 'bB'));
+    for (const [cm, id] of [[commits[1], 'bC'], [commits[2], 'bB']]) cm.hooks.onMetadata({ batchId: id, event: 'batch_complete', done: 2, failed: 0, total: 2 });
+    assert.deepEqual([(await a).state, (await b).state, (await c).state], ['completed', 'completed', 'completed']);
   });
 
   await t('a queued card that is removed is cancelled (never imported from whatever is mounted next)', async () => {
     const { svc, commits, io } = rig();
     const a = svc.run(planFor('src-1', 'CARD_A', EA, 'Ali Bhai'));
-    await until(() => commits.length === 1);
-    const b = svc.run(planFor('src-2', 'CARD_B', EB, 'Zainab Bai'));
+    const a2 = svc.run(planFor('src-9', 'CARD_Z', EB, 'Zainab Bai'));
+    await until(() => commits.length === 2);
+    const b = svc.run(planFor('src-2', 'CARD_B', EB, 'Husain Bhai'));
     await until(() => svc.view('src-2') && svc.view('src-2').stage === 'queued');
     svc.forget('src-2');
     assert.deepEqual(await b, { state: 'refused', reason: 'source-detached' });
     assert.deepEqual(io.activeFor('/Volumes/CARD_B'), []);
     commits[0].resolve(summaryOf(commits[0].params, 'bA'));
+    commits[1].resolve(summaryOf(commits[1].params, 'bZ'));
     commits[0].hooks.onMetadata({ batchId: 'bA', event: 'batch_complete', done: 2, failed: 0, total: 2 });
+    commits[1].hooks.onMetadata({ batchId: 'bZ', event: 'batch_complete', done: 2, failed: 0, total: 2 });
+    await a; await a2;
+    assert.equal(commits.length, 2, 'Card B was never imported');
+  });
+
+  await t('per-card controls: pause / resume / cancel reach ONLY that card\'s copy control; a cancel ends as "cancelled", the other card completes', async () => {
+    const controls = [];
+    const { createCopyControl } = require('../main/fileManager');
+    const failed = [];
+    const { svc, commits } = rig({
+      createControl: () => { const c = createCopyControl(); controls.push(c); return c; },
+      updateEventJson: async (p, patch) => { if (patch.status !== 'in-progress') failed.push(patch.status); },
+      statusAfterFailure: (_p, since) => { assert.ok(since > 0, 'the failed event passes when it started'); return 'complete'; },
+    });
+    const a = svc.run(planFor('src-1', 'CARD_A', EA, 'Ali Bhai'));
+    const b = svc.run(planFor('src-2', 'CARD_B', EA, 'Zainab Bai'));
+    await until(() => commits.length === 2);
+    const ctlOf = (i) => commits[i].hooks.control;
+    assert.ok(ctlOf(0) && ctlOf(1) && ctlOf(0) !== ctlOf(1), 'each job copies with its own control');
+    assert.equal(ctlOf(0).maxConcurrency, 2, 'two cards copying share the destination (capped)');
+    const ia = commits[0].params.fileJobs[0].src.includes('CARD_A') ? 0 : 1, ib = 1 - ia;
+    await until(() => svc.view('src-1').stage === 'copying');
+    assert.deepEqual(svc.pause('src-1'), { ok: true });
+    assert.equal(ctlOf(ia).paused, true); assert.equal(ctlOf(ib).paused, false, 'B is not paused');
+    assert.equal(svc.view('src-1').paused, true);
+    assert.deepEqual(svc.resume('src-1'), { ok: true });
+    assert.equal(ctlOf(ia).paused, false);
+    assert.deepEqual(svc.cancel('src-2'), { ok: true });
+    assert.equal(ctlOf(ib).aborted, true); assert.equal(ctlOf(ia).aborted, false, 'A is not cancelled');
+    // the engine reports the stop of B's copy as an aborted transaction
+    commits[ib].reject(Object.assign(new Error('Import stopped: cancelled'), { code: 'ABORTED' }));
+    const rb = await b;
+    assert.equal(rb.state, 'cancelled');
+    assert.deepEqual(failed, ['complete'], 'the failed event\'s status comes from the coordinator (never a blind "created")');
+    assert.equal(ctlOf(ia).maxConcurrency, null, 'A alone again: the adaptive engine default');
+    commits[ia].resolve(summaryOf(commits[ia].params, 'bA'));
+    commits[ia].hooks.onMetadata({ batchId: 'bA', event: 'batch_complete', done: 2, failed: 0, total: 2 });
+    assert.equal((await a).state, 'completed');
+  });
+
+  await t('a failed or cancelled import into an event that ALREADY had completed imports leaves it complete (never "created")', async () => {
+    const updates = [];
+    const { svc, commits } = rig({
+      readEventJson: async (p) => ({ ...(eventJson[p.split('/').pop()] || {}), status: 'complete' }),
+      updateEventJson: async (p, patch) => { updates.push(patch.status); },
+      statusAfterFailure: () => 'created',
+    });
+    const a = svc.run(planFor('src-1', 'CARD_A', EA, 'Ali Bhai'));
+    await until(() => commits.length === 1);
+    commits[0].reject(Object.assign(new Error('Import stopped: cancelled'), { code: 'ABORTED' }));
     await a;
-    assert.equal(commits.length, 1, 'Card B was never imported');
+    assert.deepEqual(updates, ['in-progress', 'complete'], 'restored to the status it had before this import');
   });
 
   await t('a queued job whose card changed identity is refused before any copy (verifySource)', async () => {
     const { svc, commits } = rig({ verifySource: async (p) => (p.sourceId === 'src-2' ? 'source-changed' : null) });
     const a = svc.run(planFor('src-1', 'CARD_A', EA, 'Ali Bhai'));
     await until(() => commits.length === 1);
-    const b = svc.run(planFor('src-2', 'CARD_B', EB, 'Zainab Bai'));
+    const b = svc.run(planFor('src-2', 'CARD_B', EA, 'Ali Bhai'));   // same folder → queued behind A
     await until(() => svc.view('src-2') && svc.view('src-2').stage === 'queued');
     commits[0].resolve(summaryOf(commits[0].params, 'bA'));
+    commits[0].hooks.onMetadata({ batchId: 'bA', event: 'batch_complete', done: 2, failed: 0, total: 2 });   // A finished → B's turn
     assert.deepEqual(await b, { state: 'refused', reason: 'source-changed' });
     assert.equal(commits.length, 1);
-    commits[0].hooks.onMetadata({ batchId: 'bA', event: 'batch_complete', done: 2, failed: 0, total: 2 });
     await a;
   });
 

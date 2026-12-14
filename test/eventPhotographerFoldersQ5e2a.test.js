@@ -378,6 +378,12 @@ const add = (ev, additions, extra = {}) => {
       // safe eject, volume identity at detection, assessment quiesce/resume, per-card attachment identity, tests.
       'services/sourceIoRegistry.js', 'services/volumeEjectService.js', 'main/driveDetector.js', 'services/cardAssessmentService.js',
       'services/sourceMonitorService.js', 'test/companionStabilization.test.js', 'test/companionMultiCardLive.test.js', 'test/metadataManifestOrdering.test.js',
+      // Parallel multi-card import + companion refinement: job-scoped copy controls and process-wide destination
+      // claims (fileManager), same-event transaction coordination, serialized Local First manifest writes, the
+      // shared photographer combobox, Delete Permanently, and tests.
+      'services/eventTxCoordinator.js', 'services/localSyncManifest.js', 'renderer/companion/photographerCombo.js',
+      'services/photographerSequenceService.js',   // its Local First manifest rewrite now runs inside the per-event chain
+      'test/parallelImportEngine.test.js', 'test/permanentDeleteCleanup.test.js', 'test/companionParallelLive.test.js', 'test/exifPoolShutdownRead.test.js',
     ]);
     assert.deepEqual(changed.filter(f => !allowed.has(f)), []);
   });
