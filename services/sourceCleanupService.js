@@ -603,6 +603,14 @@ function createSourceCleanupService(deps) {
   async function _runTrash(rv, doc, evidence, cap, jlog, { count, keep, emit }) {
     const queue = rv.assets.slice();
     let lastFlush = Date.now(), sinceFlush = 0, disconnected = false;
+    // The FIRST move of a run goes alone: on a card whose Trash folder does not exist yet, macOS refuses simultaneous
+    // first moves ("the volume doesn't have one") while it creates .Trashes/<uid> (measured: FAT32, 1 in 6 runs).
+    let firstMove = null;
+    const gateFirst = async (fn) => {
+      if (firstMove) { await firstMove.catch(() => {}); return fn(); }
+      firstMove = fn();
+      return firstMove;
+    };
     const maybeFlush = async (force = false) => {
       if (force || sinceFlush >= TRASH_FLUSH_FILES || Date.now() - lastFlush >= TRASH_FLUSH_MS) { sinceFlush = 0; lastFlush = Date.now(); await jlog.flush(); }
     };
@@ -622,11 +630,11 @@ function createSourceCleanupService(deps) {
           jlog.append([_rec(m)]);
           let res;
           try {
-            res = await deps.trash.trashFile(m.path, cap, undefined, {
+            res = await gateFirst(() => deps.trash.trashFile(m.path, cap, undefined, {
               fingerprint: m.fp,
               // A same-name entry already in the Trash: its candidates are made durable before the move, to tell the new one apart.
               beforeTrash: async (cands) => { if (cands && cands.length) { m.trashBefore = cands; await jlog.append([_rec(m)], { sync: true }); } },
-            });
+            }));
           } catch (err) {
             // Never assumed: where the file is now decides (on the card → failed; elsewhere → unconfirmed).
             const r = await _locateTrashed(m, cap, m.fp, [0]);

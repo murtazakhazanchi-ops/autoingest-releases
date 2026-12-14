@@ -235,6 +235,26 @@ async function cardWith(env, n, prefix = 'IMG_') {
     assert.equal(rep[0].summary.unconfirmed, 0);
   });
 
+  await t('fresh card without a Trash folder: the first move goes alone, so parallel moves are never refused while macOS creates it', async () => {
+    const env = await setup();
+    await fsp.rm(env.trashDir, { recursive: true });
+    await cardWith(env, 9);
+    let creating = false;
+    const inner = macMove(env);
+    // the macOS behaviour (measured on FAT32): a move while the Trash folder is still being created is refused
+    const move = async (f) => {
+      if (!fs.existsSync(env.trashDir)) {
+        if (creating) throw new Error('the volume doesn\'t have one');
+        creating = true; await new Promise(r => setTimeout(r, 40)); await fsp.mkdir(env.trashDir, { recursive: true }); creating = false;
+      }
+      return inner(f);
+    };
+    const svc = service(env, { move });
+    const res = await svc.run((await svc.review(env.card)).reviewId);
+    assert.equal(res.summary.trashed, 9, JSON.stringify(res.summary));
+    assert.equal(res.summary.failed, 0);
+  });
+
   console.log('=== journal / interruption ===');
   await t('interrupted Move to Trash: recovery finds moved files by content, leaves the rest, never repeats a move', async () => {
     const env = await setup();
