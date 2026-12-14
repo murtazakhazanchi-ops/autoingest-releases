@@ -625,7 +625,8 @@ async function shoot(page, dir, name) {
     await closeMainWindow();
     const idP3 = (await assessedAny('CPL_P')).sourceId;
     const rowP = `.card-row[data-source-id="${idP3}"]`;
-    const exited = new Promise((res) => { app.process().once('exit', res); setTimeout(res, 120000); });
+    const proc = app.process();   // captured now: Playwright's handle is unusable once the app has exited
+    const exited = new Promise((res) => { proc.once('exit', res); setTimeout(res, 120000); });
     await withPopup(app, async (page) => {
       await backToOverview(page);
       await page.click(`${rowP} .cleanup-btn`);
@@ -633,8 +634,13 @@ async function shoot(page, dir, name) {
       await page.check(`${rowP} .scx input[type=radio][value=delete]`);
       await page.check(`${rowP} .scx-danger input[type=checkbox]`);
       await page.click(`${rowP} .scx .btn-danger`);
-    }).catch(() => { /* the app is killed mid-run by design */ });
+    }).catch((e) => { log('crash-delete popup step ended:', String(e && e.message).split('\n')[0]); });   // killed mid-run by design
     await exited;
+    if (proc.exitCode === null && proc.signalCode === null) {
+      log('the app did not end at the crash point — killing it so the next launch is not a second instance');
+      try { proc.kill('SIGKILL'); } catch { /* gone */ }
+      await sleep(1500);
+    }
     const cardP = path.join(vP, 'DCIM', '100CANON');
     const goneAfterCrash = 100 - fs.readdirSync(cardP).filter(f => /^PPP_/.test(f)).length;
     check(goneAfterCrash === 3, `killed after 3 permanent deletions (${goneAfterCrash} gone)`);
