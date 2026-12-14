@@ -180,14 +180,41 @@ async function readCaptureTime(file) {
 async function readCaptureTimes(files) {
   const list = (Array.isArray(files) ? files : []).filter(f => f && typeof f.path === 'string');
   const out = {};
+  const keyOf = (f) => `${f.path}|${f.size}|${f.modifiedAt ? new Date(f.modifiedAt).getTime() : ''}`;
+  const typeOf = (f) => (f.type === 'raw' || f.type === 'video' ? f.type : 'photo');
+  const store = (f, result) => {
+    if (_cache.size >= CACHE_MAX) _cache.delete(_cache.keys().next().value);
+    _cache.set(keyOf(f), result);
+    out[f.path] = result;
+  };
+  // 1. cached, and photos exifr can date in-process
+  const needEt = [];
   let next = 0;
   const worker = async () => {
     while (next < list.length) {
       const f = list[next++];
-      out[f.path] = await readCaptureTime(f);
+      const hit = _cache.get(keyOf(f));
+      if (hit) { out[f.path] = hit; continue; }
+      let view = null;
+      try { _deps(); view = typeOf(f) === 'photo' ? await _exifrView(f.path) : null; } catch { view = null; }
+      if (view) store(f, resolveFromTags(view, 'photo'));
+      else needEt.push(f);
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, list.length) }, worker));
+  // 2. everything else: batched ExifTool reads (ONE task per chunk, ~40 ms of per-task overhead saved per file);
+  //    a file a batch could not read is read on its own — never dated from anything but its capture metadata.
+  const BATCH = 100;
+  for (let c = 0; c < needEt.length; c += BATCH) {
+    const part = needEt.slice(c, c + BATCH);
+    let rows = null;
+    try { _deps(); rows = await _exifService.readGroupedTagsBatch(part.map(f => f.path), READ_TAGS); } catch { rows = null; }
+    for (const f of part) {
+      const grouped = rows ? rows.get(f.path) : null;
+      if (grouped) { store(f, resolveFromTags(viewFromGrouped(grouped), typeOf(f))); continue; }
+      out[f.path] = await readCaptureTime(f);
+    }
+  }
   return out;
 }
 

@@ -296,23 +296,26 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     a.shutdown();
   });
 
-  await t('assessor: multiple cards are assessed one at a time, each with its own result', async () => {
+  await t('assessor: at most two cards are assessed at a time (RC.14 hotfix), each with its own result', async () => {
     const other = FILES.slice(0, 5).map(f => ({ ...f, path: f.path.replace('/V/', '/W/') }));
-    const tags = { ...TAGS, ...Object.fromEntries(other.map(f => [f.path, { DateTimeOriginal: exif('2026:10:30 09:00:00') }])) };
+    const third = FILES.slice(0, 3).map(f => ({ ...f, path: f.path.replace('/V/', '/X/') }));
+    const tags = { ...TAGS, ...Object.fromEntries(other.map(f => [f.path, { DateTimeOriginal: exif('2026:10:30 09:00:00') }])),
+      ...Object.fromEntries(third.map(f => [f.path, { DateTimeOriginal: exif('2026:10:29 09:00:00') }])) };
     let running = 0, maxRunning = 0;
     const a = createCardAssessor({
-      listMedia: async (mp) => { running++; maxRunning = Math.max(maxRunning, running); await sleep(5); return mp === '/V' ? FILES : other; },
+      listMedia: async (mp) => { running++; maxRunning = Math.max(maxRunning, running); await sleep(30); running--; return mp === '/V' ? FILES : mp === '/W' ? other : third; },
       readTags: async (p) => tags[p],
       statMount: async () => ({ dev: 1, ino: 1 }),
       onChange: () => {},
     });
     const origGet = a.get;
-    a.sync([cardA, { sourceId: 'src-3', mountpoint: '/W', label: 'EOS_DIGITAL' }]);
-    await waitFor(() => origGet('src-1')?.state === 'complete' && origGet('src-3')?.state === 'complete');
+    a.sync([cardA, { sourceId: 'src-3', mountpoint: '/W', label: 'EOS_DIGITAL' }, { sourceId: 'src-4', mountpoint: '/X', label: 'EOS_DIGITAL' }]);
+    await waitFor(() => ['src-1', 'src-3', 'src-4'].every(id => origGet(id)?.state === 'complete'));
     assert.equal(summarize(origGet('src-3').records, { today: TODAY, selection: { date: '2026-10-30' } }).counts.selected, 5);
+    assert.equal(summarize(origGet('src-4').records, { today: TODAY, selection: { date: '2026-10-29' } }).counts.selected, 3);
     assert.equal(summarize(origGet('src-1').records, { today: TODAY }).counts.selected, 12);
     a.shutdown();
-    assert.ok(maxRunning >= 1);
+    assert.equal(maxRunning, 2, 'two cards at a time, never three');
   });
 
   await t('assessor: pauses while an import runs, then resumes', async () => {

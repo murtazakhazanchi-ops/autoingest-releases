@@ -1424,7 +1424,14 @@ async function _commitImportTransactionCore(event, {
       if (nasRoot) {
         const scopes = _extractPhotographerLockScopes(fileJobs, nasRoot);
         const jobId  = `direct-${Date.now().toString(36)}`;
+        const carriesSidecars = _importLocks.carriesSidecars(fileJobs);
+        const holder = { signal: heartbeatAbortSignal, abort: _abortThisCopy };
         for (const scope of scopes) {
+          // RC.14 hotfix: this computer's own lock that is held ONLY for an earlier import's background metadata
+          // (its copy and commit are done) is joined, not met as "busy" — metadata never blocks the next card.
+          // A job carrying .xmp sidecars never joins: metadata creates sidecars in that folder meanwhile.
+          const joined = carriesSidecars ? null : _importLocks.join(archiveLockService.getLockPath(nasRoot, scope), holder);
+          if (joined) { _directNasLocks.push(joined); continue; }
           const lockResult = await archiveLockService.acquireLock(nasRoot, {
             ...scope, jobId, batchId: null,
           });
@@ -1432,25 +1439,7 @@ async function _commitImportTransactionCore(event, {
             _releaseDirectNasLocks(_directNasLocks); // release any already-acquired locks
             throw new Error(`Archive folder is busy — locked by ${lockResult.lockedBy}. Please retry.`);
           }
-          const expectedOwner  = { jobId: lockResult.lockData.jobId, deviceName: lockResult.lockData.deviceName };
-          const heartbeatTimer = setInterval(() => {
-            archiveLockService.renewLock(lockResult.lockPath, expectedOwner).then(r => {
-              if (!r.renewed) {
-                // Lock gone, stolen, or ownership mismatch — stop the copy.
-                heartbeatAbortSignal.aborted = true;
-                heartbeatAbortSignal.reason  = r.reason;
-                clearInterval(heartbeatTimer);
-                _abortThisCopy('lock-lost'); // signals copyFileJobs to skip remaining files
-              }
-            }).catch(err => {
-              console.error('[import:commitTransaction] Lock heartbeat I/O error:', err.message);
-              heartbeatAbortSignal.aborted = true;
-              heartbeatAbortSignal.reason  = 'heartbeat-io-error';
-              clearInterval(heartbeatTimer);
-              _abortThisCopy('lock-lost');
-            });
-          }, archiveLockService.LOCK_HEARTBEAT_INTERVAL_MS);
-          _directNasLocks.push({ lockPath: lockResult.lockPath, heartbeatTimer });
+          _directNasLocks.push(_importLocks.create(lockResult, holder));
         }
       }
     }
@@ -1695,6 +1684,10 @@ async function _commitImportTransactionCore(event, {
     if (!_willWriteNasMetadata) {
       // Metadata won't write to archive paths — safe to release locks now.
       _releaseDirectNasLocks(_directNasLocks);
+    } else {
+      // Copy, verification and commit are done: from here the lock covers only this import's metadata writes,
+      // so another import from this computer into the same folder may join it (services/importLockLeases.js).
+      _importLocks.copyDone(_directNasLocks);
     }
 
     if (settings.getAutoMetadataEnabled() && result.copiedFiles?.length > 0) {
@@ -3781,6 +3774,13 @@ async function _appendSyncJob({ localEventPath, job } = {}) {
 // Must match config/app.config.js VIDEO_EXTENSIONS exactly.
 const _DIRECT_ARCHIVE_VIDEO_EXTS = new Set(['.mp4', '.mov']);
 
+// RC.14 hotfix: this computer's direct-archive import locks are shared between its own imports once they cover
+// only background metadata (services/importLockLeases.js) — metadata never blocks the next card.
+const _importLocks = require('../services/importLockLeases').createImportLockLeases({
+  lockService: archiveLockService,
+  warn: (m) => console.warn(m),
+});
+
 /**
  * Release all held direct-nas import locks and clear their heartbeat timers.
  * Idempotent — empties the array after the first call, so duplicate calls are safe.
@@ -3789,6 +3789,7 @@ const _DIRECT_ARCHIVE_VIDEO_EXTS = new Set(['.mp4', '.mov']);
  */
 function _releaseDirectNasLocks(locks) {
   for (const held of locks) {
+    if (held.lease) { _importLocks.release(held); continue; }
     clearInterval(held.heartbeatTimer);
     archiveLockService.releaseLock(held.lockPath).catch(err =>
       console.warn('[import:commitTransaction] Lock release error:', err.message)
@@ -4030,14 +4031,19 @@ const sourceCleanup = require('../services/sourceCleanupService').createSourceCl
     sha256: (p) => _sha256File(p),
     imageHash: (p) => require('../services/captureDateReader').readImageDataHash(p),
     fingerprint: (p) => sourceCleanupEvidence.fingerprint(p),
-    pendingWrite: (dest) => exifService.isDestinationPending(dest),
+    // RC.14 hotfix: destination metadata never holds back verification or Move to Trash (the archive copy is
+    // hashed as a stable read). Delete Permanently keeps an asset whose copy still has metadata pending — that
+    // copy's durability cannot be established until ExifTool is done with it (services/sourceCleanupService.js).
+    pending: (dest) => exifService.isDestinationPending(dest),
+    // Delete Permanently: the verified archive copy is flushed to stable storage before its source is deleted.
+    syncFile: (p) => _syncFileReadOnly(p),
   },
   roots: () => ({ nasRoot: settings.getNasRoot(), mainArchiveRoot: settings.getMainArchiveRoot(), stagingRoot: settings.getLocalStagingRoot() }),
   resolveArchiveEvent: (localEventPath, nasRoot) => archiveSyncService.resolveArchiveEventPath(localEventPath, nasRoot),
   readManifest: (localEventPath) => localSyncManifest.readManifest(localEventPath),
   relKey: (eventPath, file) => require('../services/eventMetadataIntent').fileRelKey(eventPath, file),
   // Only work that still needs THIS source refuses cleanup. Metadata written to the archive copies is
-  // not source I/O: a file whose copy still has metadata pending is excluded per file (io.pendingWrite).
+  // not source I/O and does not exclude a file (only a write in flight on that copy is waited out).
   busyReason: (root) => {
     const kinds = sourceIo.activeFor(root);
     if (kinds.includes('import')) return 'An import is still reading this source — clean up when it has finished copying.';
@@ -4053,6 +4059,12 @@ const sourceCleanup = require('../services/sourceCleanupService').createSourceCl
     crashAfterDelete: (n) => { if (n >= Number(process.env.AI_EQI4_TEST_CRASH_AFTER)) process.kill(process.pid, 'SIGKILL'); },
   } : null,
 });
+
+/** fsync through a read-only descriptor (on macOS Node's fsync is F_FULLFSYNC). Never opens a file for writing. */
+async function _syncFileReadOnly(p) {
+  const fh = await fsp.open(p, 'r');
+  try { await fh.sync(); } finally { await fh.close(); }
+}
 
 function _sha256File(p) {
   return new Promise((resolve, reject) => {
@@ -4437,12 +4449,15 @@ async function _checkDirectArchiveLocks({ fileJobs } = {}) {
   if (!nasRoot) return { ok: true, blocked: [], currentDeviceName };
 
   const scopes  = _extractPhotographerLockScopes(fileJobs || [], nasRoot);
+  const carriesSidecars = _importLocks.carriesSidecars(fileJobs);
   const blocked = [];
   for (const scope of scopes) {
     try {
       const r = await archiveLockService.checkLock(nasRoot, scope);
       if (r.blocked) {
         const lockPath = archiveLockService.getLockPath(nasRoot, scope);
+        // this computer's lock held only for an earlier import's background metadata: the import will join it
+        if (!carriesSidecars && _importLocks.isJoinable(lockPath)) continue;
         blocked.push({ ...scope, lockedBy: r.lockedBy, expiresAt: r.expiresAt, lockPath });
       }
     } catch (err) {
@@ -4459,6 +4474,8 @@ async function _clearSelfStaleLock({ lockPath, force = false } = {}) {
   if (!lockPath || typeof lockPath !== 'string') return { ok: false, reason: 'invalid-path' };
   // EQI-3.1: a lock this process holds for Sort Dump (a move, or its background metadata) is live, never stale.
   if ([..._dumpSortHolds.values()].some(h => path.resolve(h.lockPath) === path.resolve(lockPath))) return { ok: false, reason: 'in use by Sort Dump on this computer' };
+  // RC.14 hotfix: a lock this process holds for an import (its copy or its background metadata) is live, never stale.
+  if (_importLocks.isHeld(lockPath)) return { ok: false, reason: 'may-still-active' };
   const nas  = settings.getNasRoot();
   const main = settings.getMainArchiveRoot();
   const configuredRoots = [nas, main].filter(Boolean);

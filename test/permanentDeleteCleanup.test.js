@@ -60,7 +60,7 @@ async function importFiles(env, srcs) {
 function service(env, state = {}, extra = {}) {
   return createSourceCleanupService({
     userData: env.userData, evidence, eligibility, trash: simTrash(state),
-    io: { realpath: (p) => fsp.realpath(p), stat: (p) => fsp.stat(p), sha256: (p) => sha(p).then(async (h) => { if (state.afterHash) await state.afterHash(p); return h; }), fingerprint: evidence.fingerprint, imageHash: async () => null, pendingWrite: (d) => !!(state.pending && state.pending.has(d)) },
+    io: { realpath: (p) => fsp.realpath(p), stat: (p) => fsp.stat(p), sha256: (p) => sha(p).then(async (h) => { if (state.afterHash) await state.afterHash(p); return h; }), fingerprint: evidence.fingerprint, imageHash: async () => null, writing: (d) => !!(state.writing && state.writing(d)), pending: (d) => !!(state.pending && state.pending(d)), writeWaitMs: 200, sleep: (ms) => new Promise(r => setTimeout(r, Math.min(ms, 20))), syncFile: async (p) => { (state.synced = state.synced || []).push(p); if (state.syncHook) await state.syncHook(p); if (state.syncFail && state.syncFail.test(p)) throw Object.assign(new Error('EIO'), { code: 'EIO' }); } },
     roots: () => ({ nasRoot: env.archive, mainArchiveRoot: env.archive, stagingRoot: env.staging }),
     resolveArchiveEvent: async () => ({ ok: false }),
     readManifest: async () => null,
@@ -174,18 +174,110 @@ const journals = async (env) => {
     assert.match(r.files.find(f => f.rel.endsWith('IMG_0001.CR3')).error, /regular file/);
   });
 
-  await t('metadata still pending for an archive copy, or the archive copy gone → that file is excluded and kept', async () => {
+  await t('RC.14 hotfix: pending destination metadata never holds back review or Move to Trash (a copy being written is not waited on)', async () => {
+    const env = await setup();
+    const srcs = await cardOf(env, 3);
+    await importFiles(env, srcs);
+    const writingCalls = [];
+    const state = { pending: () => true, writing: (d) => { writingCalls.push(d); return true; } };
+    const svc = service(env, state);
+    const t0 = Date.now();
+    const rv = await svc.review(env.card, { separateMethods: true });
+    assert.equal(rv.counts.eligibleFiles, 6, 'every file verified although all metadata is pending and "being written"');
+    const r = await svc.run(rv.reviewId, { method: 'trash' });
+    assert.equal(r.summary.trashed, 6);
+    assert.equal(writingCalls.length, 0, 'verification never even asks whether a copy is being written');
+    assert.ok(Date.now() - t0 < 5000, 'nothing waited');
+  });
+
+  await t('RC.14 hotfix: Delete Permanently puts an asset whose archive copy still has metadata pending back in line, deletes it once that metadata is done, and KEEPS it (with the reason) if it is still pending at its last turn; a gone archive copy is kept', async () => {
+    const env = await setup();
+    const srcs = await cardOf(env, 4);
+    await importFiles(env, srcs);
+    // asset 1: metadata finishes after two looks; asset 2: pending throughout; asset 4: archive copy gone
+    let looks1 = 0;
+    const state = { pending: (d) => (d === destOf(env, srcs[0]) ? looks1++ < 2 : d === destOf(env, srcs[2])) };
+    const svc = service(env, state);
+    const rv = await svc.review(env.card, { separateMethods: true });
+    assert.equal(rv.counts.eligibleFiles, 8, 'the review is not affected by pending metadata');
+    await fsp.unlink(destOf(env, srcs[6]));
+    const r = await svc.run(rv.reviewId, { method: 'delete', confirmDelete: true });
+    assert.equal(r.summary.deleted, 4, 'assets 1 (after its metadata finished) and 3 deleted');
+    assert.ok(!fs.existsSync(srcs[0]) && !fs.existsSync(srcs[1]) && !fs.existsSync(srcs[4]) && !fs.existsSync(srcs[5]));
+    assert.ok(fs.existsSync(srcs[2]) && fs.existsSync(srcs[3]), 'the asset whose copy is still receiving metadata stays');
+    assert.ok(fs.existsSync(srcs[6]) && fs.existsSync(srcs[7]), 'the asset whose archive copy is gone stays');
+    const kept = r.files.find(f => f.rel.endsWith('IMG_0002.CR3'));
+    assert.match(kept.error, /still receiving metadata — Move to Trash now, or Delete Permanently once metadata has finished/);
+  });
+
+  await t('RC.14 hotfix: an archive copy replaced (e.g. by a metadata write) after it was verified is never relied on — that source is kept', async () => {
+    const env = await setup();
+    const srcs = await cardOf(env, 1);
+    await importFiles(env, srcs);
+    // AFTER the run re-verified the asset (while its RAW copy is being flushed), that copy is replaced — same bytes,
+    // new file, as a metadata rewrite would — before anything is unlinked
+    const dR = destOf(env, srcs[0]);
+    let replaced = false;
+    const syncHook = async (p) => { if (p === dR && !replaced) { replaced = true; const b = await fsp.readFile(dR); await fsp.unlink(dR); await fsp.writeFile(dR, b); } };
+    const svc = service(env, { syncHook });
+    const rv = await svc.review(env.card, { separateMethods: true });
+    const r = await svc.run(rv.reviewId, { method: 'delete', confirmDelete: true });
+    assert.ok(replaced);
+    assert.equal(r.summary.deleted, 0, 'the last check before the unlink sees a different copy than the one verified — nothing deleted');
+    assert.match(r.files.find(f => f.rel.endsWith('IMG_0001.CR3')).error, /archive copy changed since it was verified/);
+    assert.ok(srcs.every(p => fs.existsSync(p)));
+  });
+
+  await t('RC.14 hotfix: each verified archive copy is flushed to stable storage before its source is deleted; a copy that cannot be flushed keeps the whole asset', async () => {
     const env = await setup();
     const srcs = await cardOf(env, 2);
     await importFiles(env, srcs);
-    const state = { pending: new Set([destOf(env, srcs[0])]) };
+    const state = { syncFail: /IMG_0002\.JPG$/ };
     const svc = service(env, state);
     const rv = await svc.review(env.card, { separateMethods: true });
-    assert.equal(rv.counts.eligibleFiles, 2, 'asset 1 excluded while its metadata is pending');
-    await fsp.unlink(destOf(env, srcs[2]));
     const r = await svc.run(rv.reviewId, { method: 'delete', confirmDelete: true });
-    assert.equal(r.summary.deleted, 0, 'the remaining asset lost its archive copy → kept');
-    assert.ok(srcs.every(p => fs.existsSync(p)));
+    assert.equal(r.summary.deleted, 2, 'asset 0 deleted; asset 1 kept');
+    assert.ok(!fs.existsSync(srcs[0]) && !fs.existsSync(srcs[1]));
+    assert.ok(fs.existsSync(srcs[2]) && fs.existsSync(srcs[3]), 'both files of the asset whose copy could not be flushed stay');
+    for (const p of [srcs[0], srcs[1]]) assert.ok(state.synced.includes(destOf(env, p)), 'its archive copy was flushed first');
+    const kept = r.files.find(f => f.rel.endsWith("IMG_0002.JPG"));
+    assert.match(kept.error, /Could not confirm its archive copy is safely stored/);
+    const [j] = await journals(env);
+    const del = j.files.find(f => f.path === srcs[0]);
+    assert.equal(del.state, 'deleted');
+    assert.ok(del.evidence && /^[0-9a-f]{64}$/.test(del.evidence.hash) && del.evidence.verified === 'sha256' && del.evidence.destId, 'the verified content hash and archive-copy identity are journaled');
+  });
+
+  await t('RC.14 hotfix: Delete Permanently is not offered where the journal cannot be made durable; Trash still is', async () => {
+    const env = await setup();
+    const srcs = await cardOf(env, 1);
+    await importFiles(env, srcs);
+    // the journal directory cannot be created (a file sits where it should be)
+    await fsp.mkdir(path.join(env.userData, 'source-cleanup'), { recursive: true });
+    await fsp.writeFile(path.join(env.userData, 'source-cleanup', 'journal'), 'not a directory');
+    const svc = service(env);
+    const rv = await svc.review(env.card, { separateMethods: true });
+    assert.equal(rv.deleteCapability.ok, false);
+    assert.match(rv.deleteCapability.reason, /journal is written durably/);
+    const r = await svc.run(rv.reviewId, { method: 'delete', confirmDelete: true });
+    assert.equal(r.ok, false);
+    assert.ok(srcs.every(p => fs.existsSync(p)), 'nothing deleted');
+  });
+
+  await t('RC.14 hotfix: recovery never assumes — a file journaled as not yet started that is gone from the card needs attention', async () => {
+    const env = await setup();
+    const srcs = await cardOf(env, 2);
+    await importFiles(env, srcs);
+    const svc = service(env, {}, { testHooks: { crashAfterDelete: (n) => { if (n >= 1) throw new Error('simulated crash'); } } });
+    const rv = await svc.review(env.card, { separateMethods: true });
+    await assert.rejects(svc.run(rv.reviewId, { method: 'delete', confirmDelete: true }), /simulated crash/);
+    await fsp.unlink(srcs[3]);   // gone without any record (e.g. removed elsewhere while AutoIngest was down)
+    await service(env).recover();
+    const [j] = await journals(env);
+    const byPath = new Map(j.files.map(f => [f.path, f]));
+    assert.equal(byPath.get(srcs[0]).state, 'deleted');
+    assert.equal(byPath.get(srcs[2]).state, 'not-removed', 'present and never started → not removed');
+    assert.equal(byPath.get(srcs[3]).state, 'needs-attention', 'missing but never recorded as removed → attention, never "not removed"');
   });
 
   await t('Delete Permanently is refused on the startup disk and on an operating system where it is not validated; Trash is unaffected', async () => {

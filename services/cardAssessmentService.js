@@ -10,9 +10,11 @@
  *   - the mount's device identity is recorded at the start and re-checked, so a card
  *     swapped at the same mountpoint between two polls is assessed again, not reused.
  *
- * Bounded work: one card at a time (FIFO), `concurrency` metadata reads in flight (RAW
- * and video use the shared ExifTool pool, which keeps 4 processes; Q2 leaves headroom), and
- * reads pause while an import, sync, transfer or checksum is running. The main thread
+ * Bounded work: at most MAX_PARALLEL_JOBS cards at a time (FIFO), `concurrency` chunks in flight per card;
+ * with deps.readTagsBatch each chunk of READ_CHUNK files is ONE batched ExifTool task (the shared pool keeps
+ * 4 processes), so ExifTool's per-task overhead (~40 ms) is paid per chunk, not per photo. Reads pause while
+ * an import, sync, transfer or checksum is running. Counts by type are published as soon as the card is listed
+ * (before any date is read); dates are published only when every file's date is final. The main thread
  * only walks directories asynchronously and interprets small tag objects.
  *
  * Two phases per card (Q3):
@@ -33,6 +35,10 @@ const { fileIdentity, needsMakerNoteRead } = require('./cameraIdentityEvidence')
 const { assessCameras } = require('./cameraAssessmentModel');
 
 const DEFAULT_CONCURRENCY = 3;
+/** Cards assessed at the same time: a large card never holds back the discovery of the next one. */
+const MAX_PARALLEL_JOBS = 2;
+/** Files per batched read (deps.readTagsBatch): ONE ExifTool task each instead of one task per file. */
+const READ_CHUNK = 100;
 const PAUSE_POLL_MS = 500;
 const READ_RETRY_DELAYS_MS = [300, 1000];
 const PROGRESS_THROTTLE_MS = 250;
@@ -52,11 +58,11 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
  * @param {(msg: string) => void} [deps.log]
  * @param {number} [deps.concurrency]
  */
-function createCardAssessor({ listMedia, readTags, readIdentity = null, statMount, isPaused = () => false, onChange = () => {}, log = () => {}, concurrency = DEFAULT_CONCURRENCY }) {
+function createCardAssessor({ listMedia, readTags, readIdentity = null, readTagsBatch = null, readIdentityBatch = null, cache = null, volumeKey = null, statMount, isPaused = () => false, onChange = () => {}, log = () => {}, concurrency = DEFAULT_CONCURRENCY }) {
   /** @type {Map<string, object>} sourceId -> job */
   const _jobs = new Map();
   const _queue = [];
-  let _running = null;
+  const _running = new Set();   // jobs being assessed (≤ MAX_PARALLEL_JOBS)
   let _stopped = false;
   let _lastEmit = 0;
   let _emitTimer = null;
@@ -79,7 +85,7 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, statMoun
     return {
       sourceId: card.sourceId, mountpoint: card.mountpoint, label: card.label,
       identity: null, state: 'pending', done: 0, total: 0, records: null, error: null,
-      idDone: 0, idTotal: 0, cameras: null, datesReady: false,
+      idDone: 0, idTotal: 0, cameras: null, datesReady: false, typeCounts: null, cacheHits: 0, volume: null,
       cancelled: false, startedAt: null, finishedAt: null,
     };
   }
@@ -114,12 +120,42 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, statMoun
     }
   }
 
+  function _interpret(file, res) {
+    if (res === undefined) return { evidence: captureEvidence(null, file.type), id: null, makerNotesRead: true };
+    const meta = res && typeof res === 'object' && 'tags' in res && 'id' in res ? res : { tags: res, id: null, makerNotesRead: true };
+    return { evidence: captureEvidence(meta.tags, file.type), id: meta.id, makerNotesRead: meta.makerNotesRead !== false, meta };
+  }
+
   async function _readOne(job, file) {
     const res = await _withRetry(job, file, () => readTags(file.path, file.type));
     if (res === null) return null; // cancelled
-    if (res === undefined) return { evidence: captureEvidence(null, file.type), id: null, makerNotesRead: true };
-    const meta = res && typeof res === 'object' && 'tags' in res && 'id' in res ? res : { tags: res, id: null, makerNotesRead: true };
-    return { evidence: captureEvidence(meta.tags, file.type), id: meta.id, makerNotesRead: meta.makerNotesRead !== false };
+    return _interpret(file, res);
+  }
+
+  /**
+   * One chunk of files: cached reads first (same volume, same file — never another card's), then ONE batched
+   * read for the rest; any file the batch could not read is read on its own with the usual retries.
+   */
+  async function _readChunk(job, files) {
+    const out = new Array(files.length);
+    const miss = [];
+    for (let k = 0; k < files.length; k++) {
+      const hit = cache && job.volume ? await cache.get(job.volume, files[k]) : null;
+      if (hit) { out[k] = _interpret(files[k], hit); job.cacheHits++; } else miss.push(k);
+    }
+    if (!miss.length || job.cancelled) return out;
+    let batch = null;
+    if (readTagsBatch) {
+      try { batch = await readTagsBatch(miss.map(k => ({ path: files[k].path, type: files[k].type }))); } catch { batch = null; }
+    }
+    for (let m = 0; m < miss.length; m++) {
+      if (job.cancelled) return out;
+      const k = miss[m];
+      const b = batch && batch[m];
+      out[k] = b && b.ok ? _interpret(files[k], b.value) : await _readOne(job, files[k]);
+      if (out[k] && out[k].meta && cache && job.volume) await cache.set(job.volume, files[k], out[k].meta, out[k].evidence);
+    }
+    return out;
   }
 
   async function _waitWhilePaused(job) {
@@ -155,15 +191,33 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, statMoun
     const files = await listMedia(job.mountpoint);
     if (job.cancelled) return;
     job.total = files.length;
+    // Stage 1 (immediate): what is on the card, by type — before any capture date is read.
+    job.typeCounts = files.reduce((c, f) => { c[f.type] = (c[f.type] || 0) + 1; return c; }, {});
+    job.listedAt = Date.now();
     job.state = 'reading';
     _emit(true);
+    if (volumeKey && cache) { try { job.volume = await volumeKey(job.mountpoint); } catch { job.volume = null; } }
 
+    // Stage 2: capture dates, read in batches (ONE ExifTool task per chunk), progress after every chunk.
     const reads = new Array(files.length);
-    await _bounded(job, files.map((f, i) => i), async (i) => {
-      reads[i] = await _readOne(job, files[i]);
-      job.done++;
-      _emit();
-    });
+    if (readTagsBatch || cache) {
+      const chunks = [];
+      for (let i = 0; i < files.length; i += READ_CHUNK) chunks.push(i);
+      await _bounded(job, chunks, async (start) => {
+        const part = files.slice(start, start + READ_CHUNK);
+        const got = await _readChunk(job, part);
+        for (let k = 0; k < part.length; k++) reads[start + k] = got[k];
+        job.done += part.length;
+        _emit();
+      });
+    } else {
+      // no batch reader injected: one bounded read per file (`concurrency` in flight), as before
+      await _bounded(job, files.map((f, i) => i), async (i) => {
+        reads[i] = await _readOne(job, files[i]);
+        job.done++;
+        _emit();
+      });
+    }
     if (job.cancelled) return;
 
     // Q2 date classification and RAW/JPEG pairing (unchanged). Dates are final now, so they
@@ -187,11 +241,19 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, statMoun
       job.idTotal = followUp.length;
       job.state = 'identifying';
       _emit(true);
-      await _bounded(job, followUp, async (i) => {
-        const extra = await _withRetry(job, files[i], () => readIdentity(files[i].path));
-        if (extra) ids[i] = { ...ids[i], ...extra }; // a failed read keeps what exifr found; never invented
-        _identityReads++;
-        job.idDone++;
+      const idChunks = [];
+      for (let c = 0; c < followUp.length; c += READ_CHUNK) idChunks.push(followUp.slice(c, c + READ_CHUNK));
+      await _bounded(job, idChunks, async (part) => {
+        let batch = null;
+        if (readIdentityBatch) { try { batch = await readIdentityBatch(part.map(i => files[i].path)); } catch { batch = null; } }
+        for (let k = 0; k < part.length; k++) {
+          if (job.cancelled) return;
+          const i = part[k];
+          const extra = batch && batch[k] && batch[k].ok ? batch[k].value : await _withRetry(job, files[i], () => readIdentity(files[i].path));
+          if (extra) ids[i] = { ...ids[i], ...extra }; // a failed read keeps what exifr found; never invented
+          _identityReads++;
+          job.idDone++;
+        }
         _emit();
       });
       if (job.cancelled) return;
@@ -209,10 +271,12 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, statMoun
   }
 
   function _pump() {
-    if (_running || _stopped) return;
-    const job = _queue.shift();
-    if (!job) return;
-    _running = job;
+    if (_stopped) return;
+    while (_running.size < MAX_PARALLEL_JOBS && _queue.length) _start(_queue.shift());
+  }
+
+  function _start(job) {
+    _running.add(job);
     _run(job)
       .catch((err) => {
         if (job.cancelled) return;
@@ -221,7 +285,7 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, statMoun
         log(`[assessment] ${job.sourceId} error: ${err && err.message}`);
       })
       .finally(() => {
-        _running = null;
+        _running.delete(job);
         _emit(true);
         _pump();
       });
@@ -287,8 +351,8 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, statMoun
     if (!job || job.state === 'complete' || job.state === 'error') return { stopped: false, idle: true };
     _cancel(job, 'eject requested');
     const until = Date.now() + timeoutMs;
-    while (_running === job && Date.now() < until) await sleep(50);
-    return { stopped: true, idle: _running !== job };
+    while (_running.has(job) && Date.now() < until) await sleep(50);
+    return { stopped: true, idle: !_running.has(job) };
   }
 
   /** After a refused/failed eject: a card whose assessment was stopped is assessed afresh. */
@@ -312,10 +376,12 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, statMoun
     return {
       jobsStarted: _jobsStarted,
       identityReads: _identityReads,
-      running: _running ? _running.sourceId : null,
+      running: _running.size ? [..._running][0].sourceId : null,   // first running card (compatible shape)
+      runningAll: [..._running].map(j => j.sourceId),
       queued: _queue.map(j => j.sourceId),
       jobs: [..._jobs.values()].map(j => ({
-        sourceId: j.sourceId, state: j.state, done: j.done, total: j.total, idDone: j.idDone, idTotal: j.idTotal,
+        sourceId: j.sourceId, state: j.state, done: j.done, total: j.total, idDone: j.idDone, idTotal: j.idTotal, cacheHits: j.cacheHits,
+        listedMs: j.listedAt && j.startedAt ? j.listedAt - j.startedAt : null,
         durationMs: j.finishedAt && j.startedAt ? j.finishedAt - j.startedAt : null,
       })),
     };
@@ -324,4 +390,4 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, statMoun
   return { sync, revalidate, get, verify, quiesce, resume, shutdown, getDiagnostics };
 }
 
-module.exports = { createCardAssessor, DEFAULT_CONCURRENCY };
+module.exports = { createCardAssessor, DEFAULT_CONCURRENCY, MAX_PARALLEL_JOBS, READ_CHUNK };

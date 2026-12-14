@@ -961,8 +961,9 @@ function hasActiveBatch() {
 }
 
 /**
- * Companion workflow stabilization: true while metadata for this DESTINATION file is queued or being written
- * (Source Cleanup compares that copy only after the write has finished; nothing else waits on it).
+ * Companion workflow stabilization: true while metadata for this DESTINATION file is queued or being written.
+ * RC.14 hotfix: only Delete Permanently uses it (it keeps that source until the copy's metadata is done);
+ * verification and Move to Trash never wait on it.
  * @param {string} dest
  */
 function isDestinationPending(dest) {
@@ -1046,6 +1047,57 @@ function readGroupedTags(filePath, tagNames) {
   });
 }
 
+/** Most files one batched read asks ExifTool for (one task; bounded so one task never runs for long). */
+const READ_BATCH_MAX = 200;
+let _BatchReadTask = null;
+function _batchReadTask() {
+  if (_BatchReadTask) return _BatchReadTask;
+  const { ExifToolTask } = require('exiftool-vendored');
+  // ONE ExifTool task for many files: `-json` prints one object per file it could read. A file it could not
+  // read (missing, unreadable) is simply absent from the array — the caller reads that one on its own.
+  _BatchReadTask = class BatchReadTask extends ExifToolTask {
+    parse(data, err) {
+      let list;
+      try { list = JSON.parse(data); } catch (jsonError) { throw err || jsonError; }
+      if (!Array.isArray(list)) throw err || new Error('batch read: unexpected output');
+      return list;
+    }
+  };
+  return _BatchReadTask;
+}
+
+/**
+ * readGroupedTags for many files in ONE ExifTool task (same `-fast -G1 -a` read, same tags, same shared pool).
+ * Per-file reads cost ~40 ms of task overhead each; a card of 5,000 RAW files spent minutes on overhead alone.
+ * Read-only. Never throws for a single bad file: such a file maps to null and the caller reads it on its own.
+ * @param {string[]} filePaths  at most READ_BATCH_MAX
+ * @param {string[]} tagNames
+ * @returns {Promise<Map<string, Record<string, unknown>|null>>}  input path → grouped tags (or null)
+ */
+async function readGroupedTagsBatch(filePaths, tagNames) {
+  const list = (Array.isArray(filePaths) ? filePaths : []).filter(p => typeof p === 'string' && p);
+  if (list.length > READ_BATCH_MAX) throw new Error(`readGroupedTagsBatch: at most ${READ_BATCH_MAX} files per task`);
+  const out = new Map(list.map(p => [p, null]));
+  if (!list.length) return out;
+  const { Utf8FilenameCharsetArgs } = require('exiftool-vendored/dist/FilenameCharsetArgs');
+  const norm = (p) => path.resolve(_normalizeArchivePath(p));
+  const key = (p) => String(p).replace(/\\/g, '/');
+  const byKey = new Map(list.map(p => [key(norm(p)), p]));
+  const args = [...Utf8FilenameCharsetArgs, '-fast', '-G1', '-a', ...tagNames.map(t => `-${t}`), '-json', ...list.map(norm)];
+  const run = (et) => et.enqueueTask(() => new (_batchReadTask())(args, undefined));
+  const et = _getExifTool();
+  const rows = await run(et).catch((err) => {
+    if (!(err && err.message && err.message.includes('BatchCluster has ended'))) throw err;
+    if (_ExifTool === et) _resetExifTool();
+    return run(_getExifTool());
+  });
+  for (const row of rows) {
+    const orig = row && typeof row.SourceFile === 'string' ? byKey.get(key(row.SourceFile)) : null;
+    if (orig && out.get(orig) === null) out.set(orig, row);
+  }
+  return out;
+}
+
 /**
  * Resume-only entry point: writes a single previously-frozen expectation (from a
  * manifest recovered by metadataQueueRecovery.js) without re-resolving it. The
@@ -1091,7 +1143,7 @@ function classifyForVerification(destPath) {
 }
 
 module.exports = {
-  applyBatch, retryFailed, getBatchStatus, hasActiveBatch, isDestinationPending, queueSummary, shutdown, readFileTags, readGroupedTags, resumeFrozenFile,
+  applyBatch, retryFailed, getBatchStatus, hasActiveBatch, isDestinationPending, queueSummary, shutdown, readFileTags, readGroupedTags, readGroupedTagsBatch, READ_BATCH_MAX, resumeFrozenFile,
   classifyForVerification, compareReadback: _compareReadback, buildEvidence: _buildEvidence,
   RAW_EXTENSIONS, VIDEO_EXTENSIONS,
   // The sanctioned, explicit-approval-only Creator/Artist/By-line correction channel

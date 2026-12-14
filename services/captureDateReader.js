@@ -145,6 +145,67 @@ async function readCaptureMetadata(filePath, type) {
   return { tags: dateViewFromGrouped(grouped), id: identityFromGrouped(grouped), makerNotesRead: true };
 }
 
+/** Files per batched ExifTool read (one task). Small enough that progress stays live and one task stays short. */
+const BATCH_FILES = 100;
+
+/**
+ * readCaptureMetadata for many files: photos keep exifr's in-process fast path; every file that needs ExifTool
+ * (RAW, video, a photo exifr could not date) is read in batched ExifTool tasks — the same `-fast -G1 -a` tags
+ * through the same shared pool, ~1 ms per file instead of ~40 ms of per-task overhead. A file a batch could not
+ * read is read again on its own, so batching can only add speed, never lose evidence.
+ * @param {Array<{path: string, type: string}>} files
+ * @returns {Promise<Array<{ ok: true, value: object } | { ok: false, error: Error }>>} aligned with `files`
+ */
+async function readCaptureMetadataBatch(files) {
+  _deps();
+  const list = Array.isArray(files) ? files : [];
+  const out = new Array(list.length);
+  const needEt = [];
+  await Promise.all(list.map(async (f, i) => {
+    if (f.type !== 'photo') { needEt.push(i); return; }
+    const fast = await _exifrTags(f.path);
+    if (!fast) { needEt.push(i); return; }
+    const tags = {};
+    for (const k of ['DateTimeOriginal', 'CreateDate', 'OffsetTimeOriginal']) if (fast[k] !== undefined) tags[k] = fast[k];
+    out[i] = { ok: true, value: { tags, id: _identityFromExifr(fast), makerNotesRead: false } };
+  }));
+  needEt.sort((a, b) => a - b);
+  for (let c = 0; c < needEt.length; c += BATCH_FILES) {
+    const idx = needEt.slice(c, c + BATCH_FILES);
+    let rows = null;
+    try { rows = await _exifService.readGroupedTagsBatch(idx.map(i => list[i].path), [...DATE_TAGS, ...IDENTITY_TAGS]); }
+    catch { rows = null; }   // the whole task failed: every file is read on its own below
+    for (const i of idx) {
+      const grouped = rows ? rows.get(list[i].path) : null;
+      if (grouped) { out[i] = { ok: true, value: { tags: dateViewFromGrouped(grouped), id: identityFromGrouped(grouped), makerNotesRead: true } }; continue; }
+      try {
+        const g = await _exifService.readGroupedTags(list[i].path, [...DATE_TAGS, ...IDENTITY_TAGS]);
+        out[i] = { ok: true, value: { tags: dateViewFromGrouped(g), id: identityFromGrouped(g), makerNotesRead: true } };
+      } catch (error) { out[i] = { ok: false, error }; }
+    }
+  }
+  return out;
+}
+
+/** readIdentityTags for many files in batched ExifTool tasks; aligned results like readCaptureMetadataBatch. */
+async function readIdentityTagsBatch(paths) {
+  _deps();
+  const list = Array.isArray(paths) ? paths : [];
+  const out = new Array(list.length);
+  for (let c = 0; c < list.length; c += BATCH_FILES) {
+    const part = list.slice(c, c + BATCH_FILES);
+    let rows = null;
+    try { rows = await _exifService.readGroupedTagsBatch(part, IDENTITY_TAGS); } catch { rows = null; }
+    for (let k = 0; k < part.length; k++) {
+      const grouped = rows ? rows.get(part[k]) : null;
+      if (grouped) { out[c + k] = { ok: true, value: identityFromGrouped(grouped) }; continue; }
+      try { out[c + k] = { ok: true, value: identityFromGrouped(await _exifService.readGroupedTags(part[k], IDENTITY_TAGS)) }; }
+      catch (error) { out[c + k] = { ok: false, error }; }
+    }
+  }
+  return out;
+}
+
 /** Q3 follow-up for a photo read by exifr: its maker-note identity tags, via ExifTool. */
 async function readIdentityTags(filePath) {
   _deps();
@@ -169,6 +230,6 @@ async function readCaptureTags(filePath, type) {
 }
 
 module.exports = {
-  readCaptureMetadata, readIdentityTags, readImageDataHash, readCaptureTags, dateViewFromGrouped, identityFromGrouped,
+  readCaptureMetadata, readCaptureMetadataBatch, readIdentityTagsBatch, BATCH_FILES, readIdentityTags, readImageDataHash, readCaptureTags, dateViewFromGrouped, identityFromGrouped,
   DATE_TAGS, IDENTITY_TAGS, EXIFR_TIMEOUT_MS,
 };

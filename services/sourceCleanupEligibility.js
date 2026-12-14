@@ -11,6 +11,13 @@
  *   5. that copy exists and is a different physical file;
  *   6. its content matches the source now: identical bytes (SHA-256), or — when AutoIngest wrote metadata
  *      into the copy — identical image data (ExifTool ImageDataHash, metadata excluded).
+ * Pending destination metadata does NOT exclude a file (RC.14 hotfix): metadata is written to the archive copy,
+ * never to the card. A RAW's metadata goes to its .xmp sidecar (the RAW's bytes never change); a photo/video
+ * is rewritten by ExifTool as a temporary file renamed over the copy (the copy is replaced whole, never edited in
+ * place). So the copy is verified like any other and trusted only if its identity (inode, size, modification time)
+ * is the same before and after it was hashed (a stable read; a copy replaced mid-hash is hashed again).
+ * Only when the caller supplies io.writing is a write IN FLIGHT on that very copy waited out first (bounded);
+ * Source Cleanup does not (sourceCleanupService.js decides per method what pending metadata means).
  * Files are judged per ASSET (same folder + same base name: RAW + JPEG + XMP sidecar, or a video): an
  * asset is cleaned only when every one of its files on the source is eligible, so a RAW is never removed
  * while its JPEG or sidecar stays behind unverified.
@@ -22,6 +29,13 @@ const path = require('path');
 
 const SIDECAR_EXTS = new Set(['.xmp']);
 const CONCURRENCY = 3;
+/** Waiting for a metadata write in flight on the archive copy (one file: normally well under a second). */
+const WRITE_WAIT_MS = 30000;
+const WRITE_POLL_MS = 100;
+/** Hash attempts while the archive copy keeps changing under the read. */
+const STABLE_READ_ATTEMPTS = 3;
+const _sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const _same = (a, b) => !!a && !!b && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
 
 /** Asset key: folder + base name, case-insensitive. */
 function assetKey(p) {
@@ -42,7 +56,8 @@ function under(root, p) {
  * @param {Array<{ path: string, size?: number }>} args.files  every media/sidecar file now on the source
  * @param {Map<string, object>} args.evidence  sourceCleanupEvidence.forSource()
  * @param {object} args.io  { realpath, stat, sha256, imageHash, fingerprint, canonicalOf(entry) → { path } | { reason },
- *                            pendingWrite?(archivePath) → true while metadata for that copy is queued or being written }
+ *                            writing?(archivePath) → true while a metadata write is IN FLIGHT on that copy (not queued),
+ *                            sleep?(ms) }
  * @param {(p: {done:number,total:number}) => void} [args.onProgress]
  * @returns {Promise<{ files: object[], assets: object[], eligible: object[], excluded: object[], unimported: object[] }>}
  */
@@ -78,22 +93,40 @@ async function assess({ sourceRoot, files, evidence, io, onProgress }) {
     if (!dst.isFile()) { r.reason = 'Archive copy is not a file'; return r; }
     if (dst.dev === st.dev && dst.ino === st.ino) { r.reason = 'Source and archive copy are the same file'; return r; }
     if (under(realRoot, canon.path)) { r.reason = 'Archive copy is inside the source'; return r; }
-    // A copy whose metadata is still queued/being written is compared only after that write has finished.
-    if (io.pendingWrite && io.pendingWrite(canon.path)) { r.reason = 'Metadata is still being written to its archive copy — clean up when it has finished'; return r; }
+    // Queued destination metadata does not matter; a write IN FLIGHT on this very copy is waited out (bounded)
+    // only when the caller asks (io.writing).
+    if (io.writing && io.writing(canon.path)) {
+      const sleep = io.sleep || _sleep;
+      const until = Date.now() + (Number.isFinite(io.writeWaitMs) ? io.writeWaitMs : WRITE_WAIT_MS);
+      while (io.writing(canon.path) && Date.now() < until) await sleep(WRITE_POLL_MS);
+      if (io.writing(canon.path)) { r.reason = 'Its archive copy is being written right now — try again in a moment'; return r; }
+    }
     // Content: identical bytes, or — the copy's metadata was written by AutoIngest — identical image data.
-    try {
-      if (dst.size === st.size) {
-        const [a, b] = await Promise.all([io.sha256(real), io.sha256(canon.path)]);
-        if (a && a === b) { r.eligible = true; r.verified = 'sha256'; return r; }
+    // Stable read: the copy must be the same file (inode, size, modification time) before and after hashing.
+    const ext = path.extname(p).toLowerCase();
+    for (let attempt = 1; ; attempt++) {
+      let before, after, verdict = null;
+      try {
+        before = await io.stat(canon.path);
+        if (before.size === st.size) {
+          const [a, b] = await Promise.all([io.sha256(real), io.sha256(canon.path)]);
+          if (a && a === b) verdict = { verified: 'sha256', hash: a };
+        }
+        if (!verdict && !SIDECAR_EXTS.has(ext)) {
+          const [a, b] = await Promise.all([io.imageHash(real), io.imageHash(canon.path)]);
+          if (a && a === b) verdict = { verified: 'image-data', hash: a };
+        }
+        after = await io.stat(canon.path);
+      } catch { r.reason = 'Could not verify against the archive copy'; return r; }
+      if (_same(before, after)) {
+        if (!verdict) { r.reason = 'Archive copy differs from the source file'; return r; }
+        r.eligible = true; r.verified = verdict.verified; r.hash = verdict.hash;
+        r.destId = { ino: after.ino, size: after.size, mtimeMs: after.mtimeMs };
+        return r;
       }
-      const ext = path.extname(p).toLowerCase();
-      if (!SIDECAR_EXTS.has(ext)) {
-        const [a, b] = await Promise.all([io.imageHash(real), io.imageHash(canon.path)]);
-        if (a && a === b) { r.eligible = true; r.verified = 'image-data'; return r; }
-      }
-    } catch { r.reason = 'Could not verify against the archive copy'; return r; }
-    r.reason = 'Archive copy differs from the source file';
-    return r;
+      if (attempt >= STABLE_READ_ATTEMPTS) { r.reason = 'Its archive copy kept changing while it was verified — try again in a moment'; return r; }
+      await (io.sleep || _sleep)(WRITE_POLL_MS * attempt);
+    }
   };
   const worker = async () => {
     while (next < list.length) {
@@ -130,4 +163,4 @@ async function assess({ sourceRoot, files, evidence, io, onProgress }) {
   };
 }
 
-module.exports = { assess, assetKey, under };
+module.exports = { assess, assetKey, under, WRITE_WAIT_MS, STABLE_READ_ATTEMPTS };

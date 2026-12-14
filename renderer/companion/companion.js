@@ -79,11 +79,22 @@
     return count === 1 ? '1 card connected' : `${count} cards connected`;
   }
 
+  /** Stage 1: the card's media by type, shown while its capture dates are still being read. */
+  function countsText(a) {
+    const c = a && a.typeCounts;
+    if (!c) return '';
+    const parts = [];
+    if (c.raw) parts.push(`${c.raw.toLocaleString()} RAW`);
+    if (c.photo) parts.push(`${c.photo.toLocaleString()} ${c.photo === 1 ? 'photo' : 'photos'}`);
+    if (c.video) parts.push(`${c.video.toLocaleString()} ${c.video === 1 ? 'video' : 'videos'}`);
+    return parts.length ? `${parts.join(' · ')} — ` : 'No photos or videos — ';
+  }
+
   function progressText(a) {
     switch (a.state) {
       case 'pending': return 'Waiting to check capture dates…';
       case 'scanning': return 'Finding photos and videos…';
-      case 'reading': return `Reading capture dates… ${a.progress.done.toLocaleString()} of ${a.progress.total.toLocaleString()}`;
+      case 'reading': return `${countsText(a)}Reading capture dates… ${a.progress.done.toLocaleString()} of ${a.progress.total.toLocaleString()}`;
       case 'identifying': return `Identifying cameras… ${a.identifyProgress.done.toLocaleString()} of ${a.identifyProgress.total.toLocaleString()}`;
       case 'paused': return `Paused while AutoIngest is importing… ${a.progress.done.toLocaleString()} of ${a.progress.total.toLocaleString()}`;
       default: return '';
@@ -535,7 +546,12 @@
       parts.push(el('p', 'scx-line scx-main', c.method === 'delete'
         ? `${plural(m.deleted || 0, 'file')} permanently deleted (${window.ImportProgress.bytes(m.bytes || 0)} freed on the card).`
         : `${plural(m.trashed || 0, 'file')} moved to the card's Trash.`));
-      if (m.notRemoved) parts.push(el('p', 'scx-line', `${plural(m.notRemoved, 'file')} kept on the card (not verified at cleanup time).`));
+      if (m.notRemoved) {
+        // the exact reason(s) each file stayed (RC.14 hotfix) — e.g. its archive copy is still receiving metadata
+        const kept = Array.isArray(c.kept) ? c.kept : [];
+        if (!kept.length) parts.push(el('p', 'scx-line', `${plural(m.notRemoved, 'file')} kept on the card.`));
+        for (const k of kept) parts.push(el('p', 'scx-line', `${plural(k.count, 'file')} kept on the card — ${String(k.reason).replace(/\.$/, "")}.`));
+      }
       if (m.attention) parts.push(el('p', 'scx-block', `${plural(m.attention, 'file')} need attention — check the card in Finder.`));
       parts.push(el('p', 'scx-line', c.method === 'delete'
         ? 'Permanently deleted files cannot be restored by AutoIngest, Trash or Put Back. Their verified copies are in the archive.'

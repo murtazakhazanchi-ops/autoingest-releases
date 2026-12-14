@@ -43,6 +43,9 @@ const SCHEMA = 'autoingest.sourceCleanup';
 const REVIEW_TTL_MS = 30 * 60 * 1000;
 const MAX_LISTED = 300;
 const DONE_KEEP = 100;
+/** Delete Permanently: how often an asset whose archive copy is being written right now is put back in line. */
+const MAX_DEFERRALS = 3;
+const METADATA_PENDING_REASON = 'Its archive copy is still receiving metadata — Move to Trash now, or Delete Permanently once metadata has finished';
 const METHODS = new Set(['trash', 'delete']);
 const KIND = (p) => {
   const e = path.extname(p).toLowerCase();
@@ -82,12 +85,37 @@ function createSourceCleanupService(deps) {
   const reviews = new Map();
   let running = null;
 
+  /**
+   * Durable journal write: temp file → fsync → rename → fsync the directory, so after a power loss the journal is
+   * either the previous version or this one, never torn and never silently rolled back (the rename itself is
+   * flushed). On macOS, Node's fsync is F_FULLFSYNC (it flushes the drive's write cache, not just the OS cache —
+   * measured: ~4 ms vs ~0.1 ms for plain fsync). A failure throws: Delete Permanently never unlinks without it.
+   */
   async function _writeJson(file, doc) {
     await fsp.mkdir(path.dirname(file), { recursive: true });
     const tmp = `${file}.tmp`;
     await fsp.writeFile(tmp, JSON.stringify(doc), 'utf8');
     const fh = await fsp.open(tmp, 'r+'); try { await fh.sync(); } finally { await fh.close(); }
     await fsp.rename(tmp, file);
+    await _syncDir(path.dirname(file));
+  }
+
+  async function _syncDir(dir) {
+    if ((deps.platform || process.platform) === 'win32') return;   // directories cannot be opened on Windows
+    const dh = await fsp.open(dir, 'r'); try { await dh.sync(); } finally { await dh.close(); }
+  }
+
+  /** Delete Permanently is offered only where a journal entry can be made durable (probe write + flushes). */
+  async function _journalDurable() {
+    try {
+      const probe = path.join(journalDir, `.durability-probe-${process.pid}.json`);
+      await _writeJson(probe, { probe: true, at: Date.now() });
+      await fsp.unlink(probe).catch(() => {});
+      return true;
+    } catch (err) {
+      log(`[source-cleanup] journal durability probe failed (${(err && err.code) || 'error'})`);
+      return false;
+    }
   }
 
   // ── scope guards ─────────────────────────────────────────────────────────────
@@ -135,7 +163,20 @@ function createSourceCleanupService(deps) {
     return { path: path.join(route.archiveEventPath, ...finalRel.split('/').filter(Boolean)), missingReason: 'Not synced to the archive yet (only the Local First copy exists)' };
   }
 
-  const eligibilityIo = () => ({ ...deps.io, canonicalOf });
+  /**
+   * Verification io. Verification never waits on destination metadata: ExifTool replaces an archive copy whole
+   * (temporary file renamed over it), so the stable read — identity before == after the hash, else hash again —
+   * is enough. What pending metadata MEANS is decided per method in run(): nothing for Move to Trash (the file
+   * stays recoverable); for Delete Permanently see _metadataPending.
+   */
+  const eligibilityIo = () => ({ ...deps.io, canonicalOf, writing: undefined });
+
+  /**
+   * Delete Permanently refuses while the archive copy still has metadata queued or being written: ExifTool's
+   * rewrite (temporary file + rename) is not flushed to stable storage, so a power loss just after it could damage
+   * the copy whose source is already gone — durability cannot be established until metadata is done.
+   */
+  const _metadataPending = (dest) => !!(dest && deps.io && typeof deps.io.pending === 'function' && deps.io.pending(dest));
 
   /** Permanent deletion is offered only for a removable / external volume on macOS (validated there). */
   async function deleteCapability(root, cap) {
@@ -146,6 +187,7 @@ function createSourceCleanupService(deps) {
     if (!st || !st.isDirectory()) return { ok: false, reason: 'The source is no longer available.' };
     const onSystem = deps.isSystemVolume ? await deps.isSystemVolume(root) : await fsp.stat('/').then(sys => sys.dev === st.dev, () => false);
     if (onSystem) return { ok: false, reason: 'Delete Permanently is only for memory cards and external drives — this source is on the startup disk.' };
+    if (!(await _journalDurable())) return { ok: false, reason: 'AutoIngest could not confirm that its cleanup journal is written durably on this computer — use Move to Trash.' };
     return { ok: true, reason: null };
   }
 
@@ -160,7 +202,7 @@ function createSourceCleanupService(deps) {
    * Last checks immediately before ONE irreversible unlink. Returns null when safe, else the reason.
    * `fresh` is this file's result from the full re-verification just made.
    */
-  async function _deleteRefusal(rv, m, fresh, pin) {
+  async function _deleteRefusal(rv, m, fresh, pin, { flushCopy = false } = {}) {
     if (!fresh || !fresh.eligible || !fresh.verified) return `Not verified at cleanup time: ${(fresh && fresh.reason) || 'unknown'}`;
     if (m.dest && fresh.dest && path.resolve(m.dest) !== path.resolve(fresh.dest)) return 'Its archive copy changed since the review';
     const rootSt = await fsp.stat(rv.sourceRoot).catch(() => null);
@@ -177,7 +219,13 @@ function createSourceCleanupService(deps) {
     const dst = await fsp.stat(fresh.dest).catch(() => null);
     if (!dst || !dst.isFile()) return 'Archive copy not available now';
     if (dst.dev === lst.dev && dst.ino === lst.ino) return 'Source and archive copy are the same file';
+    if (fresh.destId && (dst.ino !== fresh.destId.ino || dst.size !== fresh.destId.size || dst.mtimeMs !== fresh.destId.mtimeMs)) return 'Its archive copy changed since it was verified';
+    if (_metadataPending(fresh.dest)) return METADATA_PENDING_REASON;
     if (deps.busyReason(rv.sourceRoot)) return deps.busyReason(rv.sourceRoot);
+    // The verified archive copy is flushed to stable storage before its only other copy is deleted.
+    if (flushCopy && deps.io && typeof deps.io.syncFile === 'function') {
+      try { await deps.io.syncFile(fresh.dest); } catch { return 'Could not confirm its archive copy is safely stored'; }
+    }
     return null;
   }
 
@@ -225,7 +273,13 @@ function createSourceCleanupService(deps) {
           }
           continue;
         }
-        if (f.state !== 'trashing') { f.state = 'not-removed'; f.error = 'Not started before the interruption'; continue; }
+        if (f.state !== 'trashing') {
+          // never started — but never assumed: a file no longer on the source is put to the operator
+          const st = await fsp.lstat(f.path).catch(() => null);
+          if (st && st.isFile()) { f.state = 'not-removed'; f.error = 'Not started before the interruption'; }
+          else { f.state = 'needs-attention'; f.error = 'Not on the source after the interruption, and not recorded as removed — check the card and the Trash'; }
+          continue;
+        }
         const where = await deps.trash.locate(f.path, f.size, f.trashBefore || [], cap).catch(() => ({ where: 'unknown' }));
         if (where.where === 'source') { f.state = 'not-removed'; f.error = 'Still on the source after the interruption (left untouched)'; }
         else if (where.where === 'trash') { f.state = 'trashed'; f.trashPath = where.trashPath; f.recovered = true; }
@@ -367,7 +421,12 @@ function createSourceCleanupService(deps) {
     try {
       await _writeJson(file, doc);
       emit('verifying');
-      for (const asset of rv.assets) {
+      // Delete Permanently: an asset whose archive copy still has metadata pending goes to the back of the line (at
+      // most MAX_DEFERRALS times, never waited on — cleanup never trails the metadata writer); still pending at its
+      // last turn → kept, with the reason. Move to Trash is never held back by metadata.
+      const queue = rv.assets.map(asset => ({ asset, deferred: 0 }));
+      while (queue.length) {
+        const { asset, deferred } = queue.shift();
         const members = doc.files.filter(f => f.asset === asset.id);
         const rootOk = await fsp.stat(rv.sourceRoot).then(s => s.isDirectory(), () => false);
         if (!rootOk) {
@@ -379,6 +438,13 @@ function createSourceCleanupService(deps) {
         const pinned = method === 'delete' ? new Map(await Promise.all(members.map(async m => [m.path, await fsp.lstat(m.path).catch(() => null)]))) : null;
         // Re-verify the whole asset now — never trust the review's result for a card that may have changed.
         const evidence = await deps.evidence.forSource(deps.userData, rv.sourceRoot);
+        if (method === 'delete' && members.some(m => _metadataPending(m.dest))) {
+          if (deferred < MAX_DEFERRALS && queue.length) { queue.push({ asset, deferred: deferred + 1 }); continue; }
+          for (const m of members) { m.state = 'not-removed'; m.error = METADATA_PENDING_REASON; }
+          done += members.length; emit('running');
+          await _writeJson(file, doc);
+          continue;
+        }
         const fresh = await deps.eligibility.assess({ sourceRoot: rv.sourceRoot, files: members.map(m => ({ path: m.path, size: m.size })), evidence, io: eligibilityIo() });
         const bad = fresh.files.find(r => !r.eligible);
         if (bad) {
@@ -430,23 +496,35 @@ function createSourceCleanupService(deps) {
    */
   async function _deleteAsset(rv, members, fresh, pinned, file, doc, onDone, onDeleted) {
     const byPath = new Map(fresh.files.map(r => [r.path, r]));
+    // 1. Every file of the asset passes the last checks (archive copy flushed to stable storage) — or none is deleted.
+    for (const m of members) {
+      const refusal = await _deleteRefusal(rv, m, byPath.get(path.resolve(m.path)), pinned && pinned.get(m.path), { flushCopy: true });
+      if (refusal) {
+        for (const k of members) { k.state = 'not-removed'; k.error = k === m ? `Kept: ${refusal}` : `Kept with ${path.basename(m.path)}: ${refusal}`; onDone(); }
+        await _writeJson(file, doc);
+        return;
+      }
+    }
+    // 2. ONE durable journal write: intent + verification evidence (identity pinned before hashing, the verified
+    //    content hash, the archive copy's identity) for the whole asset, before anything irreversible happens.
+    for (const m of members) {
+      const fr = byPath.get(path.resolve(m.path));
+      const pin = pinned.get(m.path);
+      m.evidence = { verified: fr.verified, hash: fr.hash || null, dest: fr.dest, destId: fr.destId || null, size: pin.size, ino: pin.ino, dev: pin.dev, mtimeMs: Math.round(pin.mtimeMs), at: new Date().toISOString() };
+      m.dest = fr.dest;
+      m.state = 'deleting';
+    }
+    await _writeJson(file, doc);           // throws → nothing is deleted (recovery finds every file still there)
+    // 3. Each file: re-checked immediately before its unlink, then confirmed gone.
     for (let i = 0; i < members.length; i++) {
       const m = members[i];
-      const fr = byPath.get(path.resolve(m.path));
-      const pin = pinned && pinned.get(m.path);
-      const refusal = await _deleteRefusal(rv, m, fr, pin);
+      const refusal = await _deleteRefusal(rv, m, byPath.get(path.resolve(m.path)), pinned && pinned.get(m.path));
       if (refusal) {
-        const kept = members.slice(i);
-        for (const k of kept) { k.state = 'not-removed'; k.error = k === m ? `Kept: ${refusal}` : `Kept with ${path.basename(m.path)}: ${refusal}`; onDone(); }
+        for (const k of members.slice(i)) { k.state = 'not-removed'; k.error = k === m ? `Kept: ${refusal}` : `Kept with ${path.basename(m.path)}: ${refusal}`; onDone(); }
         if (i > 0) for (const g of members.slice(0, i)) g.partialAsset = true;
         await _writeJson(file, doc);
         return;
       }
-      // the evidence journaled is the identity that was verified (pinned before hashing, re-checked just now)
-      m.evidence = { verified: fr.verified, dest: fr.dest, size: pin.size, ino: pin.ino, dev: pin.dev, mtimeMs: Math.round(pin.mtimeMs), at: new Date().toISOString() };
-      m.dest = fr.dest;
-      m.state = 'deleting';
-      await _writeJson(file, doc);           // intent + evidence are durable before the irreversible step
       try {
         await fsp.unlink(m.path);
         const still = await fsp.lstat(m.path).catch(err => (err.code === 'ENOENT' ? null : err));
@@ -459,7 +537,7 @@ function createSourceCleanupService(deps) {
         else { m.state = 'needs-attention'; m.error = 'Deletion reported an error but the file is gone — check the card'; }
       }
       onDone();
-      await _writeJson(file, doc);
+      await _writeJson(file, doc);         // this file's outcome, durable before the next unlink
       if (deps.testHooks && typeof deps.testHooks.crashAfterDelete === 'function') deps.testHooks.crashAfterDelete(doc.files.filter(f => f.state === 'deleted').length);
       if (m.state !== 'deleted') {
         for (const rest of members.slice(i + 1)) { rest.state = 'not-removed'; rest.error = `Kept: ${path.basename(m.path)} could not be deleted`; onDone(); }

@@ -138,30 +138,40 @@ const summaryOf = (params, batch) => ({ copied: params.fileJobs.length, skipped:
     assert.deepEqual([(await a).state, (await b).state, (await c).state], ['completed', 'completed', 'completed']);
   });
 
-  await t('a card writing the SAME event + photographer folder as an unfinished import (copying OR still writing metadata) waits; a different photographer in the same event copies at once', async () => {
+  await t('SAME event + photographer: waits only while the other card is still COPYING; once that card is released (metadata only) the next card starts at once — unless it carries .xmp sidecars; a different photographer copies in parallel', async () => {
     const { svc, commits } = rig();
     const a = svc.run(planFor('src-1', 'CARD_A', EA, 'Ali Bhai'));
     await until(() => commits.length === 1);
     const b = svc.run(planFor('src-2', 'CARD_B', EA, 'Ali Bhai'));
     await until(() => svc.view('src-2') && svc.view('src-2').stage === 'queued');
-    assert.equal(svc.view('src-2').queueReason, 'same-destination');
+    assert.equal(svc.view('src-2').queueReason, 'same-destination', 'two copies into ONE folder never overlap');
     const c = svc.run(planFor('src-3', 'CARD_C', EA, 'Zainab Bai'));
     await until(() => commits.length === 2);
     assert.equal(commits[1].params.photographer, 'Zainab Bai', 'same event, other photographer: copying in parallel');
     commits[0].hooks.onMetadata({ batchId: 'bA', event: 'batch_start', total: 2 });
     commits[0].resolve(summaryOf(commits[0].params, 'bA'));
     await until(() => svc.view('src-1').stage === 'metadata');
-    await new Promise(r => setTimeout(r, 1200));   // > the queue poll: B is re-evaluated while A's metadata runs
-    assert.equal(commits.length, 2, 'A released its card but still writes metadata into that folder (a direct-NAS import holds its archive lock until then): B still waits');
-    assert.equal(svc.view('src-2').stage, 'queued');
-    assert.equal(svc.view('src-2').queueReason, 'same-destination');
-    commits[0].hooks.onMetadata({ batchId: 'bA', event: 'batch_complete', done: 2, failed: 0, total: 2 });
+    // A's card is released; only its destination metadata remains → B starts while A's metadata is still writing
     await until(() => commits.length === 3);
-    assert.equal(commits[2].params.photographer, 'Ali Bhai', 'B starts once A has finished');
-    commits[1].resolve(summaryOf(commits[1].params, 'bC'));
+    assert.equal(commits[2].params.photographer, 'Ali Bhai', 'B starts while A still writes metadata');
+    assert.equal(svc.view('src-1').stage, 'metadata', 'A\'s metadata is still running');
+    // a card that carries .xmp sidecars still waits for A's metadata (metadata creates sidecars in that folder)
+    const xmpPlan = planFor('src-4', 'CARD_D', EA, 'Ali Bhai');
+    xmpPlan.batches[0].files.push({ path: '/Volumes/CARD_D/DCIM/IMG_0.XMP', size: 2000 });
+    const d = svc.run(xmpPlan);
+    await until(() => svc.view('src-4') && svc.view('src-4').stage === 'queued');
     commits[2].resolve(summaryOf(commits[2].params, 'bB'));
-    for (const [cm, id] of [[commits[1], 'bC'], [commits[2], 'bB']]) cm.hooks.onMetadata({ batchId: id, event: 'batch_complete', done: 2, failed: 0, total: 2 });
-    assert.deepEqual([(await a).state, (await b).state, (await c).state], ['completed', 'completed', 'completed']);
+    commits[2].hooks.onMetadata({ batchId: 'bB', event: 'batch_complete', done: 2, failed: 0, total: 2 });
+    await new Promise(r => setTimeout(r, 1200));   // > the queue poll
+    assert.equal(commits.length, 3, 'the sidecar-carrying card still waits while A\'s metadata runs');
+    assert.equal(svc.view('src-4').queueReason, 'same-destination');
+    commits[0].hooks.onMetadata({ batchId: 'bA', event: 'batch_complete', done: 2, failed: 0, total: 2 });
+    await until(() => commits.length === 4);
+    commits[1].resolve(summaryOf(commits[1].params, 'bC'));
+    commits[1].hooks.onMetadata({ batchId: 'bC', event: 'batch_complete', done: 2, failed: 0, total: 2 });
+    commits[3].resolve(summaryOf(commits[3].params, 'bD'));
+    commits[3].hooks.onMetadata({ batchId: 'bD', event: 'batch_complete', done: 3, failed: 0, total: 3 });
+    assert.deepEqual([(await a).state, (await b).state, (await c).state, (await d).state], ['completed', 'completed', 'completed', 'completed']);
   });
 
   await t('a queued card that is removed is cancelled (never imported from whatever is mounted next)', async () => {
@@ -387,20 +397,30 @@ const summaryOf = (params, batch) => ({ copied: params.fileJobs.length, skipped:
     assert.equal(dissenterName('nothing'), null);
   });
 
-  // ── Cleanup: a file whose archive copy still has metadata pending waits (per file), others proceed ──
-  await t('cleanup eligibility: a copy with metadata still pending is excluded with that exact reason; the rest is verified', async () => {
-    const files = [{ path: '/C/DCIM/A.CR3', size: 10 }, { path: '/C/DCIM/B.CR3', size: 10 }];
+  // ── Cleanup (RC.14 hotfix): destination metadata never keeps a file on the card by itself ──
+  await t('cleanup eligibility: queued metadata does not exclude; a write in flight on that copy is waited out; a copy that changes while it is hashed is never trusted', async () => {
+    const files = [{ path: '/C/DCIM/A.CR3', size: 10 }, { path: '/C/DCIM/B.CR3', size: 10 }, { path: '/C/DCIM/C.JPG', size: 10 }, { path: '/C/DCIM/D.JPG', size: 10 }];
     const ev = new Map(files.map(f => [f.path, { size: 10, src_id: { mtimeMs: 1 }, src_fp: 'fp', dest: f.path.replace('/C/', '/Arc/') }]));
-    const st = (dev, ino) => ({ isFile: () => true, size: 10, mtimeMs: 1, dev, ino });
+    const st = (dev, ino, mtimeMs = 1) => ({ isFile: () => true, size: 10, mtimeMs, dev, ino });
+    let aWriting = 3;                                   // A: a metadata write in flight for 3 polls, then done
+    let dStats = 0;                                     // D: its archive copy is replaced on every look (never stable)
     const io = {
-      realpath: async (p) => p, stat: async (p) => (p.startsWith('/Arc') ? st(2, p.length) : st(1, p.length + 100)),
+      realpath: async (p) => p,
+      stat: async (p) => (p === '/Arc/DCIM/D.JPG' ? st(2, 900 + (dStats++), dStats) : p.startsWith('/Arc') ? st(2, p.length) : st(1, p.length + 100)),
       sha256: async () => 'same', imageHash: async () => 'same', fingerprint: async () => 'fp',
-      canonicalOf: async (e) => ({ path: e.dest }), pendingWrite: (dest) => dest.endsWith('A.CR3'),
+      canonicalOf: async (e) => ({ path: e.dest }),
+      writing: (dest) => (dest.endsWith('A.CR3') ? aWriting-- > 0 : false),
+      sleep: async () => {},
     };
     const r = await assess({ sourceRoot: '/C', files, evidence: ev, io });
     assert.deepEqual(r.files.map(f => [f.name, f.eligible, f.reason]), [
-      ['A.CR3', false, 'Metadata is still being written to its archive copy — clean up when it has finished'],
-      ['B.CR3', true, null]]);
+      ['A.CR3', true, null],
+      ['B.CR3', true, null],
+      ['C.JPG', true, null],
+      ['D.JPG', false, 'Its archive copy kept changing while it was verified — try again in a moment']]);
+    // a write that never ends within the wait is excluded with that exact reason (never hashed mid-write)
+    const r2 = await assess({ sourceRoot: '/C', files: files.slice(0, 1), evidence: ev, io: { ...io, writing: () => true, writeWaitMs: 50, sleep: (ms) => new Promise(res => setTimeout(res, Math.min(ms, 10))) } }).catch(e => e);
+    assert.ok(r2.files ? r2.files[0].reason === 'Its archive copy is being written right now — try again in a moment' : false, String(r2 && r2.message));
   });
 
   console.log(`companionStabilization: ${passed} passed`);

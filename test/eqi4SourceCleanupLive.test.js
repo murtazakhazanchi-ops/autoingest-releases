@@ -39,7 +39,7 @@ const log = (...a) => console.log('[eqi4-live]', ...a);
 const check = (c, m) => { if (c) log('PASS —', m); else { failures++; log('FAIL —', m); } };
 const J = (x) => JSON.stringify(x);
 const { sleep, createHelpers, noiseJpeg, fakeDrive } = require('./support/eventDumpLiveHelpers');
-const { passSplash, setActiveEvent } = createHelpers({ projectRoot: PROJECT_ROOT });
+const { passSplash, setActiveEvent, mainRequire } = createHelpers({ projectRoot: PROJECT_ROOT });
 const sha = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 
 async function shoot(page, dir, name) {
@@ -155,10 +155,10 @@ const tree = (root) => {
   const waitIdle = async (root) => {   // metadata is written to the archive copies after an import — cleanup waits for it
     for (let i = 0; i < 240; i++) {
       const v = await main.evaluate(async (r) => window.api.sourceCleanupReview({ sourceRoot: r }), root);
-      // companion stabilization: metadata no longer blocks cleanup globally — a file whose archive copy still has
-      // metadata pending is excluded with that reason (per file), so wait until no file carries it
-      if (v && v.ok && !(v.blockers || []).some(b => /Metadata|import is running|still reading/.test(b))
-        && !(v.excluded || []).some(f => /Metadata is still being written/.test(f.reason))) return true;
+      // RC.14 hotfix: pending metadata no longer excludes anything from the review (Move to Trash never waits for
+      // it), so this test — which checks the archive is unchanged BY CLEANUP — waits on the metadata queue itself
+      const metaBusy = await mainRequire(app, '../main/exifService', 'return m.hasActiveBatch();');
+      if (v && v.ok && !metaBusy && !(v.blockers || []).some(b => /Metadata|import is running|still reading/.test(b))) return true;
       await sleep(1000);
     }
     return false;

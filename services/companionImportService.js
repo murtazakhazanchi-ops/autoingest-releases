@@ -89,7 +89,7 @@ function createCompanionImportService(deps0) {
   const createControl = deps.createControl || _localControl;
   /** queued source transfers, in order: { op, queuedToken, start, cancel } */
   const _queue = [];
-  const _holding = new Set();   // started, not yet finished (copy, verify, transaction AND metadata)
+  const _holding = new Set();   // started, not yet finished (copy, verify, transaction AND metadata); see _conflictsWithActive
   /** every op until it has finished and aged out (background metadata list) */
   const _all = new Set();
   let _seq = 0;
@@ -164,11 +164,13 @@ function createCompanionImportService(deps0) {
       if (a.sourceId === op.sourceId) return 'same-card';
       for (const k of _scopes(a)) if (mine.has(k)) return 'same-destination';
     }
-    // An import that has released its card still owns its event/photographer folders until it FINISHES: a
-    // direct-NAS import holds that folder's archive lock through its metadata writes. A second import into the
-    // same folder waits for it here instead of meeting this computer's own lock.
+    // An import that has released its card (copy, verification and commit done) has only background metadata left.
+    // RC.14 hotfix: that never holds back the next card — a direct-NAS import's archive lock, held through its
+    // metadata, is joined by the next import from this computer (main.js _joinImportLease). Only a job that
+    // carries .xmp sidecars still waits: metadata creates sidecars in that folder meanwhile.
     for (const a of _holding) {
       if (a === op || _active.has(a)) continue;
+      if (a.sourceReleased && !op.carriesSidecars) continue;
       for (const k of _scopes(a)) if (mine.has(k)) return 'same-destination';
     }
     return null;
@@ -293,6 +295,7 @@ function createCompanionImportService(deps0) {
       control: createControl(), cancelRequested: false, queueReason: null,
       // folded like the filesystem: "Ali" and "ali" are one photographer folder on macOS
       scopes: plan.batches.map(b => `${path.resolve(b.eventPath)}\u0000${b.photographer}`.normalize('NFC').toLowerCase()),
+      carriesSidecars: plan.batches.some(b => (b.files || []).some(f => /\.xmp$/i.test(String((f && (f.path || f.name)) || f || '')))),
       events: plan.batches.map(b => ({ eventId: b.eventId, photographer: b.photographer, status: 'waiting', error: null, metadata: null, batchId: null, sync: null })),
     };
     const sizeBySrc = new Map();

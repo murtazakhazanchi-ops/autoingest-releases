@@ -13,7 +13,8 @@
 //      → the other completes; eject the completed card while the other is paused; resume; cancel one →
 //      the other completes; at most two copy, a third card queues
 //   E  same event, two photographers at once (both recorded in event.json, status complete); the same event
-//      + photographer as a copying card → queued "same-destination", then imported, every photo once
+//      + photographer as a card still COPYING → queued "same-destination", then imported, every photo once (a card whose
+//      copy is done and only its metadata runs no longer holds the next one back — RC.14 hotfix, rc14HotfixLive)
 //   B  Source Cleanup: Move to Trash stays the default; Delete Permanently — the confirmation dialog, Cancel,
 //      deletion of verified files only, free space recovered on the card, unimported files kept
 //   F  crash (SIGKILL) while two cards copy → restart: no torn file under a real name, re-import completes

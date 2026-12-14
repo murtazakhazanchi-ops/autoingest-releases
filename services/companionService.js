@@ -177,6 +177,27 @@ function _isFromPopup(event) {
   return !!_popup && !_popup.isDestroyed() && event.sender === _popup.webContents;
 }
 
+let _capCache = null;
+function _captureCache() {
+  if (!_capCache) _capCache = require('./captureMetadataCache').createCaptureMetadataCache();
+  return _capCache;
+}
+
+/**
+ * The card volume's own identity for the capture-date cache: macOS VolumeUUID (FAT/exFAT: from the volume
+ * serial written at format time). Never the label. null when unknown — then nothing is cached for the card.
+ */
+function _volumeKey(mountpoint) {
+  if (process.platform !== 'darwin' || !mountpoint) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    require('child_process').execFile('/usr/sbin/diskutil', ['info', '-plist', mountpoint], { timeout: 5000, maxBuffer: 1 << 20 }, (err, stdout) => {
+      if (err) return resolve(null);
+      const m = /<key>VolumeUUID<\/key>\s*<string>([0-9A-Fa-f-]{8,64})<\/string>/.exec(String(stdout));
+      resolve(m ? { id: m[1].toUpperCase(), mountpoint } : null);
+    });
+  });
+}
+
 /** Path-free assessment view of one card for the popup (null before Q2 starts). */
 function _assessmentView(sourceId) {
   if (!_assessor) return null;
@@ -187,6 +208,8 @@ function _assessmentView(sourceId) {
   const view = {
     state: job.state,
     progress: { done: job.done, total: job.total },
+    // Stage 1: what is on the card, by type, as soon as it is listed — before any capture date is read.
+    typeCounts: job.typeCounts ? { raw: job.typeCounts.raw || 0, photo: job.typeCounts.photo || 0, video: job.typeCounts.video || 0 } : null,
     identifyProgress: { done: job.idDone, total: job.idTotal },
     error: job.error,
     handoff: showOp ? { state: op.state, message: handoffStatusText(op), at: op.at } : null,
@@ -244,7 +267,7 @@ function _cleanupView(sourceId) {
   const c = _cleanups.get(sourceId);
   if (!c) return _cleanup ? { state: 'idle' } : null;
   return { state: c.state, counts: c.counts || null, reasons: c.reasons || [], blockers: c.blockers || [], progress: c.progress || null,
-    summary: c.summary || null, verified: c.verified || null, fsType: c.fsType || null,
+    summary: c.summary || null, kept: c.kept || [], verified: c.verified || null, fsType: c.fsType || null,
     breakdown: c.breakdown || null, trash: c.trash || null, remove: c.remove || null, method: c.method || null,
     reviewKey: c.state === 'review' ? String(c.at) : null,
     label: c.label || null };
@@ -563,10 +586,24 @@ async function _cleanupRun(payload) {
     r = { ok: false, blockers: ['Cleanup stopped unexpectedly — review the card again.'] };
   }
   entry.reviewId = null;
-  if (r && r.ok) Object.assign(entry, { state: 'done', summary: r.summary, progress: null });
+  if (r && r.ok) Object.assign(entry, { state: 'done', summary: r.summary, kept: _keptReasons(r.files), progress: null });
   else Object.assign(entry, { state: 'refused', blockers: (r && r.blockers) || ['Cleanup did not run.'], progress: null });
   _pushSnapshot();
   return { ok: !!(r && r.ok), summary: r && r.summary };
+}
+
+/**
+ * Why files stayed on the card, grouped: [{ reason, count }] (reason text only — never a path), most frequent first.
+ * @param {Array<{ state: string, error: string|null }>} files
+ */
+function _keptReasons(files) {
+  const by = new Map();
+  for (const f of files || []) {
+    if (!f || f.state !== 'not-removed') continue;
+    const reason = String(f.error || 'Not verified at cleanup time').replace(/^Not verified at cleanup time: /, '');
+    by.set(reason, (by.get(reason) || 0) + 1);
+  }
+  return [...by.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([reason, count]) => ({ reason, count }));
 }
 
 /** The main window's active-event report — accepted only from the main window itself. */
@@ -971,10 +1008,17 @@ function init({ monitor, openApp, openMetadata = null, metadataSummary = null, l
     // One read per file for date + camera identity; maker-note follow-up only when needed.
     readTags: (filePath, type) => require('./captureDateReader').readCaptureMetadata(filePath, type),
     readIdentity: (filePath) => require('./captureDateReader').readIdentityTags(filePath),
+    // RC.14 hotfix: chunks of files in ONE ExifTool task each (per-file tasks cost ~40 ms of overhead apiece).
+    readTagsBatch: (files) => require('./captureDateReader').readCaptureMetadataBatch(files),
+    readIdentityBatch: (paths) => require('./captureDateReader').readIdentityTagsBatch(paths),
+    // A re-inserted card (same volume serial, same unchanged files) is not read again.
+    cache: _captureCache(),
+    volumeKey: _volumeKey,
     statMount: _statMount,
-    // Never compete with an import/sync/transfer/checksum for disk or ExifTool. A menu-bar import copying
-    // from ANOTHER card does not pause it: a second card must be recognised while the first one copies.
-    isPaused: () => operatorActivity.activeKinds().some(k => k !== 'dialog' && k !== MENU_BAR_IMPORT),
+    // RC.14 hotfix: card discovery continues while another card imports (menu bar or main window) and while a
+    // Local First sync runs — reads are batched now (one ExifTool task per 100 files) and read-only. Only bulk
+    // archive work (a transfer export/import, a checksum run) still pauses it.
+    isPaused: () => operatorActivity.activeKinds().some(k => k === 'transfer' || k === 'checksum'),
     onChange: _pushSnapshot,
     log: _log,
   });
