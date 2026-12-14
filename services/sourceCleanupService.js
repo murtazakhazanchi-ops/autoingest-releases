@@ -18,6 +18,18 @@
  *                       in the Trash is "trashed", anything else is "needs attention". Runs at startup
  *                       and before every review.
  * One cleanup at a time per computer (a lock file names the process; a second AutoIngest is refused).
+ *
+ * Two methods, chosen by the operator for each run (never a fallback from one to the other):
+ *   'trash'   (default, recommended) — the recoverable Trash above.
+ *   'delete'  Delete Permanently — for reclaiming card space deliberately. Offered only on a removable /
+ *             external volume (never the startup disk) on macOS. The SAME eligibility as Trash (complete
+ *             SHA-256, or ExifTool image-data hash where AutoIngest wrote metadata into the copy — never
+ *             name/size/time or the 64 KB fingerprint as the proof), re-run in full for each asset right
+ *             before it is deleted, plus: the card is the same volume (device id) as at review, each file is a
+ *             regular file (not a link) inside the source and outside every archive/staging root, and its
+ *             identity (inode, size, time) is the one just verified. The journal records the intent and
+ *             the verification evidence BEFORE each unlink; a crash is reconciled without ever repeating a
+ *             deletion, and a missing file is never assumed deleted ("needs attention").
  */
 
 'use strict';
@@ -31,6 +43,14 @@ const SCHEMA = 'autoingest.sourceCleanup';
 const REVIEW_TTL_MS = 30 * 60 * 1000;
 const MAX_LISTED = 300;
 const DONE_KEEP = 100;
+const METHODS = new Set(['trash', 'delete']);
+const KIND = (p) => {
+  const e = path.extname(p).toLowerCase();
+  if (e === '.xmp') return 'xmp';
+  if (['.jpg', '.jpeg', '.heic', '.heif', '.png', '.tif', '.tiff'].includes(e)) return 'jpeg';
+  if (['.mp4', '.mov', '.m4v', '.avi', '.mts', '.m2ts', '.mxf'].includes(e)) return 'video';
+  return 'raw';
+};
 
 /**
  * @param {object} deps
@@ -49,7 +69,9 @@ const DONE_KEEP = 100;
  * @param {{ begin: Function, end: Function }} [deps.sourceIo]  sourceIoRegistry — a review (reading every file) and a running cleanup register 'cleanup'
  * @param {(root: string) => Promise<Array<{path:string,size:number}>>} deps.listSource
  * @param {(msg: string) => void} [deps.log]
- * @param {object} [deps.testHooks]  { crashAfterTrash(n) } — tests only
+ * @param {object} [deps.testHooks]  { crashAfterTrash(n), crashAfterDelete(n) } — tests only
+ * @param {string} [deps.platform]  process.platform (tests)
+ * @param {(root: string) => Promise<boolean>} [deps.isSystemVolume]  the startup disk check (tests); default: same device as '/'
  */
 function createSourceCleanupService(deps) {
   const log = deps.log || (() => {});
@@ -115,6 +137,50 @@ function createSourceCleanupService(deps) {
 
   const eligibilityIo = () => ({ ...deps.io, canonicalOf });
 
+  /** Permanent deletion is offered only for a removable / external volume on macOS (validated there). */
+  async function deleteCapability(root, cap) {
+    const platform = deps.platform || process.platform;
+    if (platform !== 'darwin') return { ok: false, reason: 'Delete Permanently has not been validated on this operating system — use Move to Trash.' };
+    if (cap && cap.boot) return { ok: false, reason: 'Delete Permanently is only for memory cards and external drives — this source is on the startup disk.' };
+    const st = await fsp.stat(root).catch(() => null);
+    if (!st || !st.isDirectory()) return { ok: false, reason: 'The source is no longer available.' };
+    const onSystem = deps.isSystemVolume ? await deps.isSystemVolume(root) : await fsp.stat('/').then(sys => sys.dev === st.dev, () => false);
+    if (onSystem) return { ok: false, reason: 'Delete Permanently is only for memory cards and external drives — this source is on the startup disk.' };
+    return { ok: true, reason: null };
+  }
+
+  /** Inside any archive / staging root (a wrong source selection) — never deleted. */
+  function _inProtectedRoot(p) {
+    const roots = deps.roots() || {};
+    const real = (r) => { try { return require('fs').realpathSync(r); } catch { return r; } };   // a root configured through a symlink
+    return [roots.nasRoot, roots.mainArchiveRoot, roots.stagingRoot].filter(Boolean).some(r => inside(p, r) || inside(p, real(r)));
+  }
+
+  /**
+   * Last checks immediately before ONE irreversible unlink. Returns null when safe, else the reason.
+   * `fresh` is this file's result from the full re-verification just made.
+   */
+  async function _deleteRefusal(rv, m, fresh, pin) {
+    if (!fresh || !fresh.eligible || !fresh.verified) return `Not verified at cleanup time: ${(fresh && fresh.reason) || 'unknown'}`;
+    if (m.dest && fresh.dest && path.resolve(m.dest) !== path.resolve(fresh.dest)) return 'Its archive copy changed since the review';
+    const rootSt = await fsp.stat(rv.sourceRoot).catch(() => null);
+    if (!rootSt || rootSt.dev !== rv.rootDev) return 'The card is not the volume that was reviewed';
+    const lst = await fsp.lstat(m.path).catch(() => null);
+    if (!lst || !lst.isFile() || lst.isSymbolicLink()) return 'Not a regular file on the card';
+    if (lst.dev !== rv.rootDev) return 'The file is not on the reviewed card';
+    const real = await fsp.realpath(m.path).catch(() => null);
+    if (!real || !inside(real, rv.sourceRoot) || path.resolve(real) === path.resolve(rv.sourceRoot)) return 'Outside the selected source';
+    if (_inProtectedRoot(real) || (m.dest && inside(real, path.dirname(m.dest)))) return 'Inside an archive or staging folder';
+    if (fresh.size !== lst.size) return 'Changed on the card since it was verified';
+    // the identity pinned just before its content was hashed: same file, same size, same modification time
+    if (!pin || pin.ino !== lst.ino || pin.dev !== lst.dev || pin.size !== lst.size || pin.mtimeMs !== lst.mtimeMs) return 'Changed on the card since it was verified';
+    const dst = await fsp.stat(fresh.dest).catch(() => null);
+    if (!dst || !dst.isFile()) return 'Archive copy not available now';
+    if (dst.dev === lst.dev && dst.ino === lst.ino) return 'Source and archive copy are the same file';
+    if (deps.busyReason(rv.sourceRoot)) return deps.busyReason(rv.sourceRoot);
+    return null;
+  }
+
   // ── journal / recovery ───────────────────────────────────────────────────────
   async function _openJournals() {
     let names = [];
@@ -145,7 +211,20 @@ function createSourceCleanupService(deps) {
       if (!doc || doc.schema !== SCHEMA) { reports.push({ id: path.basename(file), state: 'unreadable' }); continue; }
       let cap = doc.capability || null;
       for (const f of doc.files) {
-        if (f.state === 'trashed' || f.state === 'not-removed' || f.state === 'needs-attention') continue;
+        if (f.state === 'trashed' || f.state === 'deleted' || f.state === 'not-removed' || f.state === 'needs-attention') continue;
+        if (f.state === 'deleting') {
+          // Permanent deletion interrupted: never repeated. A file still there (same identity) was not deleted;
+          // a missing file is NOT assumed deleted — it needs the operator's attention.
+          const st = await fsp.lstat(f.path).catch(() => null);
+          if (st && st.isFile() && (!f.evidence || (st.ino === f.evidence.ino && st.size === f.evidence.size))) {
+            f.state = 'not-removed'; f.error = 'Still on the card after the interruption (left untouched — not deleted again)';
+          } else {
+            const copy = f.dest ? await fsp.stat(f.dest).then(x => x.isFile(), () => false) : false;
+            f.state = 'needs-attention';
+            f.error = `Not on the card after the interruption — the deletion may have completed. Its verified archive copy is ${copy ? 'present' : 'NOT found now'}. AutoIngest cannot restore a permanently deleted file.`;
+          }
+          continue;
+        }
         if (f.state !== 'trashing') { f.state = 'not-removed'; f.error = 'Not started before the interruption'; continue; }
         const where = await deps.trash.locate(f.path, f.size, f.trashBefore || [], cap).catch(() => ({ where: 'unknown' }));
         if (where.where === 'source') { f.state = 'not-removed'; f.error = 'Still on the source after the interruption (left untouched)'; }
@@ -163,9 +242,10 @@ function createSourceCleanupService(deps) {
   }
 
   function _summary(files) {
-    const s = { trashed: 0, notRemoved: 0, attention: 0, bytes: 0 };
+    const s = { trashed: 0, deleted: 0, notRemoved: 0, attention: 0, bytes: 0 };
     for (const f of files) {
       if (f.state === 'trashed') { s.trashed++; s.bytes += f.size || 0; }
+      else if (f.state === 'deleted') { s.deleted++; s.bytes += f.size || 0; }
       else if (f.state === 'needs-attention') s.attention++;
       else s.notRemoved++;
     }
@@ -192,13 +272,15 @@ function createSourceCleanupService(deps) {
   const _unlock = () => fsp.unlink(lockFile).catch(() => {});
 
   // ── review ───────────────────────────────────────────────────────────────────
-  async function review(sourceRoot, { onProgress, sourceLabel } = {}) {
+  async function review(sourceRoot, { onProgress, sourceLabel, separateMethods = false } = {}) {
     const refusal = scopeRefusal(sourceRoot);
     if (refusal) return { ok: false, blockers: [refusal] };
     const recovered = await recover().catch(() => []);
     const rootOk = await fsp.stat(sourceRoot).then(s => s.isDirectory(), () => false);
     if (!rootOk) return { ok: false, blockers: ['The source is no longer available (card removed or renamed).'], recovered };
     const cap = await deps.trash.capability(sourceRoot);
+    const del = await deleteCapability(sourceRoot, cap);
+    const rootDev = await fsp.stat(sourceRoot).then(st => st.dev, () => null);
     const busy = deps.busyReason(sourceRoot);
     // The review reads (hashes) every source file: it is source I/O for as long as it runs (Eject refuses).
     const reviewIo = deps.sourceIo ? deps.sourceIo.begin('cleanup', sourceRoot) : 0;
@@ -212,16 +294,24 @@ function createSourceCleanupService(deps) {
     const id = `sc-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
     const eligibleAssets = a.assets.filter(x => x.eligible);
     const byPath = new Map(a.files.map(f => [f.path, f]));
-    reviews.set(id, { id, at: Date.now(), sourceRoot: path.resolve(sourceRoot), assets: eligibleAssets, byPath });
+    reviews.set(id, { id, at: Date.now(), sourceRoot: path.resolve(sourceRoot), rootDev, assets: eligibleAssets, byPath });
+    const breakdown = { raw: 0, jpeg: 0, xmp: 0, video: 0 };
+    for (const f of a.eligible) breakdown[KIND(f.path)]++;
     for (const [k, v] of reviews) if (Date.now() - v.at > REVIEW_TTL_MS) reviews.delete(k);
     const rel = (p) => path.relative(sourceRoot, p);
+    // Blockers stop BOTH methods. A Trash limitation only disables Move to Trash (capability.ok) and a
+    // deletion limitation only Delete Permanently (deleteCapability.ok) — the review stays usable.
+    // (The main window's review, which offers only Move to Trash, keeps the Trash limitation as a blocker.)
     const blockers = [];
-    if (!cap.ok) blockers.push(cap.reason);
+    if (!cap.ok && !separateMethods) blockers.push(cap.reason);
     if (busy) blockers.push(busy);
     return {
       ok: true, reviewId: id,
       source: { root: path.resolve(sourceRoot), label: sourceLabel || path.basename(sourceRoot), volume: cap.volume || null, fsType: cap.fsType || null },
       capability: { ok: cap.ok, reason: cap.reason || null, trashDir: cap.trashDir || null, boot: !!cap.boot, platform: cap.platform, verified: cap.verified },
+      // Delete Permanently: offered separately, never instead of a failed Trash move.
+      deleteCapability: del,
+      breakdown,
       blockers,
       counts: {
         files: a.files.length, eligibleFiles: a.eligible.length, eligibleAssets: eligibleAssets.length,
@@ -236,7 +326,9 @@ function createSourceCleanupService(deps) {
   }
 
   // ── run ──────────────────────────────────────────────────────────────────────
-  async function run(reviewId, { onProgress } = {}) {
+  async function run(reviewId, { onProgress, method = 'trash', confirmDelete = false } = {}) {
+    if (!METHODS.has(method)) return { ok: false, blockers: ['Unknown cleanup method.'] };
+    if (method === 'delete' && confirmDelete !== true) return { ok: false, blockers: ['Permanent deletion needs your explicit confirmation.'] };
     const rv = reviews.get(reviewId);
     if (!rv || Date.now() - rv.at > REVIEW_TTL_MS) return { ok: false, blockers: ['This review has expired — review the source again.'] };
     reviews.delete(reviewId);   // one run per review: a second run must review again
@@ -246,7 +338,13 @@ function createSourceCleanupService(deps) {
     const busy = deps.busyReason(rv.sourceRoot);
     if (busy) return { ok: false, blockers: [busy] };
     const cap = await deps.trash.capability(rv.sourceRoot);
-    if (!cap.ok) return { ok: false, blockers: [cap.reason] };
+    if (method === 'trash' && !cap.ok) return { ok: false, blockers: [cap.reason] };
+    if (method === 'delete') {
+      const del = await deleteCapability(rv.sourceRoot, cap);
+      if (!del.ok) return { ok: false, blockers: [del.reason] };
+      const st = await fsp.stat(rv.sourceRoot).catch(() => null);
+      if (!st || st.dev !== rv.rootDev) return { ok: false, blockers: ['The card is not the volume that was reviewed — review it again.'] };
+    }
     if (!rv.assets.length) return { ok: false, blockers: ['Nothing is eligible for cleanup.'] };
     if (!(await _lock())) return { ok: false, blockers: ['Another AutoIngest window or instance is cleaning a source — try again when it finishes.'] };
     running = rv.sourceRoot;
@@ -255,7 +353,7 @@ function createSourceCleanupService(deps) {
     const id = `sc-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
     const file = path.join(journalDir, `${id}.json`);
     const doc = {
-      schema: SCHEMA, version: 1, id, state: 'running', startedAt: new Date().toISOString(), pid: process.pid,
+      schema: SCHEMA, version: 1, id, state: 'running', method, startedAt: new Date().toISOString(), pid: process.pid,
       source: { root: rv.sourceRoot }, capability: { platform: cap.platform, trashDir: cap.trashDir, volume: cap.volume, fsType: cap.fsType },
       files: [],
     };
@@ -276,6 +374,9 @@ function createSourceCleanupService(deps) {
           for (const m of doc.files.filter(x => x.state === 'planned')) { m.state = 'not-removed'; m.error = 'The source was disconnected'; }
           break;
         }
+        // Delete Permanently: pin each file's identity BEFORE it is hashed; the unlink is refused unless the
+        // file is still exactly that one (inode, size, modification time) — so what is deleted is what was verified.
+        const pinned = method === 'delete' ? new Map(await Promise.all(members.map(async m => [m.path, await fsp.lstat(m.path).catch(() => null)]))) : null;
         // Re-verify the whole asset now — never trust the review's result for a card that may have changed.
         const evidence = await deps.evidence.forSource(deps.userData, rv.sourceRoot);
         const fresh = await deps.eligibility.assess({ sourceRoot: rv.sourceRoot, files: members.map(m => ({ path: m.path, size: m.size })), evidence, io: eligibilityIo() });
@@ -284,6 +385,10 @@ function createSourceCleanupService(deps) {
           for (const m of members) { m.state = 'not-removed'; m.error = `Not verified at cleanup time: ${bad.reason}`; }
           done += members.length; emit('running');
           await _writeJson(file, doc);
+          continue;
+        }
+        if (method === 'delete') {
+          await _deleteAsset(rv, members, fresh, pinned, file, doc, () => { done++; emit('running'); }, () => { trashedCount++; });
           continue;
         }
         for (const m of members) {
@@ -309,12 +414,59 @@ function createSourceCleanupService(deps) {
       doc.summary = _summary(doc.files);
       await _finish(file, doc);
       emit('done');
-      log(`[source-cleanup] ${doc.summary.trashed} file(s) moved to the Trash, ${doc.summary.notRemoved} not removed, ${doc.summary.attention} need attention`);
-      return { ok: true, id, summary: doc.summary, files: doc.files.map(f => ({ rel: path.relative(rv.sourceRoot, f.path), state: f.state, error: f.error || null, trashPath: f.trashPath || null, partialAsset: !!f.partialAsset, size: f.size })) };
+      log(`[source-cleanup] ${method === 'delete' ? `${doc.summary.deleted} file(s) permanently deleted` : `${doc.summary.trashed} file(s) moved to the Trash`}, ${doc.summary.notRemoved} not removed, ${doc.summary.attention} need attention`);
+      return { ok: true, id, method, summary: doc.summary, files: doc.files.map(f => ({ rel: path.relative(rv.sourceRoot, f.path), state: f.state, error: f.error || null, trashPath: f.trashPath || null, partialAsset: !!f.partialAsset, size: f.size })) };
     } finally {
       running = null;
       if (deps.sourceIo) deps.sourceIo.end(ioToken);
       await _unlock();
+    }
+  }
+
+  /**
+   * Permanently deletes ONE verified asset's files, one by one. Each file: last checks → journal the intent
+   * with its evidence (durable) → unlink → confirm it is gone → journal the outcome. Stops the asset at the
+   * first file that cannot be deleted (the rest stay on the card).
+   */
+  async function _deleteAsset(rv, members, fresh, pinned, file, doc, onDone, onDeleted) {
+    const byPath = new Map(fresh.files.map(r => [r.path, r]));
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i];
+      const fr = byPath.get(path.resolve(m.path));
+      const pin = pinned && pinned.get(m.path);
+      const refusal = await _deleteRefusal(rv, m, fr, pin);
+      if (refusal) {
+        const kept = members.slice(i);
+        for (const k of kept) { k.state = 'not-removed'; k.error = k === m ? `Kept: ${refusal}` : `Kept with ${path.basename(m.path)}: ${refusal}`; onDone(); }
+        if (i > 0) for (const g of members.slice(0, i)) g.partialAsset = true;
+        await _writeJson(file, doc);
+        return;
+      }
+      // the evidence journaled is the identity that was verified (pinned before hashing, re-checked just now)
+      m.evidence = { verified: fr.verified, dest: fr.dest, size: pin.size, ino: pin.ino, dev: pin.dev, mtimeMs: Math.round(pin.mtimeMs), at: new Date().toISOString() };
+      m.dest = fr.dest;
+      m.state = 'deleting';
+      await _writeJson(file, doc);           // intent + evidence are durable before the irreversible step
+      try {
+        await fsp.unlink(m.path);
+        const still = await fsp.lstat(m.path).catch(err => (err.code === 'ENOENT' ? null : err));
+        if (still) throw new Error('The file is still on the card after deletion');
+        m.state = 'deleted';
+        onDeleted();
+      } catch (err) {
+        const st = await fsp.lstat(m.path).catch(() => null);
+        if (st) { m.state = 'not-removed'; m.error = `Could not delete: ${err.code || 'error'}`; }
+        else { m.state = 'needs-attention'; m.error = 'Deletion reported an error but the file is gone — check the card'; }
+      }
+      onDone();
+      await _writeJson(file, doc);
+      if (deps.testHooks && typeof deps.testHooks.crashAfterDelete === 'function') deps.testHooks.crashAfterDelete(doc.files.filter(f => f.state === 'deleted').length);
+      if (m.state !== 'deleted') {
+        for (const rest of members.slice(i + 1)) { rest.state = 'not-removed'; rest.error = `Kept: ${path.basename(m.path)} could not be deleted`; onDone(); }
+        for (const g of members.slice(0, i)) g.partialAsset = true;
+        await _writeJson(file, doc);
+        return;
+      }
     }
   }
 

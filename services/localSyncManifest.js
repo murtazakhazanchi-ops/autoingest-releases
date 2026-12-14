@@ -15,7 +15,7 @@ const MANIFEST_FILE  = 'event.sync.json';
  * @param {object} manifest        Manifest data to persist.
  * @returns {Promise<{ ok: boolean, path: string }>}
  */
-async function writeManifest(localEventPath, manifest) {
+async function _writeManifestNow(localEventPath, manifest) {
   if (!localEventPath || typeof localEventPath !== 'string') {
     throw new Error('localSyncManifest.writeManifest: invalid localEventPath');
   }
@@ -66,7 +66,7 @@ async function readManifest(localEventPath) {
  *            reason?: string }} job
  * @returns {Promise<{ ok: boolean, path: string }>}
  */
-async function appendJob(localEventPath, job) {
+async function _appendJobNow(localEventPath, job) {
   if (!localEventPath || typeof localEventPath !== 'string') {
     throw new Error('localSyncManifest.appendJob: invalid localEventPath');
   }
@@ -188,7 +188,7 @@ async function getResolvedFile(localEventPath, importId, relPath) {
  * @param {{relPath:string, finalRelPath:string, size:number, checksum:string}[]} entries
  * @returns {Promise<{ ok: boolean, path?: string }>}
  */
-async function reserveResolvedFiles(localEventPath, importId, entries) {
+async function _reserveResolvedFilesNow(localEventPath, importId, entries) {
   if (!Array.isArray(entries) || entries.length === 0) return { ok: false };
 
   const dir      = path.join(localEventPath, AUTOINGEST_DIR);
@@ -226,4 +226,32 @@ async function reserveResolvedFiles(localEventPath, importId, entries) {
   return { ok: true, path: filePath };
 }
 
-module.exports = { writeManifest, readManifest, appendJob, getResolvedFile, reserveResolvedFiles };
+// Parallel imports: two jobs may finish into the same event at once. Every read-modify-write of one event's
+// manifest is chained per event folder, so no writer can drop another's job or reservation.
+const _chains = new Map();   // resolved localEventPath → tail promise
+function _serialized(fn) {
+  return (localEventPath, ...rest) => {
+    const key = typeof localEventPath === 'string' ? path.resolve(localEventPath) : String(localEventPath);
+    const prev = _chains.get(key) || Promise.resolve();
+    const run = prev.then(() => fn(localEventPath, ...rest), () => fn(localEventPath, ...rest));
+    const tail = run.catch(() => {});
+    _chains.set(key, tail);
+    tail.then(() => { if (_chains.get(key) === tail) _chains.delete(key); });
+    return run;
+  };
+}
+const writeManifest = _serialized(_writeManifestNow);
+const appendJob = _serialized(_appendJobNow);
+const reserveResolvedFiles = _serialized(_reserveResolvedFilesNow);
+/**
+ * Read-modify-write of one event's manifest inside the same per-event chain: `fn(manifest)` returns the new
+ * manifest, or null to leave it unchanged. No concurrent append/reservation can be lost in between.
+ * @param {string} localEventPath
+ * @param {(manifest: object|null) => object|null} fn
+ */
+const updateManifest = _serialized(async (localEventPath, fn) => {
+  const next = fn(await readManifest(localEventPath));
+  return next ? _writeManifestNow(localEventPath, next) : null;
+});
+
+module.exports = { writeManifest, readManifest, updateManifest, appendJob, getResolvedFile, reserveResolvedFiles };

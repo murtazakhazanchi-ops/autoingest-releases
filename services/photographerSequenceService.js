@@ -430,8 +430,14 @@ async function _applyRenamesInDir(baseDir, ordered) {
  *   produced for it
  */
 async function updateManifestAfterRename(localEventPath, scopedRenameMap) {
-  const manifest = await localSyncManifest.readManifest(localEventPath);
-  if (!manifest || !Array.isArray(manifest.jobs) || manifest.jobs.length === 0) return;
+  // One read-modify-write inside the manifest's per-event chain: a concurrent import's appended sync job is
+  // never dropped by this rewrite (parallel imports).
+  await localSyncManifest.updateManifest(localEventPath, (manifest) => _renamedManifest(manifest, scopedRenameMap));
+}
+
+/** The manifest with renamed photographer folders applied to every job's file list, or null if unchanged. */
+function _renamedManifest(manifest, scopedRenameMap) {
+  if (!manifest || !Array.isArray(manifest.jobs) || manifest.jobs.length === 0) return null;
 
   const scopeEntries = [...scopedRenameMap.entries()].map(([scopeKey, rmap]) => ({
     segs: scopeKey === EVENT_ROOT_KEY ? [] : scopeKey.split('/'),
@@ -481,8 +487,8 @@ async function updateManifestAfterRename(localEventPath, scopedRenameMap) {
     return updatedJob;
   });
 
-  if (!changed) return;
-  await localSyncManifest.writeManifest(localEventPath, { ...manifest, jobs: updatedJobs });
+  if (!changed) return null;
+  return { ...manifest, jobs: updatedJobs };
 }
 
 /**

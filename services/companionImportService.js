@@ -35,6 +35,26 @@ const QUEUE_POLL_MS = 500;
 /** A finished import stays in the background list this long (so its outcome is visible after the card is gone). */
 const BACKGROUND_KEEP_MS = 10 * 60 * 1000;
 const NO_SOURCE_IO = { begin: () => 0, end: () => {} };
+/** Card imports that may COPY at the same time (each card's own reader; the destination is shared). */
+const SELF_LOCK_RECHECKS = 20;        // × SELF_LOCK_RECHECK_MS: this computer's own just-finished import releasing its lock
+const SELF_LOCK_RECHECK_MS = 250;
+const MAX_ACTIVE = 2;
+/** Parallel file copies per job while another card is copying too (alone: the engine's adaptive 2–4). */
+const SHARED_COPY_CONCURRENCY = 2;
+/** Operator-activity kind of a menu-bar import's source phase (other menu-bar jobs do not wait for it). */
+const TRACK_KIND = 'companion-import';
+/** A stand-in control for tests that inject no engine factory. */
+function _localControl() {
+  let paused = false, aborted = false, reason = null, waiters = [];
+  const wake = () => { const w = waiters; waiters = []; w.forEach(f => f()); };
+  return {
+    get paused() { return paused; }, get aborted() { return aborted; }, get reason() { return reason; }, maxConcurrency: null,
+    setPaused(v) { const was = paused; paused = !!v; if (was && !paused) wake(); },
+    waitIfPaused() { return paused ? new Promise(r => waiters.push(r)) : Promise.resolve(); },
+    abort(why = 'user') { if (!aborted) reason = why; aborted = true; paused = false; wake(); },
+    reset() { paused = false; aborted = false; reason = null; wake(); },
+  };
+}
 const SAFE_NAME = (n) => typeof n === 'string' && n.length > 0 && !/[\\/]/.test(n) && n !== '.' && n !== '..';
 
 /**
@@ -57,22 +77,30 @@ const SAFE_NAME = (n) => typeof n === 'string' && n.length > 0 && !/[\\/]/.test(
  * @param {() => boolean} [deps.canStart]   no other AutoIngest import/sync/transfer/checksum in flight
  * @param {(plan: object) => Promise<string|null>|string|null} [deps.verifySource]  null when the card is still the
  *        planned one; otherwise the refusal reason ('source-detached' / 'source-changed')
+ * @param {() => object} [deps.createControl]  fileManager.createCopyControl — this job's own pause/resume/abort
+ * @param {(eventPath: string, sinceMs: number) => string} [deps.statusAfterFailure]  eventTxCoordinator rule: the
+ *        status a failed event may set without overriding another job importing into the same event
  */
 function createCompanionImportService(deps0) {
   const deps = { sourceIo: NO_SOURCE_IO, ...deps0 };
   const log = deps.log || (() => {});
   const track = deps.track || ((kind, fn) => fn);
   const canStart = deps.canStart || (() => true);
+  const createControl = deps.createControl || _localControl;
   /** queued source transfers, in order: { op, queuedToken, start, cancel } */
   const _queue = [];
+  const _holding = new Set();   // started, not yet finished (copy, verify, transaction AND metadata)
   /** every op until it has finished and aged out (background metadata list) */
   const _all = new Set();
   let _seq = 0;
   let _pumpTimer = null;
-  let _tracking = false;
+  let _tracking = 0;
   /** sourceId → operation (kept after it ends, so a reopened popup still shows the outcome) */
   const _ops = new Map();
-  let _running = null;
+  /** ops whose SOURCE phase is running (at most MAX_ACTIVE), in start order */
+  const _active = new Set();
+  /** Local First mirror setup per event, one at a time (two jobs may target one event) */
+  const _eventLocks = new Map();
   let _pushTimer = null;
   const _lfPending = new Map();     // metadata batchId → pending Local First manifest
   const _metaEarly = new Map();     // batchId → terminal outcome that arrived before the commit returned
@@ -89,10 +117,15 @@ function createCompanionImportService(deps0) {
     const copying = op.stage === 'copying';
     const stats = op.tracker.view(copying);
     return {
-      id: op.id, kind: op.kind, state: op.state, stage: op.stage, reason: op.reason, detail: op.detail,
+      id: op.id, sourceId: op.sourceId, kind: op.kind, state: op.state, stage: op.stage, reason: op.reason, detail: op.detail,
       mode: op.mode, decision: op.decision ? { ...op.decision, folders: [...op.decision.folders] } : null,
       startedAt: op.startedAt, finishedAt: op.finishedAt, current: op.current,
       sourceReleased: op.sourceReleased, queuePosition: op.stage === 'queued' ? _queue.findIndex(q => q.op === op) + 1 : 0,
+      queueReason: op.stage === 'queued' ? op.queueReason || null : null,
+      paused: !!(op.control && op.control.paused && !op.sourceReleased), cancelling: !!op.cancelRequested,
+      canPause: !op.sourceReleased && op.stage === 'copying' && !op.cancelRequested,
+      canCancel: !op.sourceReleased && !op.finishedAt && !op.cancelRequested && op.stage !== 'finalizing',
+      sourceLabel: op.sourceLabel,
       totals: { totalBytes: stats.totalBytes, transferredBytes: stats.transferredBytes, processedBytes: stats.processedBytes,
         copiedBytes: stats.copiedBytes, skippedBytes: stats.skippedBytes, failedBytes: stats.failedBytes, files: stats.files },
       speedBps: stats.speedBps, etaSec: stats.etaSec, calculating: stats.calculating, stalled: stats.stalled,
@@ -107,12 +140,83 @@ function createCompanionImportService(deps0) {
   }
 
   /** True while a SOURCE transfer runs or one is queued (metadata writing in the background does not count). */
-  const isRunning = () => !!_running || _queue.length > 0;
-  const runningSourceId = () => (_running ? _running.sourceId : null);
+  const isRunning = () => _active.size > 0 || _queue.length > 0;
+  const runningSourceIds = () => [..._active].map(op => op.sourceId);
+  const runningSourceId = () => runningSourceIds()[0] || null;
+  /** A new job would wait (both copy slots taken, a job already queued, or other AutoIngest work). */
+  const wouldQueue = () => _queue.length > 0 || _active.size >= MAX_ACTIVE || !canStart();
   /** True while THIS card has an import copying from it or queued for it. */
-  const hasSourceWork = (sourceId) => (!!_running && _running.sourceId === sourceId) || _queue.some(q => q.op.sourceId === sourceId);
-  /** True while this service holds an operator-activity 'import' (its own source phase). */
-  const isTracking = () => _tracking;
+  const hasSourceWork = (sourceId) => [..._active].some(op => op.sourceId === sourceId) || _queue.some(q => q.op.sourceId === sourceId);
+  /** True while this service holds an operator-activity (a source phase of its own). */
+  const isTracking = () => _tracking > 0;
+
+  /** Every running job's copy shares the destination: two at once each copy fewer files in parallel. */
+  function _rebalance() {
+    const cap = _active.size > 1 ? SHARED_COPY_CONCURRENCY : null;
+    for (const op of _active) if (op.control) op.control.maxConcurrency = cap;
+  }
+
+  /** (event, photographer) destinations of a job: two jobs writing the SAME photographer folder never overlap. */
+  const _scopes = (op) => new Set((op.scopes || []));
+  function _conflictsWithActive(op) {
+    const mine = _scopes(op);
+    for (const a of _active) {
+      if (a.sourceId === op.sourceId) return 'same-card';
+      for (const k of _scopes(a)) if (mine.has(k)) return 'same-destination';
+    }
+    // An import that has released its card still owns its event/photographer folders until it FINISHES: a
+    // direct-NAS import holds that folder's archive lock through its metadata writes. A second import into the
+    // same folder waits for it here instead of meeting this computer's own lock.
+    for (const a of _holding) {
+      if (a === op || _active.has(a)) continue;
+      for (const k of _scopes(a)) if (mine.has(k)) return 'same-destination';
+    }
+    return null;
+  }
+  /** Why this op cannot start now (null = it may start). */
+  function _blockReason(op) {
+    if (_active.size >= MAX_ACTIVE) return 'two-copying';
+    const c = _conflictsWithActive(op);
+    if (c) return c;
+    if (!canStart()) return 'other-work';
+    return null;
+  }
+
+  /** Pause / resume this card's copy only (between files — a file being copied finishes first). */
+  function pause(sourceId) {
+    const op = [..._active].find(o => o.sourceId === sourceId);
+    if (!op || !op.control || op.stage !== 'copying' || op.cancelRequested) return { ok: false, reason: 'not-copying' };
+    op.control.setPaused(true); op.pausedAt = Date.now();
+    log('[companion-import] paused by the operator');
+    _push();
+    return { ok: true };
+  }
+  function resume(sourceId) {
+    const op = [..._active].find(o => o.sourceId === sourceId);
+    if (!op || !op.control || !op.control.paused) return { ok: false, reason: 'not-paused' };
+    op.control.setPaused(false); op.pausedAt = null;
+    log('[companion-import] resumed by the operator');
+    _push();
+    return { ok: true };
+  }
+  /**
+   * Cancels this card's import only. Queued: removed before any copy. Copying: this job's copy stops after
+   * the files in flight (each is verified or discarded — never a half file under its name); the event's
+   * transaction is rolled back as for any stopped import (event.json is never committed for it). Other
+   * cards' imports are not touched.
+   */
+  function cancel(sourceId) {
+    if (_queue.some(q => q.op.sourceId === sourceId)) return cancelQueued(sourceId, 'cancelled');
+    const op = [..._active].find(o => o.sourceId === sourceId);
+    if (!op) return { ok: false, reason: 'not-running' };
+    if (op.stage === 'finalizing') return { ok: false, reason: 'finalizing' };
+    op.cancelRequested = true;
+    if (op._resolveDecision) { const r = op._resolveDecision; op._resolveDecision = null; r('cancel'); }
+    if (op.control) op.control.abort('user');
+    log('[companion-import] cancel requested by the operator');
+    _push();
+    return { ok: true };
+  }
 
   /** The operator's answer to a pending decision (popup). */
   function decide(sourceId, choice) {
@@ -139,13 +243,22 @@ function createCompanionImportService(deps0) {
     return freeze(copy);
   }
 
+  /** Starts every queued job that may start now, in order (a blocked job does not hold back a later one). */
   function _pump() {
-    if (_running || !_queue.length || _pumpTimer) return;
-    if (!canStart()) { _pumpTimer = setTimeout(() => { _pumpTimer = null; _pump(); }, QUEUE_POLL_MS); return; }
-    const next = _queue.shift();
-    deps.sourceIo.end(next.queuedToken);
-    _running = next.op;          // claimed synchronously: nothing else can start in between
-    next.start();
+    if (_pumpTimer) return;
+    let waiting = false;
+    for (let i = 0; i < _queue.length;) {
+      const q = _queue[i];
+      const why = _blockReason(q.op);
+      if (why) { if (q.op.queueReason !== why) { q.op.queueReason = why; _push(); } waiting = true; i++; continue; }
+      _queue.splice(i, 1);
+      deps.sourceIo.end(q.queuedToken);
+      _active.add(q.op);
+      _holding.add(q.op);          // claimed synchronously: nothing else can take this slot in between
+      _rebalance();
+      q.start();
+    }
+    if (waiting && _queue.length) _pumpTimer = setTimeout(() => { _pumpTimer = null; _pump(); }, QUEUE_POLL_MS);
   }
 
   /** Cancels a queued (not yet started) import for this card. */
@@ -177,6 +290,9 @@ function createCompanionImportService(deps0) {
       reason: null, detail: null, mode: null, decision: null, startedAt: Date.now(), finishedAt: null, current: -1,
       sourceLabel: (plan.source && plan.source.label) || 'Memory card', sourceReleased: false, sourceReleasedAt: null,
       tracker: createTransferTracker({ statSize: deps.statSize }),
+      control: createControl(), cancelRequested: false, queueReason: null,
+      // folded like the filesystem: "Ali" and "ali" are one photographer folder on macOS
+      scopes: plan.batches.map(b => `${path.resolve(b.eventPath)}\u0000${b.photographer}`.normalize('NFC').toLowerCase()),
       events: plan.batches.map(b => ({ eventId: b.eventId, photographer: b.photographer, status: 'waiting', error: null, metadata: null, batchId: null, sync: null })),
     };
     const sizeBySrc = new Map();
@@ -189,13 +305,15 @@ function createCompanionImportService(deps0) {
     let sampler = null;
     let sourceToken = 0;
     const releaseSource = () => {
-      if (_running === op) _running = null;
+      if (_active.delete(op)) _rebalance();
+      if (op.control && op.control.paused) op.control.setPaused(false);
       if (sourceToken) { deps.sourceIo.end(sourceToken); sourceToken = 0; }
       if (!op.sourceReleased) { op.sourceReleased = true; op.sourceReleasedAt = Date.now(); }
       setImmediate(_pump);
     };
     const finish = (state, reason = null, detail = null) => {
       op.state = state; op.reason = reason; op.detail = detail; op.finishedAt = Date.now();
+      _holding.delete(op);
       if (state === 'refused' || state === 'failed') op.stage = state;
       if (sampler) { clearInterval(sampler); sampler = null; }
       releaseSource();
@@ -204,8 +322,10 @@ function createCompanionImportService(deps0) {
     };
 
     // ── wait for this card's turn (another card's source transfer, or other AutoIngest work) ──
-    if (_running || _queue.length || !canStart()) {
+    const blocked = _queue.length ? 'queue' : _blockReason(op);
+    if (blocked) {
       op.stage = 'queued';
+      op.queueReason = blocked === 'queue' ? 'two-copying' : blocked;
       _push();
       const turn = await new Promise((resolve) => {
         _queue.push({ op, queuedToken: deps.sourceIo.begin('queued', plan.source && plan.source.path), start: () => resolve('go'), cancel: (why) => resolve(why) });
@@ -213,9 +333,13 @@ function createCompanionImportService(deps0) {
       });
       if (turn !== 'go') return finish('refused', turn);
       op.stage = 'preparing';
+      op.queueReason = null;
     } else {
-      _running = op;
+      _active.add(op);
+      _holding.add(op);
+      _rebalance();
     }
+    if (op.cancelRequested) return finish('refused', 'cancelled');
     // The card must still be the card this job was planned for (attached, same volume identity).
     if (deps.verifySource) {
       const why = await Promise.resolve(deps.verifySource(plan)).catch(() => 'source-detached');
@@ -225,13 +349,13 @@ function createCompanionImportService(deps0) {
     _push();
     let phase;
     try {
-      _tracking = true;
-      phase = await track('import', () => _sourcePhase(plan, op, sizeBySrc, finish, (s) => { sampler = s; }))();
+      _tracking++;
+      phase = await track(TRACK_KIND, () => _sourcePhase(plan, op, sizeBySrc, finish, (s) => { sampler = s; }))();
     } catch (err) {
       log(`[companion-import] failed: ${(err && (err.code || err.name)) || 'error'}`);   // never the message: it can carry paths
       return finish('failed', 'error', ImportSessionRunner.cleanMessage(err).slice(0, 200));
     } finally {
-      _tracking = false;
+      _tracking--;
     }
     if (phase.terminal) return phase.terminal;
     // ── Phase A is over: no source reads remain for this import. Release the card; metadata continues. ──
@@ -261,8 +385,10 @@ function createCompanionImportService(deps0) {
       : statuses.every(s => s === 'completed' || s === 'completed-with-errors') ? 'completed-with-errors'
       : statuses.some(s => s === 'completed' || s === 'completed-with-errors') ? 'partial' : 'failed';
     op.stage = 'done';
-    log(`[companion-import] ${state}: ${statuses.join(',')}`);
-    return finish(state, result.fatal || null);
+    // The operator's own cancel is reported as such (never as a failure of the card or the archive).
+    const final = op.cancelRequested && state === 'failed' ? 'cancelled' : state;
+    log(`[companion-import] ${final}: ${statuses.join(',')}`);
+    return finish(final, op.cancelRequested ? 'cancelled' : (result.fatal || null));
   }
 
   /** Phase A: everything that needs the source card — pre-flight, copy, verify, durable transaction. */
@@ -304,11 +430,16 @@ function createCompanionImportService(deps0) {
 
     // busy archive folder: the operator decides in the companion (never cleared automatically)
     if (importMode === 'direct-nas' && archSt.nasRoot) {
+      let selfRechecks = 0;
       for (;;) {
         const lc = await deps.checkLocks({ fileJobs: items.flatMap(i => i.fileJobs) });
         const blocked = (lc && lc.blocked) || [];
         if (!blocked.length) break;
         const sameDevice = !!lc.currentDeviceName && blocked.every(x => x.lockedBy === lc.currentDeviceName);
+        // Parallel imports: a job queued behind another card writing the SAME folder starts the moment that card
+        // is released — its archive lock is being released at that moment. Re-check briefly before asking the
+        // operator; a lock that stays (e.g. left by a crash) is still never cleared automatically.
+        if (sameDevice && selfRechecks < SELF_LOCK_RECHECKS) { selfRechecks++; await new Promise(r => setTimeout(r, SELF_LOCK_RECHECK_MS)); continue; }
         const choice = await _waitDecision(op, {
           kind: 'archive-busy', sameDevice, device: sameDevice ? lc.currentDeviceName : (blocked[0].lockedBy || null),
           folders: [...new Set(blocked.map(x => x.photographerFolderName).filter(Boolean))].slice(0, 12),
@@ -335,11 +466,26 @@ function createCompanionImportService(deps0) {
     setSampler(setInterval(() => { op.tracker.sample().then(_push, () => {}); }, SAMPLE_MS));
     const indexOf = (it) => items.indexOf(it);
     const result = await ImportSessionRunner.run({ events: items, hasBlocking: false }, {
-      shouldStop: async () => (sourceMeta.path && !(await deps.dirExists(sourceMeta.path)) ? 'source-disconnected' : null),
+      shouldStop: async () => (op.cancelRequested ? 'cancelled'
+        : sourceMeta.path && !(await deps.dirExists(sourceMeta.path)) ? 'source-disconnected' : null),
       isSourceAlive: async () => (sourceMeta.path ? !!(await deps.dirExists(sourceMeta.path)) : true),
-      prepareEvent: (it) => _prepareEvent(it, importMode, archSt),
-      markInProgress: async (it, prepared) => { await deps.updateEventJson(prepared.txEventPath, { status: 'in-progress' }); },
-      onEventFailed: async (it, prepared) => { if (prepared) await deps.updateEventJson(prepared.txEventPath, { status: 'created' }); },
+      prepareEvent: (it) => _withEventLock(it.eventPath, () => _prepareEvent(it, importMode, archSt)),
+      markInProgress: async (it, prepared) => {
+        it._startedAt = Date.now();
+        // the status to restore if this import fails: what the event was before it (an event with earlier
+        // imports stays complete) — never a transient 'in-progress' left by another job
+        const before = await Promise.resolve(deps.readEventJson(prepared.txEventPath)).catch(() => null);
+        it._prevStatus = before && before.status && before.status !== 'in-progress' ? before.status : 'created';
+        await deps.updateEventJson(prepared.txEventPath, { status: 'in-progress' });
+      },
+      // Never 'created' over another job that is importing into (or just completed) the same event.
+      onEventFailed: async (it, prepared) => {
+        if (!prepared) return;
+        if (deps.writeStatusAfterFailure) { await deps.writeStatusAfterFailure(prepared.txEventPath, it._startedAt || 0, it._prevStatus || 'created'); return; }
+        const s = deps.statusAfterFailure ? deps.statusAfterFailure(prepared.txEventPath, it._startedAt || 0) : 'created';
+        const status = s === 'created' ? (it._prevStatus || 'created') : s;
+        await deps.updateEventJson(prepared.txEventPath, { status });
+      },
       onEventStart: (it) => {
         const i = indexOf(it);
         op.current = i; op.stage = 'copying';
@@ -367,6 +513,7 @@ function createCompanionImportService(deps0) {
           onCopyStart: (c) => op.tracker.onCopyStart(c),
           onCopyEnd: (c) => op.tracker.onCopyEnd(c),
           onMetadata: (p) => _onMetadata(op, i, p),
+          control: op.control,   // THIS job's pause / resume / cancel — never another card's
         };
         const summary = await deps.commit({
           fileJobs: prepared.txFileJobs, eventJsonPath: prepared.txEventPath,
@@ -387,6 +534,17 @@ function createCompanionImportService(deps0) {
       },
     });
     return { result, items };
+  }
+
+  /** Runs fn for one event at a time (Local First mirror setup of two jobs into the same event). */
+  function _withEventLock(eventPath, fn) {
+    const key = path.resolve(eventPath);
+    const prev = _eventLocks.get(key) || Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.catch(() => {});
+    _eventLocks.set(key, tail);
+    tail.then(() => { if (_eventLocks.get(key) === tail) _eventLocks.delete(key); });
+    return run;
   }
 
   /** Local First mirror + destination remap — the workspace's _sessPrepareEvent rule. */
@@ -493,7 +651,7 @@ function createCompanionImportService(deps0) {
    */
   function forget(sourceId) {
     if (_queue.some(q => q.op.sourceId === sourceId)) cancelQueued(sourceId, 'source-detached');
-    if (_running && _running.sourceId === sourceId) return;
+    if ([..._active].some(op => op.sourceId === sourceId)) return;
     _ops.delete(sourceId);
   }
 
@@ -519,9 +677,13 @@ function createCompanionImportService(deps0) {
   }
 
   /** Path-free queue (in order) — card label and event names only. */
-  function queueView() { return _queue.map((q, i) => ({ position: i + 1, sourceId: q.op.sourceId, sourceLabel: q.op.sourceLabel, events: q.op.events.map(e => e.eventId) })); }
+  function queueView() { return _queue.map((q, i) => ({ position: i + 1, sourceId: q.op.sourceId, sourceLabel: q.op.sourceLabel, reason: q.op.queueReason || null, events: q.op.events.map(e => e.eventId) })); }
 
-  return { run, view, decide, isRunning, runningSourceId, hasSourceWork, isTracking, cancelQueued, forget, backgroundView, queueView };
+  /** Path-free list of every card whose import is copying right now (independent progress for each). */
+  function activeView() { return [..._active].map(op => view(op.sourceId)).filter(Boolean); }
+
+  return { run, view, decide, isRunning, wouldQueue, runningSourceId, runningSourceIds, hasSourceWork, isTracking, cancelQueued, cancel, pause, resume,
+    forget, backgroundView, queueView, activeView, MAX_ACTIVE, TRACK_KIND };
 }
 
 module.exports = { createCompanionImportService };

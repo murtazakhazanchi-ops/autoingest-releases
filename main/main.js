@@ -26,7 +26,7 @@ const fsp  = require('fs').promises;
 const { execFile } = require('child_process');
 const { detectMemoryCards, listAllDrives } = require('./driveDetector');
 const { scanMediaRecursive, getShallowFolderTree, readDirectory, buildCardFolderTree } = require('./fileBrowser');
-const { copyFiles, copyFileJobs, setPaused, getFileHash, abortCopy } = require('./fileManager');
+const { copyFiles, copyFileJobs, setPaused, getFileHash, abortCopy, createCopyControl } = require('./fileManager');
 const { getThumbnail, shutdownWorkers } = require('../services/thumbnailer');
 const listManager  = require('./listManager');
 const aliasEngine  = require('./aliasEngine');
@@ -41,6 +41,7 @@ const settings        = require('../services/settings');
 const mxControlService = require('../services/mxControlService');
 const windowRegistry   = require('../services/windowRegistry');
 const operatorActivity = require('../services/operatorActivity');
+const eventTx = require('../services/eventTxCoordinator').createEventTxCoordinator();
 const { createSourceMonitor } = require('../services/sourceMonitorService');
 const companionService = require('../services/companionService');
 // Canonical Representation Audit, L1 (2026-08-11): the ONE path-containment
@@ -157,7 +158,15 @@ function loadImportIndex() {
   }
 }
 
-async function saveImportIndex() {
+// Two imports may finish at the same moment (parallel menu-bar jobs): saves are chained so two writers
+// never share the tmp file, and every save writes the in-memory index as it is when its turn comes.
+let _importIndexSaveChain = Promise.resolve();
+function saveImportIndex() {
+  const next = _importIndexSaveChain.then(_saveImportIndexNow, _saveImportIndexNow);
+  _importIndexSaveChain = next.catch(() => {});
+  return next;
+}
+async function _saveImportIndexNow() {
   const tmp = IMPORT_INDEX_PATH + '.tmp';
   try {
     await fsp.writeFile(tmp, JSON.stringify(importIndex), 'utf8');
@@ -411,7 +420,7 @@ function _startCompanion() {
   if (process.env.AUTOINGEST_DISABLE_COMPANION === '1' || !settings.getCompanionEnabled()) return;
   try {
     companionService.init({
-      monitor: sourceMonitor, openApp: _openAutoIngest, log,
+      monitor: sourceMonitor, openApp: _openAutoIngest, openMetadata: _openMetadataManagement, metadataSummary: () => exifService.queueSummary(), log,
       // EQI-1 Event Dump: file-level "already imported" (the same global index the workspace uses)
       // and the photographer list the operator chooses from.
       isImported: (name, size) => typeof name === 'string' && Number.isFinite(size)
@@ -437,6 +446,16 @@ function _startCompanion() {
           return _countedImport(() => _commitImportTransaction({ sender: null }, params, hooks));
         },
         readEventJson: (p) => _readEventJson(p).catch(() => null),
+        // Parallel imports: every menu-bar job owns its copy control (pause / resume / cancel only that card),
+        // and a failed event's status never overrides another job importing into the same event.
+        createControl: () => createCopyControl(),
+        statusAfterFailure: (eventPath, sinceMs) => eventTx.statusAfterFailure(eventPath, sinceMs),
+        // the failed event's status, decided INSIDE the serialized event.json write (never stale vs a concurrent
+        // transaction settling the same event); fallback = what the event was before this import
+        writeStatusAfterFailure: (eventPath, sinceMs, fallback) => updateEventJsonAtomic(path.join(eventPath, 'event.json'), () => {
+          const st = eventTx.statusAfterFailure(eventPath, sinceMs);
+          return { status: st === 'created' ? (fallback || 'created') : st, updatedAt: Date.now() };
+        }),
         ensureLocalMirror: (params) => localMirrorService.ensureLocalMirror(params),
         updateEventJson: (p, patch) => updateEventJson(p, patch),
         checkLocks: (args) => _checkDirectArchiveLocks(args),
@@ -457,6 +476,27 @@ function _startCompanion() {
   } catch (err) {
     log(`[main] companion failed to start: ${err.message}`);
   }
+}
+
+// The companion's metadata status bar: AutoIngest's window forward, then its existing Metadata Management
+// (the dashboard Metadata tile's own action). Only ever on the operator's click; the renderer is unchanged.
+const _METADATA_OPEN_TRIES = 240;   // × 500 ms: up to 2 minutes for the operator to pass the profile splash
+const _METADATA_OPEN_RETRY_MS = 500;
+function _openMetadataManagement() {
+  _openAutoIngest();
+  const attempt = (n) => {
+    const w = windowRegistry.getMainWindow();
+    if (w && !w.isDestroyed() && !w.webContents.isLoading()) {
+      // The main window's own opener (renderer.js openMetadataSyncModal) once that renderer has loaded — the same
+      // action as its dashboard tile, with no renderer change. Retried while the profile splash is still open.
+      w.webContents.executeJavaScript("(() => { if (typeof openMetadataSyncModal !== 'function' || !document.getElementById('metadataSyncModal')) return false; openMetadataSyncModal(); return true; })()")
+        .then((ok) => { if (!ok && n < _METADATA_OPEN_TRIES) setTimeout(() => attempt(n + 1), _METADATA_OPEN_RETRY_MS); })
+        .catch(() => {});
+      return;
+    }
+    if (n < _METADATA_OPEN_TRIES) setTimeout(() => attempt(n + 1), _METADATA_OPEN_RETRY_MS);
+  };
+  attempt(0);
 }
 
 // Brings AutoIngest's own window forward: the main window if it exists (restored if
@@ -930,8 +970,9 @@ async function importFileJobs(event, fileJobs, onTeamProgress = null, hooks = nu
 
   log(`Import (jobs) completed: copied=${result.copied} skipped=${result.skipped} errors=${result.errors}`);
 
-  // Store for optional post-import checksum verification
-  lastImportedFiles = result.copiedFiles || [];
+  // Store for optional post-import checksum verification (the main window's Deep Verify — a menu-bar
+  // job, which may run beside another, never replaces it).
+  if (!(hooks && hooks.control)) lastImportedFiles = result.copiedFiles || [];
 
   // Size check is always performed by verifyFile() inside copyFileJobs.
   result.integrity = 'verified';
@@ -1329,9 +1370,20 @@ async function _commitImportTransactionCore(event, {
       + `0 of ${fileJobs.length} file${fileJobs.length !== 1 ? 's' : ''} copied and nothing was written. Select the source again and retry.`);
   }
 
+  // Parallel imports: another transaction may be importing into this same event right now.
+  let _evTx = null;
   const restoreCreatedStatus = async () => {
     if (!eventJsonPath) return;
     const jsonPath = path.join(eventJsonPath, 'event.json');
+
+    // Another transaction ran on this event during ours: restoring our start snapshot would erase what it
+    // committed. Only the status is corrected (in-progress while it runs, complete after it committed).
+    const concurrentStatus = eventTx.rollbackStatus(_evTx);
+    if (concurrentStatus) {
+      await updateEventJsonAtomic(jsonPath, () => ({ status: concurrentStatus, updatedAt: Date.now() }));
+      hidePathBestEffort(jsonPath).catch(() => {});
+      return;
+    }
 
     if (originalEventJson && typeof originalEventJson === 'object') {
       // Restore every field to its pre-import snapshot, routed through the shared
@@ -1351,6 +1403,9 @@ async function _commitImportTransactionCore(event, {
   // Declared before the outer try so both are reachable by the inner catch and outer catch.
   const _directNasLocks      = [];
   const heartbeatAbortSignal = { aborted: false, reason: null };
+  // A menu-bar job stops only its OWN copy (hooks.control); the main window's run uses the default control.
+  const _abortThisCopy = (why) => ((hooks && hooks.control) ? hooks.control.abort(why) : abortCopy(why));
+  _evTx = eventTx.begin(eventJsonPath);
 
   try {
     if (eventJsonPath) {
@@ -1385,14 +1440,14 @@ async function _commitImportTransactionCore(event, {
                 heartbeatAbortSignal.aborted = true;
                 heartbeatAbortSignal.reason  = r.reason;
                 clearInterval(heartbeatTimer);
-                abortCopy('lock-lost'); // signals copyFileJobs to skip remaining files
+                _abortThisCopy('lock-lost'); // signals copyFileJobs to skip remaining files
               }
             }).catch(err => {
               console.error('[import:commitTransaction] Lock heartbeat I/O error:', err.message);
               heartbeatAbortSignal.aborted = true;
               heartbeatAbortSignal.reason  = 'heartbeat-io-error';
               clearInterval(heartbeatTimer);
-              abortCopy('lock-lost');
+              _abortThisCopy('lock-lost');
             });
           }, archiveLockService.LOCK_HEARTBEAT_INTERVAL_MS);
           _directNasLocks.push({ lockPath: lockResult.lockPath, heartbeatTimer });
@@ -1471,8 +1526,10 @@ async function _commitImportTransactionCore(event, {
         result.skippedReasons = [...(result.skippedReasons || []), ..._alreadyInDump.map(j => `Skipped: ${path.basename(j.src)} — already in the Dump (identical image data)`)];
         await updateImportIndex(_alreadyInDump.map(j => j.src), null);
       }
-      if (_accumulateFrom) lastImportedFiles = _accumulateFrom.concat(result.copiedFiles || []);
-      lastImportedSessionId = (typeof importSessionId === 'string' && importSessionId) ? importSessionId : null;
+      if (!(hooks && hooks.control)) {
+        if (_accumulateFrom) lastImportedFiles = _accumulateFrom.concat(result.copiedFiles || []);
+        lastImportedSessionId = (typeof importSessionId === 'string' && importSessionId) ? importSessionId : null;
+      }
     } catch (err) {
       // Copy failed — no archive writes completed; release locks immediately.
       _releaseDirectNasLocks(_directNasLocks);
@@ -1566,7 +1623,8 @@ async function _commitImportTransactionCore(event, {
       const jsonPath = path.join(eventJsonPath, 'event.json');
       try {
         await updateEventJsonAtomic(jsonPath, (doc) => {
-          const changes = { status: 'complete', updatedAt: Date.now() };
+          // 'in-progress' while another transaction still imports into this event (the last one completes it).
+          const changes = { status: eventTx.commitStatus(_evTx), updatedAt: Date.now() };
 
           if (logs.length > 0) {
             const mergedMap = new Map();
@@ -1602,6 +1660,7 @@ async function _commitImportTransactionCore(event, {
           }
           return changes;
         });
+        eventTx.noteCommit(_evTx);
         hidePathBestEffort(jsonPath).catch(() => {});
       } catch (err) {
         console.error(`[import:commitTransaction] event.json write failed at ${jsonPath}:`, err.stack || err.message);
@@ -1751,6 +1810,14 @@ async function _commitImportTransactionCore(event, {
       log(`Import transaction rollback failed: ${eventJsonPath || 'unknown'} | ${rollbackErr.message}`);
     }
     throw err;
+  } finally {
+    // Parallel imports: the last transaction on an event settles a status an overlapping one deferred to it.
+    const settle = eventTx.end(_evTx);
+    if (settle && eventJsonPath) {
+      await updateEventJsonAtomic(path.join(eventJsonPath, 'event.json'),
+        () => (eventTx.othersActive(eventJsonPath) ? {} : { status: settle, updatedAt: Date.now() }))
+        .catch(err => log(`[import] event status settle failed (${(err && (err.code || err.name)) || 'error'})`));   // never the message: it carries the path
+    }
   }
 }
 
@@ -3981,7 +4048,10 @@ const sourceCleanup = require('../services/sourceCleanupService').createSourceCl
   listSource: (root) => _listCleanupSource(root),
   log,
   // Test seam (live crash test): honoured only under a test identity, never by the production app.
-  testHooks: process.env.AI_EQI4_TEST_CRASH_AFTER && app.getName() !== 'AutoIngest' ? { crashAfterTrash: (n) => { if (n >= Number(process.env.AI_EQI4_TEST_CRASH_AFTER)) process.kill(process.pid, 'SIGKILL'); } } : null,
+  testHooks: process.env.AI_EQI4_TEST_CRASH_AFTER && app.getName() !== 'AutoIngest' ? {
+    crashAfterTrash: (n) => { if (n >= Number(process.env.AI_EQI4_TEST_CRASH_AFTER)) process.kill(process.pid, 'SIGKILL'); },
+    crashAfterDelete: (n) => { if (n >= Number(process.env.AI_EQI4_TEST_CRASH_AFTER)) process.kill(process.pid, 'SIGKILL'); },
+  } : null,
 });
 
 function _sha256File(p) {

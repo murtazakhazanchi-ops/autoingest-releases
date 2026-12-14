@@ -41,9 +41,17 @@ contextBridge.exposeInMainWorld('companion', {
   // Companion workflow stabilization — Eject Card (this card only), Source Cleanup (EQI-4 engine), queue.
   ejectCard:       (sourceId) => ipcRenderer.invoke('companion:ejectCard', { sourceId }),
   cleanupReview:   (sourceId) => ipcRenderer.invoke('companion:cleanupReview', { sourceId }),
-  cleanupRun:      (sourceId) => ipcRenderer.invoke('companion:cleanupRun', { sourceId, confirm: true }),
+  // method 'trash' (default) | 'delete' — 'delete' only with confirmDelete === true from the explicit confirmation.
+  cleanupRun:      (sourceId, method = 'trash', confirmDelete = false) => ipcRenderer.invoke('companion:cleanupRun',
+    method === 'delete' ? { sourceId, confirm: true, method, confirmDelete: confirmDelete === true } : { sourceId, confirm: true, method: 'trash' }),
   cleanupClose:    (sourceId) => ipcRenderer.invoke('companion:cleanupClose', { sourceId }),
   cancelQueued:    (sourceId) => ipcRenderer.invoke('companion:cancelQueued', { sourceId }),
+  // Parallel imports — this card's copy only.
+  importPause:     (sourceId) => ipcRenderer.invoke('companion:importPause', { sourceId }),
+  importResume:    (sourceId) => ipcRenderer.invoke('companion:importResume', { sourceId }),
+  importCancel:    (sourceId) => ipcRenderer.invoke('companion:importCancel', { sourceId }),
+  // The bottom metadata status bar → the existing Metadata Management (opens AutoIngest).
+  openMetadataManagement: () => ipcRenderer.invoke('companion:openMetadataManagement'),
   /** @param {(snapshot: object) => void} cb @returns {() => void} unsubscribe */
   onSnapshot: (cb) => {
     const listener = (_e, snapshot) => cb(snapshot);

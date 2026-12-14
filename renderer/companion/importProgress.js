@@ -56,8 +56,17 @@ window.ImportProgress = (function () {
     return { done, total, writing };
   }
 
+  const QUEUE_WHY = {
+    'two-copying': 'starts when one of the cards copying now has finished copying',
+    'same-destination': 'starts when the card copying into the same photographer folder has finished copying',
+    'same-card': 'starts when this card\'s current import has finished copying',
+    'other-work': 'starts when AutoIngest\'s current import, sync or transfer has finished',
+  };
+
   function stageLine(op) {
     if (op.decision) return { label: 'Paused', detail: 'Waiting for your decision' };
+    if (op.cancelling) return { label: 'Cancelling', detail: 'Finishing the files in flight — nothing more is copied' };
+    if (op.paused && op.stage === 'copying') return { label: 'Paused', detail: 'Files in flight finish; Resume to continue' };
     const t = op.totals;
     if (op.stage === 'copying') {
       const rate = op.stalled ? 'Waiting…' : op.calculating || !op.speedBps ? 'Calculating…' : speed(op.speedBps);
@@ -65,7 +74,7 @@ window.ImportProgress = (function () {
       return { label: STAGE.copying, detail: [rate, eta].filter(Boolean).join(' · ') };
     }
     if (op.stage === 'queued') {
-      return { label: STAGE.queued, detail: `${op.queuePosition > 1 ? `Position ${op.queuePosition} · ` : ''}starts when the card being copied now has finished copying` };
+      return { label: STAGE.queued, detail: `${op.queuePosition > 1 ? `Position ${op.queuePosition} · ` : ''}${QUEUE_WHY[op.queueReason] || QUEUE_WHY['two-copying']}` };
     }
     if (op.stage === 'metadata' || op.stage === 'finalizing') {
       const m = metaCounts(op);
@@ -162,9 +171,41 @@ window.ImportProgress = (function () {
   }
 
   /**
+   * Pause / Resume / Cancel for THIS card's copy (never another card's). Cancel asks once more inline —
+   * no dialog, no timer.
+   */
+  const _armed = new Map();   // op id → when Cancel was pressed once
+  const ARM_MS = 6000;
+  function controls(op, onControl) {
+    const row = el('div', 'ip-controls');
+    const btn = (label, cls, action, title) => {
+      const b = el('button', `btn btn-small ${cls}`, label); b.type = 'button'; if (title) b.title = title;
+      b.addEventListener('click', () => { b.disabled = true; onControl(action); });
+      return b;
+    };
+    if (op.paused && op.stage === 'copying') row.append(btn('Resume', 'btn-secondary', 'resume', 'Continue copying this card'));
+    else if (op.canPause) row.append(btn('Pause', 'btn-secondary', 'pause', 'Pause this card only (other cards keep copying)'));
+    if (op.canCancel) {
+      const c = el('button', 'btn btn-small btn-quiet ip-cancel', op.stage === 'queued' ? 'Remove from Queue' : 'Cancel Import');
+      c.type = 'button';
+      // The popup re-renders several times a second: the "confirm" step is remembered per import.
+      const armed = Date.now() - (_armed.get(op.id) || 0) < ARM_MS;
+      if (armed) { c.dataset.armed = 'yes'; c.textContent = 'Confirm Cancel — this card only'; }
+      c.addEventListener('click', () => {
+        if (op.stage === 'queued' || Date.now() - (_armed.get(op.id) || 0) < ARM_MS) { _armed.delete(op.id); c.disabled = true; onControl('cancel'); return; }
+        _armed.set(op.id, Date.now());
+        c.dataset.armed = 'yes';
+        c.textContent = 'Confirm Cancel — this card only';
+      });
+      row.append(c);
+    }
+    return row.children.length ? row : null;
+  }
+
+  /**
    * @param {HTMLElement} host
    * @param {object|null} op    main's import view (or null)
-   * @param {{ onDecide: (choice: string) => void, showEvents?: boolean }} opts
+   * @param {{ onDecide: (choice: string) => void, onControl?: (action: string) => void, showEvents?: boolean, compact?: boolean }} opts
    */
   function render(host, op, opts) {
     host.replaceChildren();
@@ -182,7 +223,7 @@ window.ImportProgress = (function () {
     const s = stageLine(op);
     const top = el('div', 'ip-top');
     const stage = el('span', 'ip-stage', s.label);
-    stage.dataset.stage = op.decision ? 'paused' : op.stage;
+    stage.dataset.stage = op.decision || op.paused ? 'paused' : op.stage;
     const count = op.events.length > 1 && op.current >= 0 ? el('span', 'ip-of', `Event ${op.current + 1} of ${op.events.length}`) : null;
     const pctEl = el('span', 'ip-pct', op.stage === 'copying' || op.stage === 'preparing' || op.decision ? `${pct}%` : '');
     top.append(stage, ...(count ? [count] : []), pctEl);
@@ -204,7 +245,8 @@ window.ImportProgress = (function () {
     if (s.detail) host.append(el('p', 'ip-rate', s.detail));
     // Source transfer finished: nothing reads the card any more — say so, plainly.
     if (op.sourceReleased) host.append(el('p', 'ip-released', 'Card released — you can eject it or import another card. Metadata continues in the background.'));
-    host.append(track(op));
+    if (!opts.compact) host.append(track(op));
+    if (opts.onControl && !op.sourceReleased) { const c = controls(op, opts.onControl); if (c) host.append(c); }
     if (op.decision) host.append(decisionPanel(op, opts.onDecide));
     if (opts.showEvents && op.events.length > 1) host.append(eventRows(op));
   }

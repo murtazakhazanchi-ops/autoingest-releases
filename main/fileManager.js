@@ -27,36 +27,54 @@ const { log } = require('../services/logger');
 const ENABLE_CHECKSUM = false; // set true to enable SHA-256 post-copy verification
 const MAX_RETRIES     = 1;     // retry a failed copy once before marking as failed
 
-// ── Pause state (event-driven — Patch 18) ────────────────────────────────────
+// ── Copy controls: pause / resume / abort, scoped to ONE copy run ─────────────
+//
+// Before the parallel-import work the pause and abort flags were module globals, so two copy runs in
+// flight at once shared them: pausing or cancelling one card paused or cancelled every card, and each
+// new run's "start fresh" reset cleared another run's abort. Every run now owns a control. The main
+// window's Import Workspace keeps using the process default control through setPaused()/abortCopy()
+// (its IPC is unchanged); a menu-bar job passes its own control in hooks.control.
 
-let isPaused = false;
-let pauseResolvers = [];
-
-function setPaused(val) {
-  const wasPaused = isPaused;
-  isPaused = !!val;
-  if (wasPaused && !isPaused) {
-    const resolvers = pauseResolvers;
-    pauseResolvers = [];
-    resolvers.forEach(r => r());
-  }
+/**
+ * @returns {{ setPaused(v: boolean): void, waitIfPaused(): Promise<void>, abort(reason?: string): void,
+ *            reset(): void, readonly paused: boolean, readonly aborted: boolean, readonly reason: string|null,
+ *            maxConcurrency: number|null }}
+ */
+function createCopyControl() {
+  let paused = false;
+  let aborted = false;
+  let reason = null;   // EQI-3.1: why the run stopped — 'source-unavailable' | 'source-disconnected' | 'lock-lost' | 'user'
+  let resolvers = [];
+  const release = () => { const r = resolvers; resolvers = []; r.forEach(fn => fn()); };
+  return {
+    get paused() { return paused; },
+    get aborted() { return aborted; },
+    get reason() { return reason; },
+    /** Upper bound for this run's parallel file copies (null = the adaptive default). */
+    maxConcurrency: null,
+    setPaused(val) {
+      const was = paused;
+      paused = !!val;
+      if (was && !paused) release();
+    },
+    waitIfPaused() {
+      if (!paused) return Promise.resolve();
+      return new Promise(resolve => resolvers.push(resolve));
+    },
+    abort(why = 'user') {
+      if (!aborted) reason = why;   // the first cause wins; later aborts only echo it
+      aborted = true;
+      paused = false;
+      release();                    // release any paused waiters
+    },
+    reset() { paused = false; aborted = false; reason = null; release(); },
+  };
 }
 
-function waitIfPaused() {
-  if (!isPaused) return Promise.resolve();
-  return new Promise(resolve => pauseResolvers.push(resolve));
-}
-
-// ── Abort state (Patch 32) ────────────────────────────────────────────────────
-
-let isAborted = false;
-let abortReason = null;   // EQI-3.1: why the run stopped — 'source-unavailable' | 'source-disconnected' | 'lock-lost' | 'user'
-
-function abortCopy(reason = 'user') {
-  if (!isAborted) abortReason = reason;   // the first cause wins; later aborts only echo it
-  isAborted = true;
-  setPaused(false); // release any paused waiters
-}
+/** The main window's copy control (copy:pause / copy:resume / copy:abort IPC). */
+const _defaultControl = createCopyControl();
+function setPaused(val) { _defaultControl.setPaused(val); }
+function abortCopy(reason = 'user') { _defaultControl.abort(reason); }
 
 // ── Destination type ──────────────────────────────────────────────────────────
 
@@ -212,13 +230,49 @@ const partialPathOf = (destPath) => destPath + PARTIAL_SUFFIX;
 // Every destination a run is writing is therefore claimed in `reserved` (no await between the check
 // and the claim), so two files of the same name in one import get "<name>" and "<name>_1" — never
 // the same name twice.
+//
+// Parallel imports: two copy runs (two cards) may write into the same folder at the same moment. A name
+// one run is writing is therefore also claimed PROCESS-WIDE (_inflightDest). Another run that wants the
+// same name waits until that copy has landed (or failed) and then decides exactly as a later, serial
+// import would: same size → skipped as already there, otherwise the next free "_n" name. Two runs can
+// never write the same partial file or commit over each other. Within one run the established rule
+// stands (a second file of the same name gets "_1").
+const _inflightDest = new Map();   // claim key → { run: Set (the owning run's reserved set), done: Promise }
+// macOS (APFS/HFS+/exFAT) names are case-insensitive and Unicode-normalising: "IMG_1.JPG" and "img_1.jpg" are
+// ONE file there, so a claim is keyed on the folded name, never the exact string.
+const claimKey = (p) => path.resolve(p).normalize('NFC').toLowerCase();
+
 async function claimDestPath(destDir, filename, sourceSize, reserved) {
   for (;;) {
     const resolved = await resolveDestPath(destDir, filename, sourceSize, reserved);
     if (resolved.action === 'skip') return resolved;
-    if (!reserved.has(resolved.destPath)) { reserved.add(resolved.destPath); return resolved; }
+    const key = claimKey(resolved.destPath);
+    const other = _inflightDest.get(key);
+    if (other && other.run !== reserved) { await other.done; continue; }
+    if (!reserved.has(resolved.destPath)) {
+      reserved.add(resolved.destPath);
+      let release;
+      const done = new Promise(r => { release = r; });
+      _inflightDest.set(key, { run: reserved, done });
+      resolved.release = () => {
+        const cur = _inflightDest.get(key);
+        if (cur && cur.run === reserved) _inflightDest.delete(key);
+        release();
+      };
+      // Another run may have committed this name between the free-name check and the claim: decide again
+      // (same size → skip, otherwise the next free name) instead of failing the file at commit time.
+      if (await fsp.access(resolved.destPath).then(() => true, () => false)) {
+        reserved.delete(resolved.destPath);
+        resolved.release();
+        continue;
+      }
+      return resolved;
+    }
   }
 }
+
+/** Test/diagnostic view: how many destination names are being written right now (all runs). */
+function inflightDestinationCount() { return _inflightDest.size; }
 
 /** Final step of a verified copy: the partial becomes the photo — never over an existing file. */
 async function commitPartial(destPath) {
@@ -251,9 +305,8 @@ async function commitPartial(destPath) {
 async function copyFiles(filePaths, destination, onProgress) {
   await fsp.mkdir(destination, { recursive: true });
 
-  isPaused  = false; // always start fresh
-  isAborted = false; // always start fresh
-  abortReason = null;
+  const ctl = _defaultControl;
+  ctl.reset(); // always start fresh
 
   const total = filePaths.length;
   const reserved = new Set();   // destinations claimed by this run's in-flight copies
@@ -326,9 +379,9 @@ async function copyFiles(filePaths, destination, onProgress) {
 
   // ── Per-file processor (pause + stat + resume-check + copy + verify + retry) ──
   async function processFile(srcPath, origIndex) {
-    if (isAborted) return; // Patch 32: abort check
-    await waitIfPaused();
-    if (isAborted) return; // Patch 32: abort check after pause
+    if (ctl.aborted) return; // Patch 32: abort check
+    await ctl.waitIfPaused();
+    if (ctl.aborted) return; // Patch 32: abort check after pause
 
     const filename = path.basename(srcPath);
     onProgress({ total, index: origIndex + 1, completedCount, filename, status: 'copying', eta: null, speedBps: 0, fileSize: 0 });
@@ -340,7 +393,7 @@ async function copyFiles(filePaths, destination, onProgress) {
     } catch {
       // Parent directory also gone → source disconnected mid-copy.
       // Abort so commitImportTransaction rolls back instead of committing partial data.
-      try { await fsp.access(path.dirname(srcPath)); } catch { abortCopy('source-unavailable'); return; }
+      try { await fsp.access(path.dirname(srcPath)); } catch { ctl.abort('source-unavailable'); return; }
       errors++;
       completedCount++;
       const { eta, speedBps } = getSpeedAndEta();
@@ -388,63 +441,67 @@ async function copyFiles(filePaths, destination, onProgress) {
       return;
     }
 
-    // ── Copy + verify with retry ──────────────────────────────────────────────────
-    let lastError;
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      if (isAborted) return; // Patch 32: abort check before each attempt
-      try {
-        // Measure raw copy time (excludes pause, stat overhead)
-        const copyStart = Date.now();
-        await fsp.unlink(partialPathOf(resolved.destPath)).catch(() => {});
-        await fsp.copyFile(srcPath, partialPathOf(resolved.destPath));
-        const copyDuration = (Date.now() - copyStart) / 1000;
+    try {
+      // ── Copy + verify with retry ──────────────────────────────────────────────────
+      let lastError;
+      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        if (ctl.aborted) return; // Patch 32: abort check before each attempt
+        try {
+          // Measure raw copy time (excludes pause, stat overhead)
+          const copyStart = Date.now();
+          await fsp.unlink(partialPathOf(resolved.destPath)).catch(() => {});
+          await fsp.copyFile(srcPath, partialPathOf(resolved.destPath));
+          const copyDuration = (Date.now() - copyStart) / 1000;
 
-        // Feed speed sampler (ignore sub-ms copies — tiny files give noisy data)
-        if (copyDuration > 0.001) {
-          sampleBytes += fileSize;
-          sampleTime  += copyDuration;
-          sampledFiles++;
-          adjustConcurrency(); // no-op after first adjustment
+          // Feed speed sampler (ignore sub-ms copies — tiny files give noisy data)
+          if (copyDuration > 0.001) {
+            sampleBytes += fileSize;
+            sampleTime  += copyDuration;
+            sampledFiles++;
+            adjustConcurrency(); // no-op after first adjustment
+          }
+
+          // Mandatory size verification (+ optional checksum)
+          await verifyFile(srcPath, partialPathOf(resolved.destPath), fileSize);
+          await commitPartial(resolved.destPath);
+
+          // ── Success ──────────────────────────────────────────────────────────────
+          copied++;
+          completedCount++;
+          completedBytes += fileSize;
+          const { eta, speedBps } = getSpeedAndEta();
+
+          copiedFiles.push({ src: srcPath, dest: resolved.destPath, size: fileSize, copyVerified: true });
+
+          if (resolved.action === 'rename') {
+            skippedReasons.push(`Renamed: ${filename} — ${resolved.reason}`);
+            onProgress({ total, index: origIndex + 1, completedCount, filename,
+                         status: 'renamed', skipReason: resolved.reason, eta, speedBps, fileSize });
+          } else {
+            onProgress({ total, index: origIndex + 1, completedCount, filename,
+                         status: 'done', eta, speedBps, fileSize });
+          }
+          return; // ← exit retry loop on success
+
+        } catch (err) {
+          lastError = err;
+          // Remove the partial copy before retrying (the final name is only ever a verified file)
+          try { await fsp.unlink(partialPathOf(resolved.destPath)); } catch { /* already gone */ }
+          // On last attempt, fall through to failure handling below
         }
-
-        // Mandatory size verification (+ optional checksum)
-        await verifyFile(srcPath, partialPathOf(resolved.destPath), fileSize);
-        await commitPartial(resolved.destPath);
-
-        // ── Success ──────────────────────────────────────────────────────────────
-        copied++;
-        completedCount++;
-        completedBytes += fileSize;
-        const { eta, speedBps } = getSpeedAndEta();
-
-        copiedFiles.push({ src: srcPath, dest: resolved.destPath, size: fileSize, copyVerified: true });
-
-        if (resolved.action === 'rename') {
-          skippedReasons.push(`Renamed: ${filename} — ${resolved.reason}`);
-          onProgress({ total, index: origIndex + 1, completedCount, filename,
-                       status: 'renamed', skipReason: resolved.reason, eta, speedBps, fileSize });
-        } else {
-          onProgress({ total, index: origIndex + 1, completedCount, filename,
-                       status: 'done', eta, speedBps, fileSize });
-        }
-        return; // ← exit retry loop on success
-
-      } catch (err) {
-        lastError = err;
-        // Remove the partial copy before retrying (the final name is only ever a verified file)
-        try { await fsp.unlink(partialPathOf(resolved.destPath)); } catch { /* already gone */ }
-        // On last attempt, fall through to failure handling below
       }
-    }
 
-    // ── All retries exhausted — Patch 4: null-safe lastError ─────────────────────
-    errors++;
-    completedCount++;
-    const lastErrMsg = (lastError && lastError.message) || 'Unknown copy failure';
-    failedFiles.push({ filename, reason: lastErrMsg });
-    const { eta, speedBps } = getSpeedAndEta();
-    onProgress({ total, index: origIndex + 1, completedCount, filename,
-                 status: 'error', error: lastErrMsg, eta, speedBps, fileSize });
+      // ── All retries exhausted — Patch 4: null-safe lastError ─────────────────────
+      errors++;
+      completedCount++;
+      const lastErrMsg = (lastError && lastError.message) || 'Unknown copy failure';
+      failedFiles.push({ filename, reason: lastErrMsg });
+      const { eta, speedBps } = getSpeedAndEta();
+      onProgress({ total, index: origIndex + 1, completedCount, filename,
+                   status: 'error', error: lastErrMsg, eta, speedBps, fileSize });
+    } finally {
+      if (resolved.release) resolved.release();   // the name is free for other runs again
+    }
   }
 
   // ── Adaptive push queue ───────────────────────────────────────────────────────
@@ -460,7 +517,7 @@ async function copyFiles(filePaths, destination, onProgress) {
         if (copied + skipped + errors !== total) {
           log(`[copyFiles] accounting drift: copied=${copied} skipped=${skipped} errors=${errors} total=${total}`);
         }
-        resolve({ copied, skipped, errors, skippedReasons, failedFiles, copiedFiles, duration: Date.now() - startTime, wasAborted: isAborted, abortReason: isAborted ? abortReason : null });
+        resolve({ copied, skipped, errors, skippedReasons, failedFiles, copiedFiles, duration: Date.now() - startTime, wasAborted: ctl.aborted, abortReason: ctl.aborted ? ctl.reason : null });
         return;
       }
 
@@ -516,9 +573,10 @@ async function copyFileJobs(fileJobs, onProgress, hooks = null) {
     return { copied: 0, skipped: 0, errors: 0, skippedReasons: [], failedFiles: [], copiedFiles: [], skippedFiles: [], duration: 0 };
   }
 
-  isPaused  = false; // always start fresh
-  isAborted = false; // always start fresh
-  abortReason = null;
+  // A menu-bar job brings its own control (never reset here: a cancel pressed before the copy began stands).
+  // The main window's run uses the default control and starts fresh, as it always has.
+  const ctl = (hooks && hooks.control) || _defaultControl;
+  if (ctl === _defaultControl) ctl.reset();
 
   const total   = fileJobs.length;
   const startTime = Date.now();
@@ -591,9 +649,9 @@ async function copyFileJobs(fileJobs, onProgress, hooks = null) {
 
   // ── Per-job processor ───────────────────────────────────────────────────────
   async function processJob(job, origIndex) {
-    if (isAborted) return;
-    await waitIfPaused();
-    if (isAborted) return;
+    if (ctl.aborted) return;
+    await ctl.waitIfPaused();
+    if (ctl.aborted) return;
 
     const destDir  = path.dirname(job.dest);
     const filename = path.basename(job.dest);
@@ -607,7 +665,7 @@ async function copyFileJobs(fileJobs, onProgress, hooks = null) {
     } catch {
       // Parent directory also gone → source disconnected mid-copy.
       // Abort so commitImportTransaction rolls back instead of committing partial data.
-      try { await fsp.access(path.dirname(job.src)); } catch { abortCopy('source-unavailable'); return; }
+      try { await fsp.access(path.dirname(job.src)); } catch { ctl.abort('source-unavailable'); return; }
       errors++;
       completedCount++;
       const { eta, speedBps } = getSpeedAndEta();
@@ -645,9 +703,17 @@ async function copyFileJobs(fileJobs, onProgress, hooks = null) {
     }
 
     // ── Copy + verify with retry ───────────────────────────────────────────────
+    try {
+      await copyClaimed(job, resolved, fileSize, destDir, filename, origIndex);
+    } finally {
+      if (resolved.release) resolved.release();
+    }
+  }
+
+  async function copyClaimed(job, resolved, fileSize, destDir, filename, origIndex) {
     let lastError;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      if (isAborted) return;
+      if (ctl.aborted) return;
       try {
         const copyStart    = Date.now();
         const _attempt = { src: job.src, dest: partialPathOf(resolved.destPath), size: fileSize };
@@ -714,10 +780,11 @@ async function copyFileJobs(fileJobs, onProgress, hooks = null) {
         if (copied + skipped + errors !== total) {
           log(`[copyFileJobs] accounting drift: copied=${copied} skipped=${skipped} errors=${errors} total=${total}`);
         }
-        resolve({ copied, skipped, errors, skippedReasons, failedFiles, copiedFiles, skippedFiles, duration: Date.now() - startTime, wasAborted: isAborted, abortReason: isAborted ? abortReason : null });
+        resolve({ copied, skipped, errors, skippedReasons, failedFiles, copiedFiles, skippedFiles, duration: Date.now() - startTime, wasAborted: ctl.aborted, abortReason: ctl.aborted ? ctl.reason : null });
         return;
       }
-      while (active < MAX_CONCURRENT_COPIES && queueIndex < total) {
+      // A job's control may cap its parallel copies (two cards copying at once share the destination).
+      while (active < Math.min(MAX_CONCURRENT_COPIES, ctl.maxConcurrency || Infinity) && queueIndex < total) {
         const i = queueIndex++;
         active++;
         processJob(fileJobs[i], i)
@@ -731,4 +798,5 @@ async function copyFileJobs(fileJobs, onProgress, hooks = null) {
 }
 
 module.exports = {
-  PARTIAL_SUFFIX, copyFiles, copyFileJobs, resolveDestPath, setPaused, getFileHash, abortCopy };
+  PARTIAL_SUFFIX, copyFiles, copyFileJobs, resolveDestPath, setPaused, getFileHash, abortCopy,
+  createCopyControl, inflightDestinationCount };

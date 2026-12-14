@@ -228,15 +228,19 @@ window.CompanionDivide = (function () {
     list.hidden = !dv.gaps.length;
   }
 
-  function photographerSelect(value, label, onPick) {
-    const s = el('select', 'dv-ph-select');
-    s.setAttribute('aria-label', label);
-    const names = (g && g.photographers) || [];
-    const opt = (v, t) => { const o = el('option', null, t); o.value = v; return o; };
-    s.replaceChildren(opt('', 'Choose photographer…'), ...names.map(n => opt(n, n)));
-    s.value = value && names.includes(value) ? value : '';
-    s.addEventListener('change', () => onPick(s.value || null));
-    return s;
+  /**
+   * The SAME searchable photographer combobox as Event Dump (photographerCombo.js): type to filter, arrow
+   * keys + Enter or a click to choose an existing name. Typed text alone never chooses or creates one.
+   */
+  let comboSeq = 0;
+  function photographerField(value, label, onPick) {
+    const { wrap } = window.PhotographerCombo.createPhotographerCombo({
+      value, label, idPrefix: `dv-ph-opt-${++comboSeq}`,
+      getNames: () => (g && g.photographers) || [],
+      onChoose: (name) => onPick(name),
+    });
+    wrap.classList.add('dv-ph-combo');
+    return wrap;
   }
 
   function renderPhotographer() {
@@ -246,7 +250,7 @@ window.CompanionDivide = (function () {
       const rows = dv.cameras.map(c => {
         const row = el('div', 'dv-cam');
         row.append(el('span', 'dv-cam-name', `${c.label} · ${plural(c.assets, 'photo')}`),
-          photographerSelect(c.photographer, `Photographer for ${c.label}`, (name) => cmd('setCameraPhotographer', { camera: c.key, photographer: name })));
+          photographerField(c.photographer, `Photographer for ${c.label}`, (name) => cmd('setCameraPhotographer', { camera: c.key, photographer: name })));
         return row;
       });
       body.replaceChildren(el('p', 'dv-ph-note', 'Photos from more than one camera: choose the photographer for each camera.'), ...rows);
@@ -254,7 +258,7 @@ window.CompanionDivide = (function () {
     }
     const sug = src.assessment && src.assessment.dump && src.assessment.dump.suggestion;
     const row = el('div', 'dv-cam');
-    row.append(photographerSelect(dv.photographer, 'Photographer', (name) => api.setDumpOptions(src.sourceId, { photographer: name })));
+    row.append(photographerField(dv.photographer, 'Photographer', (name) => api.setDumpOptions(src.sourceId, { photographer: name })));
     const parts = [row];
     if (!dv.photographer && sug && sug.candidates && sug.candidates.length) {
       const choices = el('div', 'dv-ph-choices');

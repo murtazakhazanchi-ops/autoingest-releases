@@ -21,15 +21,6 @@
       </div>
     </header>
 
-    <!-- Background activity (every view): destination metadata of released cards, the import queue and
-         recent ejections — compact, never a modal, never tied to the selected card. -->
-    <section class="bg" id="bg" aria-live="polite" aria-label="Background activity" hidden>
-      <button type="button" class="bg-bar" id="bg-bar" aria-expanded="false" aria-controls="bg-list">
-        <span class="bg-dot" aria-hidden="true"></span><span class="bg-text" id="bg-text"></span><span class="bg-chev" aria-hidden="true">▾</span>
-      </button>
-      <ul class="bg-list" id="bg-list" hidden></ul>
-    </section>
-
     <!-- ── Compact: card overview ───────────────────────────────────────────── -->
     <section class="status view-compact" aria-live="polite" aria-labelledby="status-heading">
       <h2 id="status-heading" class="status-heading">Checking for cards…</h2>
@@ -242,6 +233,21 @@
       <button type="button" id="open-btn" class="btn btn-primary">Open AutoIngest</button>
       <button type="button" id="quit-btn" class="btn btn-quiet view-compact">Quit AutoIngest</button>
     </footer>
+    <!-- Metadata status (every view): the LAST element, below Quit AutoIngest. One compact line from the one
+         metadata queue; clicking it opens the existing Metadata Management. The chevron shows per-import
+         details (menu-bar imports, queued cards, recent ejections). Never a modal, never takes focus. -->
+    <section class="bg" id="bg" aria-label="Metadata status" hidden>
+      <!-- Details open ABOVE the bar, so the bar itself always stays the last line. -->
+      <ul class="bg-list" id="bg-list" hidden></ul>
+      <div class="bg-row">
+        <button type="button" class="bg-bar" id="bg-bar" title="Open Metadata Management">
+          <span class="bg-dot" aria-hidden="true"></span><span class="bg-text" id="bg-text" aria-live="polite"></span>
+        </button>
+        <button type="button" class="bg-more" id="bg-more" aria-expanded="false" aria-controls="bg-list" aria-label="Show metadata details" title="Details">
+          <span class="bg-chev" aria-hidden="true">▴</span>
+        </button>
+      </div>
+    </section>
   </main>
 
   <template id="card-row">
@@ -263,6 +269,8 @@
         <button type="button" class="btn btn-quiet btn-small cleanup-btn" title="Review which imported files on this card are verified in the archive and can be moved to the Trash">Clean Up Source…</button>
         <button type="button" class="btn btn-quiet btn-small eject-btn">Eject Card</button>
       </div>
+      <!-- Parallel imports: THIS card's copy (progress, speed, time left, Pause / Resume / Cancel). -->
+      <div class="ip card-ip" role="status" aria-live="polite" hidden></div>
       <p class="eject-msg" role="status" aria-live="polite" hidden></p>
       <div class="scx" role="region" aria-label="Clean Up Source" hidden></div>
 
@@ -321,6 +329,7 @@
   </template>
 
   <script src="photographerMatch.js"></script>
+  <script src="photographerCombo.js"></script>
   <script src="importProgress.js"></script>
   <script src="companionDivide.js"></script>
   <script src="companion.js"></script>

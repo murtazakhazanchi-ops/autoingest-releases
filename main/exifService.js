@@ -978,14 +978,37 @@ function isDestinationPending(dest) {
 }
 
 /**
+ * Aggregate state of the ONE metadata queue (every batch this session: main window, menu bar, Sort Dump),
+ * for the companion's compact status bar. Counts only — never paths or names.
+ * @returns {{ active: number, queued: number, done: number, total: number, failedBatches: string[], batches: number }}
+ */
+function queueSummary() {
+  let active = 0, queued = 0, done = 0, total = 0;
+  const failedBatches = [];
+  for (const [id, b] of _batches) {
+    if (!b) continue;
+    const handled = b.done + b.skipped + b.failed;
+    if (handled < b.total) {
+      const started = handled > 0 || (Array.isArray(b.files) && b.files.some(f => f.status === 'writing'));
+      if (started) active++; else queued++;
+      done += handled;
+      total += b.total;
+    }
+    if (b.failed > 0) failedBatches.push(id);
+  }
+  return { active, queued, done, total, failedBatches, batches: _batches.size };
+}
+
+/**
  * Gracefully shuts down the ExifTool process pool. Call during app quit.
  * @returns {Promise<void>}
  */
 async function shutdown() {
-  if (_ExifTool) {
-    await _ExifTool.end();
-    _ExifTool = null;
-  }
+  const et = _ExifTool;
+  if (!et) return;
+  await et.end();
+  // a read that met the ending pool may have started a fresh one meanwhile — that one is NOT dropped here
+  if (_ExifTool === et) _ExifTool = null;
 }
 
 /**
@@ -1010,7 +1033,17 @@ function readFileTags(filePath) {
  * @returns {Promise<Record<string, unknown>>}
  */
 function readGroupedTags(filePath, tagNames) {
-  return _getExifTool().readRaw(_normalizeArchivePath(filePath), ['-fast', '-G1', '-a', ...tagNames.map(t => `-${t}`)]);
+  const args = ['-fast', '-G1', '-a', ...tagNames.map(t => `-${t}`)];
+  const p = _normalizeArchivePath(filePath);
+  const et = _getExifTool();
+  return et.readRaw(p, args).catch((err) => {
+    // The pool is ended when the main window closes (window-all-closed → shutdown) while menu-bar work (card
+    // assessment, Source Cleanup verification) still reads. That one error means "pool gone", not "file
+    // unreadable": retry ONCE on a fresh pool. Any other error is the caller's.
+    if (!(err && err.message && err.message.includes('BatchCluster has ended'))) throw err;
+    if (_ExifTool === et) _resetExifTool();
+    return _getExifTool().readRaw(p, args);
+  });
 }
 
 /**
@@ -1058,7 +1091,7 @@ function classifyForVerification(destPath) {
 }
 
 module.exports = {
-  applyBatch, retryFailed, getBatchStatus, hasActiveBatch, isDestinationPending, shutdown, readFileTags, readGroupedTags, resumeFrozenFile,
+  applyBatch, retryFailed, getBatchStatus, hasActiveBatch, isDestinationPending, queueSummary, shutdown, readFileTags, readGroupedTags, resumeFrozenFile,
   classifyForVerification, compareReadback: _compareReadback, buildEvidence: _buildEvidence,
   RAW_EXTENSIONS, VIDEO_EXTENSIONS,
   // The sanctioned, explicit-approval-only Creator/Artist/By-line correction channel

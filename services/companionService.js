@@ -64,6 +64,8 @@ const AUTO_POPUP_DISMISS_MS = 15000;
 /** A finished Review handoff's outcome stays visible in the popup for this long. */
 const NOTICE_TTL_MS = 60000;
 const SOURCE_ID_RE = /^src-\d+$/;
+/** operatorActivity kind of a menu-bar import's copy phase (companionImportService TRACK_KIND). */
+const MENU_BAR_IMPORT = 'companion-import';
 
 const IPC_HANDLE_CHANNELS = [
   'companion:getSnapshot', 'companion:openAutoIngest', 'companion:quit', 'companion:hide',
@@ -73,6 +75,7 @@ const IPC_HANDLE_CHANNELS = [
   'companion:divideCommand', 'companion:divideEvents', 'companion:divideAssets', 'companion:divideThumbs',
   'companion:divideReview', 'companion:divideImport', 'companion:importDecision',
   'companion:ejectCard', 'companion:cleanupReview', 'companion:cleanupRun', 'companion:cleanupClose', 'companion:cancelQueued',
+  'companion:importPause', 'companion:importResume', 'companion:importCancel', 'companion:openMetadataManagement',
 ];
 
 const ASSETS_DIR = path.join(__dirname, '..', 'assets');
@@ -84,6 +87,26 @@ let _popup = null;
 let _monitor = null;
 let _unsubscribe = null;
 let _openApp = null;
+/** Opens the main window's Metadata Management (the metadata status bar's click target). */
+let _openMetadata = null;
+/** exifService.queueSummary (the one metadata queue) and the failed batches the operator has looked at. */
+let _metadataSummary = null;
+const _metaAcked = new Set();
+let _metaPoll = null;
+const META_POLL_MS = 1500;
+
+/**
+ * Compact metadata status for the bottom bar. A failed batch keeps the bar at "Requires Attention" until the
+ * operator opens Metadata Management — a later successful batch never replaces it.
+ */
+function _metadataView() {
+  if (!_metadataSummary) return null;
+  let q;
+  try { q = _metadataSummary(); } catch { return null; }
+  if (!q) return null;
+  const attention = (q.failedBatches || []).filter(id => !_metaAcked.has(id)).length;
+  return { active: q.active || 0, queued: q.queued || 0, done: q.done || 0, total: q.total || 0, attention, ran: (q.batches || 0) > 0 };
+}
 /** EQI-1.2: the photographer list and the already-open identity registry (never opened here). */
 let _listPhotographers = () => [];
 let _registryForSuggestions = null;
@@ -188,6 +211,10 @@ function _assessmentView(sourceId) {
   view.divide = _divide && _view.mode === 'divide' && _view.sourceId === sourceId ? _divide.view(sourceId) : null;
   view.divideRunning = !!(_divide && _divide.isRunning(sourceId));
   view.sourceBusy = !!(_imports && _imports.hasSourceWork(sourceId));
+  // Parallel imports: this card's own copy (Event Dump or Divide) while it still reads the card — every
+  // copying card shows its own progress and Pause / Resume / Cancel in the card list.
+  const own = _imports ? _imports.view(sourceId) : null;
+  view.importOp = own && own.state === 'pending' && !own.sourceReleased ? own : null;
   view.eject = _ejectView(sourceId);
   view.cleanup = _cleanupView(sourceId);
   return view;
@@ -217,7 +244,10 @@ function _cleanupView(sourceId) {
   const c = _cleanups.get(sourceId);
   if (!c) return _cleanup ? { state: 'idle' } : null;
   return { state: c.state, counts: c.counts || null, reasons: c.reasons || [], blockers: c.blockers || [], progress: c.progress || null,
-    summary: c.summary || null, verified: c.verified || null, fsType: c.fsType || null };
+    summary: c.summary || null, verified: c.verified || null, fsType: c.fsType || null,
+    breakdown: c.breakdown || null, trash: c.trash || null, remove: c.remove || null, method: c.method || null,
+    reviewKey: c.state === 'review' ? String(c.at) : null,
+    label: c.label || null };
 }
 
 /**
@@ -252,6 +282,9 @@ function _snapshot() {
     // Background destination metadata (released cards) and the source-transfer queue — never tied to the selected card.
     background: _imports ? _imports.backgroundView() : [],
     queue: _imports ? _imports.queueView() : [],
+    copying: _imports ? _imports.activeView() : [],
+    metadata: _metadataView(),
+    maxCopying: _imports ? _imports.MAX_ACTIVE : 1,
     ejectNotices: _ejectNotices.map(n => ({ label: n.label, state: n.state, message: n.message, at: n.at })),
   };
 }
@@ -373,6 +406,23 @@ function _registerIpc() {
     _pushSnapshot();
     return { ok: true };
   });
+  // Parallel imports: pause / resume / cancel ONE card's import — never another card's.
+  for (const [channel, fn] of [['companion:importPause', 'pause'], ['companion:importResume', 'resume'], ['companion:importCancel', 'cancel']]) {
+    ipcMain.handle(channel, (event, payload) => {
+      if (!_isFromPopup(event) || !_imports) return { ok: false, reason: 'invalid' };
+      const id = _sourceIdOf(payload);
+      return id ? _imports[fn](id) : { ok: false, reason: 'invalid' };
+    });
+  }
+  // The metadata status bar opens the existing Metadata Management (main window) — only when clicked.
+  ipcMain.handle('companion:openMetadataManagement', (event) => {
+    if (!_isFromPopup(event)) return { ok: false, reason: 'invalid' };
+    hidePopup();
+    try { for (const id of ((_metadataSummary && _metadataSummary().failedBatches) || [])) _metaAcked.add(id); } catch { /* none */ }
+    if (_openMetadata) { try { _openMetadata(); } catch { /* the app opens; the operator navigates */ } }
+    else if (_openApp) _openApp();
+    return { ok: true };
+  });
   ipcMain.handle('companion:cancelQueued', (event, payload) => {
     if (!_isFromPopup(event) || !_imports) return { ok: false, reason: 'invalid' };
     const id = _sourceIdOf(payload);
@@ -460,12 +510,12 @@ async function _cleanupReview(payload) {
   const cur = _cleanups.get(sourceId);
   if (cur && (cur.state === 'reviewing' || cur.state === 'running')) return { ok: false, reason: 'busy' };
   const volumeDev = await _volumeDevOf(card);
-  const entry = { state: 'reviewing', mountpoint: card.mountpoint, volumeDev, progress: null, at: Date.now() };
+  const entry = { state: 'reviewing', mountpoint: card.mountpoint, volumeDev, progress: null, at: Date.now(), label: card.label || 'Memory card' };
   _cleanups.set(sourceId, entry);
   _pushSnapshot();
   let r;
   try {
-    r = await _cleanup.review(card.mountpoint, { sourceLabel: card.label, onProgress: (p) => { entry.progress = { done: p.done, total: p.total }; _pushSnapshot(); } });
+    r = await _cleanup.review(card.mountpoint, { sourceLabel: card.label, separateMethods: true, onProgress: (p) => { entry.progress = { done: p.done, total: p.total }; _pushSnapshot(); } });
   } catch {
     r = { ok: false, blockers: ['The card could not be reviewed.'] };
   }
@@ -476,6 +526,9 @@ async function _cleanupReview(payload) {
     Object.assign(entry, {
       state: 'review', reviewId: r.reviewId, blockers: r.blockers || [], counts: r.counts, fsType: r.source && r.source.fsType,
       reasons: _groupReasons(r.excluded), verified: { bytes: r.counts.verifiedBytes, image: r.counts.verifiedImage },
+      breakdown: r.breakdown || null,
+      trash: { ok: !!(r.capability && r.capability.ok), reason: (r.capability && r.capability.reason) || null },
+      remove: { ok: !!(r.deleteCapability && r.deleteCapability.ok), reason: (r.deleteCapability && r.deleteCapability.reason) || null },
     });
   }
   entry.progress = null;
@@ -485,20 +538,27 @@ async function _cleanupReview(payload) {
 
 /** Companion Source Cleanup — run, only with the operator's explicit confirmation, on the reviewed attachment. */
 async function _cleanupRun(payload) {
-  const sourceId = _sourceIdOf(payload, ['confirm']);
+  const sourceId = _sourceIdOf(payload, ['confirm', 'method', 'confirmDelete']);
   if (!sourceId || !_cleanup || !payload || payload.confirm !== true) return { ok: false, reason: 'invalid' };
+  // Move to Trash unless the operator chose — and confirmed — Delete Permanently. Never a fallback.
+  const method = payload.method === undefined ? 'trash' : payload.method;
+  if (method !== 'trash' && method !== 'delete') return { ok: false, reason: 'invalid' };
+  if (method === 'delete' && payload.confirmDelete !== true) return { ok: false, reason: 'invalid' };
   const entry = _cleanups.get(sourceId);
   if (!entry || entry.state !== 'review' || !entry.reviewId) return { ok: false, reason: 'no-review' };
   const card = _attachedCard(sourceId);
   if (!card || card.mountpoint !== entry.mountpoint) return { ok: false, reason: 'source-detached' };
   if ((await _volumeDevOf(card)) !== entry.volumeDev) return { ok: false, reason: 'source-changed' };
   if (entry.blockers && entry.blockers.length) return { ok: false, reason: 'blocked' };
+  if (method === 'trash' && entry.trash && !entry.trash.ok) return { ok: false, reason: 'blocked' };
+  if (method === 'delete' && !(entry.remove && entry.remove.ok)) return { ok: false, reason: 'blocked' };
   entry.state = 'running';
+  entry.method = method;
   entry.progress = { done: 0, total: entry.counts ? entry.counts.eligibleFiles : 0 };
   _pushSnapshot();
   let r;
   try {
-    r = await _cleanup.run(entry.reviewId, { onProgress: (p) => { entry.progress = { done: p.done, total: p.total, trashed: p.trashed }; _pushSnapshot(); } });
+    r = await _cleanup.run(entry.reviewId, { method, confirmDelete: method === 'delete' && payload.confirmDelete === true, onProgress: (p) => { entry.progress = { done: p.done, total: p.total, trashed: p.trashed }; _pushSnapshot(); } });
   } catch {
     r = { ok: false, blockers: ['Cleanup stopped unexpectedly — review the card again.'] };
   }
@@ -870,7 +930,7 @@ function _contextMenu() {
  *        ensureLocalMirror, updateEventJson, checkLocks, clearSelfStaleLock, appendSyncJob, activeUser,
  *        resolveEvent, persistLastEvent, lastEvent
  */
-function init({ monitor, openApp, log, isImported = () => false, listPhotographers = () => [], scanEvents = null, registryForSuggestions = null, onRegistryChange = null, archiveStatus = null, journalDir = null, importDeps = null, sourceIo = null, ejector = null, cleanup = null }) {
+function init({ monitor, openApp, openMetadata = null, metadataSummary = null, log, isImported = () => false, listPhotographers = () => [], scanEvents = null, registryForSuggestions = null, onRegistryChange = null, archiveStatus = null, journalDir = null, importDeps = null, sourceIo = null, ejector = null, cleanup = null }) {
   if (_tray) return;
   _monitor = monitor;
   _sourceIo = sourceIo;
@@ -882,6 +942,18 @@ function init({ monitor, openApp, log, isImported = () => false, listPhotographe
   // CAM-001: the registry becoming ready (or failing) re-renders every card's suggestion at once.
   if (onRegistryChange) { try { onRegistryChange(() => _pushSnapshot()); } catch { /* suggestions stay on the poll */ } }
   _openApp = openApp;
+  _openMetadata = openMetadata;
+  _metadataSummary = metadataSummary;
+  // The bar follows the queue while metadata is written, even when no menu-bar import reports progress.
+  if (_metadataSummary && !_metaPoll) {
+    let last = '';
+    _metaPoll = setInterval(() => {
+      if (!_popup || _popup.isDestroyed() || !_popup.isVisible()) return;
+      const v = JSON.stringify(_metadataView());
+      if (v !== last) { last = v; _pushSnapshot(); }
+    }, META_POLL_MS);
+    if (_metaPoll.unref) _metaPoll.unref();
+  }
   if (log) _log = log;
 
   _registerIpc();
@@ -900,8 +972,9 @@ function init({ monitor, openApp, log, isImported = () => false, listPhotographe
     readTags: (filePath, type) => require('./captureDateReader').readCaptureMetadata(filePath, type),
     readIdentity: (filePath) => require('./captureDateReader').readIdentityTags(filePath),
     statMount: _statMount,
-    // Never compete with an import/sync/transfer/checksum for disk or ExifTool.
-    isPaused: () => operatorActivity.activeKinds().some(k => k !== 'dialog'),
+    // Never compete with an import/sync/transfer/checksum for disk or ExifTool. A menu-bar import copying
+    // from ANOTHER card does not pause it: a second card must be recognised while the first one copies.
+    isPaused: () => operatorActivity.activeKinds().some(k => k !== 'dialog' && k !== MENU_BAR_IMPORT),
     onChange: _pushSnapshot,
     log: _log,
   });
@@ -929,11 +1002,15 @@ function init({ monitor, openApp, log, isImported = () => false, listPhotographe
     dirExists: (p) => fs.promises.stat(p).then(st => st.isDirectory(), () => false),
     statSize,
     track: (kind, fn) => operatorActivity.wrap(kind, fn),
+    createControl: imp.createControl,
+    statusAfterFailure: imp.statusAfterFailure,
+    writeStatusAfterFailure: imp.writeStatusAfterFailure,
     onChange: _pushSnapshot,
     log: _log,
     sourceIo: _sourceIo || undefined,
     // A queued card starts when no other import/sync/transfer/checksum is in flight (dialogs do not count).
-    canStart: () => !operatorActivity.activeKinds().some(k => k !== 'dialog'),
+    // Other menu-bar imports do not count: up to two cards copy at once (the service's own limit).
+    canStart: () => !operatorActivity.activeKinds().some(k => k !== 'dialog' && k !== MENU_BAR_IMPORT),
     // The queued job's card must still be the planned attachment, with the same volume identity.
     verifySource: async (plan) => {
       const card = _attachedCard(plan.sourceId);
@@ -1044,6 +1121,8 @@ function shutdown() {
   _cleanups.clear();
   _ejectNotices = [];
   _sourceIo = null; _ejector = null; _cleanup = null;
+  if (_metaPoll) { clearInterval(_metaPoll); _metaPoll = null; }
+  _metadataSummary = null; _metaAcked.clear();
   _reviewStarting = false;
   if (_monitor) { _monitor.release(MONITOR_CONSUMER); _monitor = null; }
   _unregisterIpc();

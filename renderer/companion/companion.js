@@ -21,7 +21,6 @@
 
 (function () {
   const api = window.companion;
-  const match = window.PhotographerMatch.matchPhotographers;
   const $ = (id) => document.getElementById(id);
   const popup = document.querySelector('.popup');
   const heading = $('status-heading');
@@ -359,6 +358,13 @@
     const op = a.dump && a.dump.op;
     const ej = a.eject;
     if (ej && ej.state === 'ejecting') return ['ejecting', 'Ejecting…'];
+    const live = a.importOp || (op && op.state === 'pending' && !op.sourceReleased ? op : null);
+    if (live && live.cancelling) return ['busy', 'Cancelling'];
+    if (live && live.paused) return ['attention', 'Paused'];
+    if (live && live.kind === 'multi') {
+      if (live.stage === 'queued') return ['queued', live.queuePosition > 1 ? `Queued · #${live.queuePosition}` : 'Queued'];
+      return live.stage === 'finalizing' ? ['verifying', 'Verifying Source Transfer'] : ['importing', 'Importing'];
+    }
     if (op && op.state === 'pending' && !op.sourceReleased) {
       if (op.stage === 'queued') return ['queued', op.queuePosition > 1 ? `Queued · #${op.queuePosition}` : 'Queued'];
       if (op.stage === 'copying') return ['importing', 'Importing'];
@@ -407,16 +413,21 @@
   }
 
   /** Inline Source Cleanup review for one card (the main window's EQI-4 engine; counts and reasons only). */
+  const cleanupMethod = new Map();   // sourceId → 'trash' | 'delete' (the operator's choice in this review)
+  // Confirmation boxes survive re-renders (the popup re-renders while other cards copy): sourceId → method → reviewId.
+  const cleanupAck = new Map();
+  const acked = (id, m, rid) => !!(cleanupAck.get(id) && cleanupAck.get(id)[m] === rid && rid);
+  const setAck = (id, m, rid, on) => { const v = { ...(cleanupAck.get(id) || {}) }; v[m] = on ? rid : null; cleanupAck.set(id, v); };
   function renderCleanup(btn, host, src) {
     const c = (src.assessment || {}).cleanup;
     btn.hidden = !c;
-    if (!c) { host.hidden = true; return; }
+    if (!c) { host.hidden = true; host.replaceChildren(); host.dataset.state = 'idle'; return; }   // closed: no stale state
     const id = src.sourceId;
     btn.disabled = c.state === 'reviewing' || c.state === 'running';
     btn.textContent = c.state === 'reviewing' ? 'Checking…' : 'Clean Up Source…';
     btn.onclick = () => { api.cleanupReview(id); };
     host.hidden = c.state === 'idle';
-    if (host.hidden) { host.replaceChildren(); return; }
+    if (host.hidden) { host.replaceChildren(); host.dataset.state = 'idle'; return; }
     const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
     const parts = [el('p', 'scx-title', 'Clean Up Source')];
     const close = () => { const b = el('button', 'btn btn-quiet btn-small', 'Close'); b.type = 'button'; b.onclick = () => api.cleanupClose(id); return b; };
@@ -428,9 +439,13 @@
       const row = el('div', 'scx-actions'); row.append(close()); parts.push(row);
     } else if (c.state === 'review') {
       const n = c.counts || { eligibleFiles: 0, eligibleAssets: 0, eligibleBytes: 0, excluded: 0, unimported: 0 };
+      const size = window.ImportProgress.bytes(n.eligibleBytes);
       parts.push(el('p', 'scx-line scx-main', n.eligibleFiles
-        ? `${plural(n.eligibleAssets, 'photo')} (${plural(n.eligibleFiles, 'file')}, ${window.ImportProgress.bytes(n.eligibleBytes)}) verified in the archive — can be moved to the card's Trash.`
+        ? `${plural(n.eligibleAssets, 'photo')} (${plural(n.eligibleFiles, 'file')}, ${size}) verified in the archive.`
         : 'Nothing on this card can be cleaned up yet.'));
+      const bd = c.breakdown;
+      const bdText = bd ? [['raw', 'RAW'], ['jpeg', 'JPEG'], ['xmp', 'XMP'], ['video', 'video']].filter(([k]) => bd[k]).map(([k, l]) => `${bd[k].toLocaleString()} ${l}`).join(' · ') : '';
+      if (n.eligibleFiles && bdText) parts.push(el('p', 'scx-line', bdText));
       const stays = [];
       if (n.excluded) stays.push(`${plural(n.excluded, 'imported file')} kept`);
       if (n.unimported) stays.push(`${plural(n.unimported, 'file')} not imported by AutoIngest — kept`);
@@ -443,64 +458,158 @@
       for (const b of c.blockers) parts.push(el('p', 'scx-block', b));
       const can = n.eligibleFiles > 0 && !c.blockers.length;
       const row = el('div', 'scx-actions');
-      if (can) {
+      if (!can) { row.append(close()); parts.push(row); host.dataset.state = c.state; host.replaceChildren(...parts); return; }
+      const trashOk = !c.trash || c.trash.ok;
+      const delOk = !!(c.remove && c.remove.ok);
+      // Move to Trash is the default; Delete Permanently must be chosen deliberately (never preselected).
+      let method = cleanupMethod.get(id) || (trashOk ? 'trash' : null);
+      if (method === 'delete' && !delOk) method = trashOk ? 'trash' : null;
+      const choices = el('div', 'scx-methods');
+      choices.setAttribute('role', 'radiogroup');
+      choices.setAttribute('aria-label', 'Cleanup method');
+      const option = (value, title, body, ok, why) => {
+        const lab = el('label', `scx-method scx-method-${value}`);
+        lab.dataset.selected = method === value ? 'yes' : '';
+        const radio = document.createElement('input');
+        radio.type = 'radio'; radio.name = `scx-method-${id}`; radio.value = value; radio.checked = method === value; radio.disabled = !ok;
+        radio.onchange = () => { cleanupMethod.set(id, value); cleanupAck.delete(id); renderCleanup(btn, host, src); };
+        const text = el('span', 'scx-method-text');
+        text.append(el('span', 'scx-method-title', title), el('span', 'scx-method-body', ok ? body : why));
+        lab.append(radio, text);
+        if (!ok) lab.dataset.disabled = 'yes';
+        return lab;
+      };
+      choices.append(
+        option('trash', 'Move to Trash (Recommended)', 'Recoverable with Finder → Put Back. The files keep using card space until the card\'s Trash is emptied.', trashOk, (c.trash && c.trash.reason) || 'The Trash is not available on this card.'),
+        option('delete', 'Delete Permanently', 'Frees the card space now. Cannot be restored with Trash or Put Back.', delOk, (c.remove && c.remove.reason) || 'Not available for this card.'));
+      parts.push(choices);
+      if (method === 'trash') {
         const lab = el('label', 'scx-confirm');
         const box = document.createElement('input'); box.type = 'checkbox';
-        lab.append(box, document.createTextNode(' Move these files to the card\'s Trash (recoverable with Put Back; nothing is deleted)'));
+        box.checked = acked(id, 'trash', c.reviewKey);
+        lab.append(box, document.createTextNode(' Move these files to the card\'s Trash (recoverable with Put Back)'));
         parts.push(lab);
         const go = el('button', 'btn btn-primary btn-small', `Move ${plural(n.eligibleFiles, 'File', 'Files')} to Trash`); go.type = 'button';
-        go.disabled = true;
-        box.onchange = () => { go.disabled = !box.checked; };
-        go.onclick = () => { go.disabled = true; api.cleanupRun(id); };
+        go.disabled = !box.checked;
+        box.onchange = () => { setAck(id, 'trash', c.reviewKey, box.checked); go.disabled = !box.checked; };
+        go.onclick = () => { go.disabled = true; cleanupMethod.delete(id); cleanupAck.delete(id); api.cleanupRun(id, 'trash'); };
         row.append(close(), go);
+      } else if (method === 'delete') {
+        // The irreversible confirmation: everything the operator needs to decide, then an unchecked box and
+        // the destructive button. No timer, no automatic confirmation.
+        const box = el('div', 'scx-danger');
+        box.setAttribute('role', 'alertdialog');
+        box.setAttribute('aria-label', 'Permanently delete imported source files');
+        box.append(el('p', 'scx-danger-title', 'Permanently Delete Imported Source Files?'));
+        const dl = el('dl', 'scx-danger-facts');
+        const fact = (k, v) => { dl.append(el('dt', null, k), el('dd', null, v)); };
+        fact('Card', c.label || src.label || 'Memory card');
+        fact('Files', `${n.eligibleFiles.toLocaleString()} (${size})`);
+        if (bdText) fact('Types', bdText);
+        fact('Excluded', n.excluded || n.unimported ? `${plural(n.excluded + n.unimported, 'file')} kept on the card (reasons above)` : 'None');
+        box.append(dl);
+        box.append(el('p', 'scx-line', 'Every file listed has a verified copy in the archive (complete content check). Each file is checked again just before it is deleted; anything that no longer matches is kept.'));
+        box.append(el('p', 'scx-danger-warn', 'These files cannot be restored using Trash or Put Back, and AutoIngest cannot recover them.'));
+        const lab = el('label', 'scx-confirm');
+        const ack = document.createElement('input'); ack.type = 'checkbox';
+        ack.checked = acked(id, 'delete', c.reviewKey);
+        lab.append(ack, document.createTextNode(' I understand these files will be permanently deleted from this card'));
+        box.append(lab);
+        parts.push(box);
+        const go = el('button', 'btn btn-danger btn-small', 'Delete Permanently'); go.type = 'button';
+        go.disabled = !ack.checked;
+        ack.onchange = () => { setAck(id, 'delete', c.reviewKey, ack.checked); go.disabled = !ack.checked; };
+        go.onclick = () => { if (!ack.checked) return; go.disabled = true; cleanupMethod.delete(id); cleanupAck.delete(id); api.cleanupRun(id, 'delete', true); };
+        const back = el('button', 'btn btn-quiet btn-small', 'Cancel'); back.type = 'button';
+        back.onclick = () => { cleanupMethod.delete(id); cleanupAck.delete(id); api.cleanupClose(id); };
+        row.append(back, go);
       } else row.append(close());
       parts.push(row);
     } else if (c.state === 'running') {
       const p = c.progress || { done: 0, total: 0 };
-      parts.push(el('p', 'scx-line', `Moving verified files to the card's Trash… ${p.done.toLocaleString()} of ${p.total.toLocaleString()}`));
+      parts.push(el('p', 'scx-line', c.method === 'delete'
+        ? `Permanently deleting verified files… ${p.done.toLocaleString()} of ${p.total.toLocaleString()}`
+        : `Moving verified files to the card's Trash… ${p.done.toLocaleString()} of ${p.total.toLocaleString()}`));
     } else if (c.state === 'done') {
       const m = c.summary || {};
-      parts.push(el('p', 'scx-line scx-main', `${plural(m.trashed || 0, 'file')} moved to the card's Trash.`));
+      parts.push(el('p', 'scx-line scx-main', c.method === 'delete'
+        ? `${plural(m.deleted || 0, 'file')} permanently deleted (${window.ImportProgress.bytes(m.bytes || 0)} freed on the card).`
+        : `${plural(m.trashed || 0, 'file')} moved to the card's Trash.`));
       if (m.notRemoved) parts.push(el('p', 'scx-line', `${plural(m.notRemoved, 'file')} kept on the card (not verified at cleanup time).`));
       if (m.attention) parts.push(el('p', 'scx-block', `${plural(m.attention, 'file')} need attention — check the card in Finder.`));
-      parts.push(el('p', 'scx-line', 'Finder → the card\'s Trash → Put Back restores a file. Empty the Trash to free the space.'));
+      parts.push(el('p', 'scx-line', c.method === 'delete'
+        ? 'Permanently deleted files cannot be restored by AutoIngest, Trash or Put Back. Their verified copies are in the archive.'
+        : 'Finder → the card\'s Trash → Put Back restores a file. Empty the Trash to free the space.'));
       const row = el('div', 'scx-actions'); row.append(close()); parts.push(row);
     }
     host.dataset.state = c.state;
     host.replaceChildren(...parts);
   }
 
-  /** Background bar: metadata of released cards, the queue and recent ejections — on every view. */
+  /**
+   * Bottom metadata status bar (below Quit AutoIngest): ONE compact line from the one metadata queue.
+   * Click → the existing Metadata Management. The chevron lists menu-bar imports, queued cards and recent
+   * ejections. A failure stays "Requires Attention" until Metadata Management is opened.
+   */
   const bgOpen = { v: false };
+  function metadataLine(m, items) {
+    const pendingOps = items.filter(b => b.state === 'pending');
+    const failedOps = items.filter(b => b.state === 'completed-with-errors' || b.state === 'failed' || b.state === 'partial');
+    // The metadata queue's own failed batches — stays until the operator opens Metadata Management from this bar
+    // (a later successful batch never clears it). Each job's own outcome stays listed in the details.
+    const attention = m ? m.attention > 0 : failedOps.length > 0;
+    if (m && m.active > 0) {
+      const extra = [m.queued ? `${plural(m.queued, 'batch', 'batches')} queued` : '', attention ? 'Requires Attention' : ''].filter(Boolean);
+      return { text: `Metadata: Writing — ${m.done.toLocaleString()}/${m.total.toLocaleString()}${extra.length ? ` · ${extra.join(' · ')}` : ''}`, state: attention ? 'attention' : 'writing' };
+    }
+    if (m && m.queued > 0) return { text: `Metadata: ${plural(m.queued, 'batch', 'batches')} queued${attention ? ' · Requires Attention' : ''}`, state: attention ? 'attention' : 'queued' };
+    if (pendingOps.length) return { text: 'Metadata: Finishing…', state: 'writing' };
+    if (attention) return { text: 'Metadata: Requires Attention', state: 'attention' };
+    if ((m && m.ran) || items.length) return { text: 'Metadata: Complete', state: 'done' };
+    return null;
+  }
   function renderBackground(snapshot) {
     const bg = $('bg');
     const items = snapshot.background || [];
     const queue = snapshot.queue || [];
     const ejects = snapshot.ejectNotices || [];
-    const writing = items.filter(b => b.state === 'pending');
-    const done = items.filter(b => b.state !== 'pending');
-    bg.hidden = !items.length && !queue.length && !ejects.length;
+    const line = metadataLine(snapshot.metadata || null, items);
+    bg.hidden = !line && !queue.length && !ejects.length;
     if (bg.hidden) return;
-    let total = 0, n = 0;
-    for (const b of writing) { total += b.metadata.total; n += b.metadata.done; }
-    const head = [];
-    if (writing.length) head.push(`Writing metadata in the background · ${n.toLocaleString()} of ${plural(total, 'file')}`);
-    else if (done.length) head.push(done.some(b => b.state !== 'completed') ? 'Background metadata finished — some imports need attention' : 'Background metadata complete');
+    const head = [line ? line.text : 'Metadata: Idle'];
     if (queue.length) head.push(`${plural(queue.length, 'card')} queued`);
-    if (ejects.length && !writing.length && !queue.length) head.push(`${ejects[ejects.length - 1].label} — ${ejects[ejects.length - 1].message}`);
     $('bg-text').textContent = head.join(' · ');
-    bg.dataset.state = writing.length ? 'writing' : done.some(b => b.state !== 'completed') ? 'attention' : 'done';
-    const bar = $('bg-bar');
-    bar.setAttribute('aria-expanded', bgOpen.v ? 'true' : 'false');
-    bar.onclick = () => { bgOpen.v = !bgOpen.v; renderBackground(snap); };
+    bg.dataset.state = line ? line.state : 'done';
+    $('bg-bar').onclick = () => { api.openMetadataManagement(); };
+    const more = $('bg-more');
+    const hasDetails = items.length + queue.length + ejects.length > 0;
+    more.hidden = !hasDetails;
+    more.setAttribute('aria-expanded', bgOpen.v && hasDetails ? 'true' : 'false');
+    more.onclick = () => { bgOpen.v = !bgOpen.v; renderBackground(snap); };
     const ul = $('bg-list');
-    ul.hidden = !bgOpen.v;
+    ul.hidden = !(bgOpen.v && hasDetails);
     const li = (text, state) => { const e = document.createElement('li'); e.textContent = text; e.dataset.state = state; return e; };
-    const META_DONE = { completed: 'metadata written', 'completed-with-errors': 'metadata needs attention — see Metadata Audit', partial: 'partly imported — open AutoIngest', failed: 'import failed — open AutoIngest' };
+    const META_DONE = { completed: 'metadata written', 'completed-with-errors': 'metadata needs attention — see Metadata Audit', partial: 'partly imported — open AutoIngest', failed: 'import failed — open AutoIngest', cancelled: 'cancelled' };
     ul.replaceChildren(
-      ...items.map(b => li(`${b.sourceLabel} → ${b.events.map(e => e.eventId).join(', ')} · ${b.state === 'pending' ? `metadata ${b.metadata.done.toLocaleString()} of ${b.metadata.total.toLocaleString()}` : (META_DONE[b.state] || b.state)}`, b.state)),
+      ...items.map(b => li(`${b.sourceLabel} → ${b.events.map(e => e.eventId).join(', ')} · ${b.state === 'pending' ? `metadata ${b.metadata.done.toLocaleString()}/${b.metadata.total.toLocaleString()}` : (META_DONE[b.state] || b.state)}`, b.state)),
       ...queue.map(q => li(`${q.sourceLabel} · queued #${q.position} → ${q.events.join(', ')}`, 'queued')),
       ...ejects.map(e => li(`${e.label} — ${e.message}`, 'ejected')));
+  }
+
+  /** Pause / Resume / Cancel — always ONE card's import. */
+  function controlImport(sourceId, action) {
+    const fn = action === 'pause' ? api.importPause : action === 'resume' ? api.importResume : api.importCancel;
+    return fn(sourceId);
+  }
+
+  /** This card's own copy (parallel imports): progress and its controls, in the card list. */
+  function renderCardImport(host, src) {
+    const op = (src.assessment || {}).importOp || null;
+    window.ImportProgress.render(host, op, {
+      compact: true,
+      onDecide: (choice) => api.importDecision(src.sourceId, choice),
+      onControl: (action) => controlImport(src.sourceId, action),
+    });
   }
 
   function rowFor(src) {
@@ -513,6 +622,7 @@
     row.querySelector('.card-label').textContent = src.label;
     row.querySelector('.card-disambiguator').textContent = src.labelCollision && src.disambiguator ? src.disambiguator : '';
     renderChip(row.querySelector('.card-chip'), src);
+    renderCardImport(row.querySelector('.card-ip'), src);
     renderEject(row.querySelector('.eject-btn'), row.querySelector('.eject-msg'), src);
     renderCleanup(row.querySelector('.cleanup-btn'), row.querySelector('.scx'), src);
     renderAssessment(row, src);
@@ -537,7 +647,7 @@
   // ── Expanded: Event Dump for one card ─────────────────────────────────────
 
   const xp = {
-    phInput: $('xp-ph-input'), phList: $('xp-ph-list'), phActive: -1, phMatches: [],
+    phInput: $('xp-ph-input'), phList: $('xp-ph-list'),
     picker: $('xp-picker'), pickerSearch: $('xp-picker-search'), pickerList: $('xp-picker-list'),
     pickerEvents: null, pickerChoice: null,
   };
@@ -548,41 +658,16 @@
     return (snap.sources || []).find(s => s.sourceId === v.sourceId) || null;
   }
 
-  function closePhotographerList() {
-    xp.phList.hidden = true;
-    xp.phInput.setAttribute('aria-expanded', 'false');
-    xp.phInput.removeAttribute('aria-activedescendant');
-    xp.phActive = -1;
-  }
-
-  function renderPhotographerList() {
-    const g = (snap && snap.dump) || { photographers: [] };
-    xp.phMatches = match(g.photographers, xp.phInput.value, 50);
-    if (xp.phActive >= xp.phMatches.length) xp.phActive = xp.phMatches.length ? 0 : -1;
-    const items = xp.phMatches.map((name, i) => {
-      const li = document.createElement('li');
-      li.id = `ph-opt-${i}`;
-      li.className = 'combo-item';
-      li.setAttribute('role', 'option');
-      li.setAttribute('aria-selected', i === xp.phActive ? 'true' : 'false');
-      li.textContent = name;
-      li.addEventListener('mousedown', (e) => { e.preventDefault(); choosePhotographer(name); });
-      return li;
-    });
-    if (!items.length) {
-      const li = document.createElement('li');
-      li.className = 'combo-empty';
-      li.textContent = xp.phInput.value.trim() ? 'No photographer matches — check the spelling.' : 'Type part of a name.';
-      items.push(li);
-    }
-    xp.phList.replaceChildren(...items);
-    xp.phList.hidden = false;
-    xp.phInput.setAttribute('aria-expanded', 'true');
-    if (xp.phActive >= 0) {
-      xp.phInput.setAttribute('aria-activedescendant', `ph-opt-${xp.phActive}`);
-      xp.phList.querySelector(`#ph-opt-${xp.phActive}`)?.scrollIntoView({ block: 'nearest' });
-    }
-  }
+  // The shared photographer combobox (photographerCombo.js) — the same one Divide Between Events uses.
+  const xpCombo = window.PhotographerCombo.attachPhotographerCombo({
+    input: xp.phInput, list: xp.phList, idPrefix: 'ph-opt',
+    getNames: () => ((snap && snap.dump) || { photographers: [] }).photographers,
+    onChoose: (name) => {
+      const src = currentSource();
+      if (src) api.setDumpOptions(src.sourceId, { photographer: name });
+    },
+  });
+  function closePhotographerList() { xpCombo.close(); }
 
   function choosePhotographer(name) {
     const src = currentSource();
@@ -591,26 +676,6 @@
     xp.phInput.value = name;
     api.setDumpOptions(src.sourceId, { photographer: name });
   }
-
-  xp.phInput.addEventListener('input', () => { xp.phActive = 0; renderPhotographerList(); });
-  xp.phInput.addEventListener('focus', () => { if (xp.phInput.value.trim()) renderPhotographerList(); });
-  xp.phInput.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (xp.phList.hidden) renderPhotographerList();
-      const n = xp.phMatches.length;
-      if (!n) return;
-      xp.phActive = e.key === 'ArrowDown' ? (xp.phActive + 1) % n : (xp.phActive - 1 + n) % n;
-      renderPhotographerList();
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      // Only a highlighted EXISTING name is ever selected — typed text alone is not a photographer.
-      if (!xp.phList.hidden && xp.phActive >= 0 && xp.phMatches[xp.phActive]) choosePhotographer(xp.phMatches[xp.phActive]);
-    } else if (e.key === 'Escape') {
-      if (!xp.phList.hidden) { e.preventDefault(); e.stopPropagation(); closePhotographerList(); }
-    }
-  });
-  xp.phInput.addEventListener('blur', () => { setTimeout(closePhotographerList, 120); });
 
   // One-click event picker (companion-owned).
   async function openEventPicker() {
@@ -863,6 +928,7 @@
     readyLine.hidden = pending;
     window.ImportProgress.render($('xp-ip'), op && op.state !== 'refused' ? op : null, {
       onDecide: (choice) => api.importDecision(src.sourceId, choice),
+      onControl: (action) => controlImport(src.sourceId, action),
     });
     const res = $('xp-result');
     const refused = !!(op && op.state === 'refused');

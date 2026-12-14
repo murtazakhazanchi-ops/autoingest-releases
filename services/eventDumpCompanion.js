@@ -132,8 +132,9 @@ function createEventDumpController(deps) {
       } : null,
       photographers: _photographers(),
       lastPhotographer: _lastPhotographer,
-      // Source transfer running or queued (any card). Metadata in the background never counts.
-      busy: deps.importService.isRunning(),
+      // A new import would wait (two cards already copying, one queued, or other AutoIngest work).
+      // Metadata in the background never counts.
+      busy: deps.importService.wouldQueue ? deps.importService.wouldQueue() : deps.importService.isRunning(),
       creatorOpen: _creatorOpen,
     };
   }
@@ -231,13 +232,15 @@ function createEventDumpController(deps) {
     if (!_event) return _refuse(sourceId, 'no-event');
     const opts = _optionsFor(sourceId);
     if (!opts.photographer || !_photographers().includes(opts.photographer)) return _refuse(sourceId, 'no-photographer');
+    // The destination and photographer are fixed at the operator's click: choosing another event for the next
+    // card while this one is being verified never redirects it (parallel imports).
+    const ev = _event;
+    const photographer = opts.photographer;
     const job = await deps.verifyJob(sourceId);          // complete and still the same card (dev/ino)
     if (!job || !deps.getCard(sourceId)) return _refuse(sourceId, 'assessment-unavailable');
     const plan = _plan(job, sourceId);
     if (plan.files.length === 0) return _refuse(sourceId, 'nothing-new');
 
-    const ev = _event;
-    const photographer = opts.photographer;
     log(`[event-dump] import started: ${plan.files.length} file(s) → event Dump (no main window)`);
     const final = await deps.importService.run({
       sourceId, kind: 'single', source: { label: card.label, path: card.mountpoint, volumeDev: job.identity ? job.identity.dev : null },
