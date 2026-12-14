@@ -208,7 +208,7 @@ const tree = (root) => {
     await openCleanup('bar');
     await confirmAndRun();
     t = await overlayText();
-    check(/In the Trash\s*103 files/.test(t) && /Left on the source\s*0 files/.test(t), `result: 103 in the Trash (${(t.match(/In the Trash.{0,40}/) || [''])[0]})`);
+    check(/In the Trash(?: \(confirmed\))?\s*103 files/.test(t) && /Left on the source\s*0 files/.test(t), `result: 103 in the Trash (${(t.match(/In the Trash.{0,40}/) || [''])[0]})`);
     await shoot(main, shots, '2-result-card-a');
     await closeDialog();
     const cardNow = Object.keys(tree(mA)).sort();
@@ -232,7 +232,7 @@ const tree = (root) => {
     check(/To the Trash\s*15 files/.test(t) && /Not imported\s*20 files/.test(t), `second cleanup sees exactly the new batch (${(t.match(/To the Trash.{0,30}/) || [''])[0]})`);
     await confirmAndRun();
     t = await overlayText();
-    check(/In the Trash\s*15 files/.test(t), 'second cleanup in the same session works');
+    check(/In the Trash(?: \(confirmed\))?\s*15 files/.test(t), 'second cleanup in the same session works');
     await closeDialog();
     check(batch2.every(p => !fs.existsSync(p)) && leave.every(p => fs.existsSync(p)), 'second batch gone from the card; the 20 still there');
 
@@ -336,8 +336,9 @@ const tree = (root) => {
     await main.click('#scxConfirm');
     await main.click('#scxGo');
     await new Promise((res) => { app.process().once('exit', res); setTimeout(res, 60000); });
+    // RC.15.1: up to 3 assets are moved at once — moves already in flight when the process is killed may complete.
     const gone = cH.filter(p => !fs.existsSync(p)).length;
-    check(gone === 3, `killed after 3 files went to the Trash (${gone} gone)`);
+    check(gone >= 3 && gone <= 5, `killed after 3 files went to the Trash (${gone} gone, in-flight moves included)`);
     const journals = fs.readdirSync(path.join(ud, 'source-cleanup', 'journal')).filter(x => x.endsWith('.json'));
     check(journals.length === 1, 'an unfinished journal survived the crash');
     app = null;
@@ -345,16 +346,39 @@ const tree = (root) => {
     await sleep(2500);   // startup recovery
     const hist = await main.evaluate(async () => window.api.sourceCleanupHistory());
     const rec = hist.find(h => h.state === 'reconciled');
-    check(rec && rec.summary.trashed === 3 && rec.summary.attention === 0, `restart: reconciled from the real state — 3 in the Trash, nothing repeated (${J(rec && rec.summary)})`);
-    check(cH.filter(p => !fs.existsSync(p)).length === 3, 'recovery moved nothing');
+    check(rec && rec.summary.trashed === gone && rec.summary.attention === 0 && !rec.summary.unconfirmed, `restart: reconciled from the real state — ${gone} found in the Trash by content, nothing repeated (${J(rec && rec.summary)})`);
+    check(cH.filter(p => !fs.existsSync(p)).length === gone, 'recovery moved nothing');
     await selectCard(mC, 'CARD_C');
     await openCleanup('bar');
     t = await overlayText();
-    check(/To the Trash\s*5 files/.test(t), `a new review offers the remaining 5 (${(t.match(/To the Trash.{0,30}/) || [''])[0]})`);
+    check(new RegExp(`To the Trash\\s*${8 - gone} files?`).test(t), `a new review offers the remaining ${8 - gone} (${(t.match(/To the Trash.{0,30}/) || [''])[0]})`);
     await confirmAndRun();
     await closeDialog();
     check(cH.every(p => !fs.existsSync(p)) && fs.readdirSync(trashOf(mC)).filter(x => /^CR_/.test(x)).length === 8, 'all 8 in the Trash exactly once');
     check(fs.readdirSync(path.join(ud, 'source-cleanup', 'journal')).filter(x => x.endsWith('.json')).length === 0, 'no journal left unfinished');
+
+    // ═══ I: RC.15.1 — the RC.15 false negative: listing the card's Trash folder fails during the run ═══
+    // (test-identity-only fault seam AI_RC151_TEST_TRASH_LIST_FAULT in main/main.js). RC.15 reported "0 in the Trash,
+    // N need attention" although every file was in the Trash; RC.15.1 confirms each by its exact name + content.
+    await stopApp();
+    await startApp({ AI_RC151_TEST_TRASH_LIST_FAULT: '1' });
+    const imgD = makeCard(work, 'CARD_D', 'ExFAT');
+    const mD = mountCard(imgD, path.join(work, 'mnt', 'CARD_D')); mounts.push(mD);
+    const cD = []; for (let i = 1; i <= 12; i++) cD.push(await photo(path.join(mD, 'DCIM', '100EOSR5'), `LF_${String(i).padStart(4, '0')}.JPG`));
+    await selectCard(mD, 'CARD_D');
+    const impD = await importFiles(cD, mD);
+    check(impD && impD.copied === 12, '12 imported for the listing-fault test');
+    check(await waitIdle(await main.evaluate(() => activeSource && activeSource.path)), 'metadata for the import finished');
+    await openCleanup('bar');
+    await confirmAndRun();
+    t = await overlayText();
+    const inTrashD = fs.readdirSync(trashOf(mD)).filter(x => /^LF_/.test(x)).length;
+    check(inTrashD === 12 && cD.every(p => !fs.existsSync(p)), `reality: all 12 left the card and are in its Trash (${inTrashD})`);
+    check(/In the Trash(?: \(confirmed\))?\s*12 files/.test(t) && !/Need attention|Not confirmed/.test(t), `listing fault: reported as 12 in the Trash, none uncertain (${(t.match(/In the Trash.{0,60}/) || [''])[0]} | ${(t.match(/(Need attention|Not confirmed).{0,40}/) || [''])[0]})`);
+    await shoot(main, shots, '9-listing-fault-result');
+    await closeDialog();
+    const histD = await main.evaluate(async () => window.api.sourceCleanupHistory());
+    check(histD[0] && histD[0].summary.trashed === 12 && !histD[0].summary.attention && !histD[0].summary.unconfirmed, `journal: 12 trashed, 0 uncertain (${J(histD[0] && histD[0].summary)})`);
     check(J(H.prodKeychainSnapshot()) === J(prodBefore), 'production Keychain items unchanged (presence only)');
   } catch (err) {
     failures++;

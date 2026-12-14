@@ -265,7 +265,7 @@ async function shoot(page, dir, name) {
     log('cleanup timeline (ms after release, metadata queue):', J(tl.map(([k, t, q]) => [k, t - tl[0][1], q && { a: q.active, q: q.queued, done: q.done, total: q.total }])), 'A op:', J(aMetaAfterCleanup && { stage: aMetaAfterCleanup.stage, state: aMetaAfterCleanup.state }));
     check(pendingAtReview === true, 'Card A\'s archive copies still had metadata pending when the cleanup review ran');
     check(/150 photos \(300 files/.test(reviewTextA) && /verified in the archive/.test(reviewTextA), `review during metadata: all 150 photos / 300 files eligible (${reviewTextA.slice(0, 160)})`);
-    check(/300 files moved to the card's Trash/.test(clA.done), `Move to Trash during metadata: ${clA.done.slice(0, 120)}`);
+    check(/Moved to the card's Trash and confirmed: 300 files/.test(clA.done), `Move to Trash during metadata: ${clA.done.slice(0, 120)}`);
     check(aMetaAfterCleanup && aMetaAfterCleanup.stage === 'metadata', 'Card A\'s metadata was still being written when its cleanup finished');
     const trashA = path.join(A.mnt, '.Trashes', String(process.getuid()));
     const trashedA = fs.existsSync(trashA) ? fs.readdirSync(trashA).filter(f => /^AAA_.*\.(JPG|DNG)$/.test(f)) : [];
@@ -356,7 +356,7 @@ async function shoot(page, dir, name) {
     check(cEnd && cEnd.state === 'completed', `Card C's metadata completed (${cEnd && cEnd.state})`);
     const del2 = await deleteOnC(null);
     const left2 = fs.readdirSync(cardC).filter(f => /^CCC_/.test(f));
-    check(left2.length === 0 && new RegExp(`${left1.length} files? permanently deleted`).test(del2), `after metadata finished, Delete Permanently removed the remaining ${left1.length} (${del2.slice(0, 100)})`);
+    check(left2.length === 0 && new RegExp(`Successfully deleted permanently: ${left1.length} files?`).test(del2), `after metadata finished, Delete Permanently removed the remaining ${left1.length} (${del2.slice(0, 100)})`);
     const archAfter = Object.fromEntries(Object.keys(archBefore).map(f => [f, sha(path.join(dumpOf(E2, P2), f))]));
     check(J(archAfter) === J(archBefore) && Object.keys(archBefore).length === 40, 'archive RAW copies untouched by both deletion runs');
     const jdone = path.join(ud, 'source-cleanup', 'journal', 'done');

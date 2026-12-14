@@ -121,8 +121,12 @@ const setActiveEvent = (main, archiveRoot, folder) => _setActive(main, path.join
       const byline = [].concat(tags['IPTC:By-line'] || tags['By-line'] || []);
       const artist = String(tags['IFD0:Artist'] || tags.Artist || '');
       const subj = [].concat(tags['XMP-dc:Subject'] || tags.Subject || []);
-      check(creator.includes(P1) && byline.includes(P1) && artist.includes(P1) && !creator.some(c => /dump/i.test(c)) && subj.includes('Waaz'),
-        `${f}: Creator/Artist/By-line = photographer (never "Dump"), event keywords written (${J({ creator, artist, byline, subj })})`);
+      const desc = String(tags['XMP-dc:Description'] || tags.Description || '');
+      const city = String(tags['XMP-photoshop:City'] || tags.City || '');
+      const loc = tags['XMP-iptcCore:Location'] || tags.Location;
+      // RC.15.1 Event Dump policy: Description, City, Country, Creator only — no component keyword, Sublocation or Hijri date
+      check(creator.includes(P1) && byline.includes(P1) && artist.includes(P1) && !creator.some(c => /dump/i.test(c)) && subj.length === 0 && !loc && desc.length > 0 && city.length > 0,
+        `${f}: Creator/Artist/By-line = photographer (never "Dump"); Dump policy — description + city, no component keywords (${J({ creator, artist, byline, subj, desc: !!desc, city: !!city, loc: !!loc })})`);
     }
     check(J(await srcBytes(Object.values(A))) === J(cardABefore), 'card A untouched (no source deletion)');
 

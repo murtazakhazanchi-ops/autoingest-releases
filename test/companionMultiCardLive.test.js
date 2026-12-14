@@ -296,7 +296,7 @@ async function shoot(page, dir, name) {
       await page.click(go);
       await page.waitForSelector(`.card-row[data-source-id="${idB}"] .scx[data-state="done"]`, { timeout: 60000 });
       const done = await page.textContent(`.card-row[data-source-id="${idB}"] .scx`);
-      check(/40 files moved to the card's Trash/.test(done), `cleanup done: ${done.slice(0, 120)}`);
+      check(/Moved to the card's Trash and confirmed: 40 files/.test(done), `cleanup done: ${done.slice(0, 120)}`);
       await shoot(page, shots, '4-companion-cleanup-done');
       await page.click(`.card-row[data-source-id="${idB}"] .scx button:has-text("Close")`);
     });

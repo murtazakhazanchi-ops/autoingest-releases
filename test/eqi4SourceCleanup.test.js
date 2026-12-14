@@ -96,6 +96,7 @@ function service(env, state = {}, extra = {}) {
       await walk(r); return out;
     },
     testHooks: extra.testHooks || null,
+    ...(extra.trashWorkers ? { trashWorkers: extra.trashWorkers } : {}),
     ...(extra.sourceIo ? { sourceIo: extra.sourceIo } : {}),
   });
 }
@@ -284,7 +285,8 @@ function service(env, state = {}, extra = {}) {
     await importFiles(env2, qs);
     let n = 0;
     const st = {};
-    const svc2 = service(env2, st, { testHooks: { crashAfterTrash: () => { if (++n === 2) fs.renameSync(env2.card, `${env2.card}-gone`); } } });
+    // one asset at a time (trashWorkers 1): exactly the moves before the removal happen (concurrency: see the RC.15.1 tests)
+    const svc2 = service(env2, st, { trashWorkers: 1, testHooks: { crashAfterTrash: () => { if (++n === 2) fs.renameSync(env2.card, `${env2.card}-gone`); } } });
     const res2 = await svc2.run((await svc2.review(env2.card)).reviewId);
     assert.equal(res2.summary.trashed, 2);
     assert.equal(res2.files.filter(f => f.state === 'not-removed' && /disconnected|Not verified|no longer/.test(f.error || '')).length, 3);
@@ -300,7 +302,7 @@ function service(env, state = {}, extra = {}) {
     const res = await svc.run((await svc.review(env.card)).reviewId);
     const by = Object.fromEntries(res.files.map(f => [path.basename(f.rel), f]));
     assert.equal(by['IMG_1.CR3'].state, 'trashed'); assert.equal(by['IMG_1.CR3'].partialAsset, true);
-    assert.equal(by['IMG_1.JPG'].state, 'not-removed');
+    assert.equal(by['IMG_1.JPG'].state, 'failed', 'RC.15.1: a refused move is reported as failed (still on the card), apart from kept files');
     assert.equal(by['IMG_2.JPG'].state, 'trashed');
     assert.equal(fs.existsSync(jpg), true);
   });
@@ -325,7 +327,8 @@ function service(env, state = {}, extra = {}) {
     const state = {};
     const svc = service(env, state);
     const rep = await svc.recover();
-    assert.deepEqual(rep[0].summary, { trashed: 1, deleted: 0, notRemoved: 2, attention: 1, bytes: size });
+    // RC.15.1: gone from both → "unconfirmed" (left the source, not found in the Trash) — never counted as trashed
+    assert.deepEqual(rep[0].summary, { trashed: 1, deleted: 0, notRemoved: 2, failed: 0, unconfirmed: 1, attention: 0, bytes: size, trashedBytes: size, deletedBytes: 0 });
     assert.equal(state.trashed || 0, 0, 'recovery never moved anything');
     assert.equal(fs.existsSync(ps[1]) && fs.existsSync(ps[3]), true);
     assert.equal(fs.readdirSync(path.join(env.userData, 'source-cleanup', 'journal')).filter(n => n.endsWith('.json')).length, 0, 'journal finished');
