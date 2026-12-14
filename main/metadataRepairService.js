@@ -94,7 +94,13 @@ function _proposedFields(record) {
       if (diff.status !== 'match') changes.push({ field, from: diff.actual, to: diff.expected, reason: diff.status });
     }
   }
-  if (record.keywords && !record.keywords.compliant) {
+  if (record.keywords && !record.keywords.compliant && record.keywords.policy === 'event-dump') {
+    // Event Dump policy: exactly the managed component keywords come off; every other keyword stays.
+    changes.push({
+      field: 'keywords', from: record.keywords.actual, to: record.keywords.preserved || [],
+      reason: 'component keywords assigned before the photo was sorted', detail: { remove: record.keywords.unexpected, keep: record.keywords.preserved || [] },
+    });
+  } else if (record.keywords && !record.keywords.compliant) {
     changes.push({
       field: 'keywords', from: record.keywords.actual, to: record.keywords.expected,
       reason: 'missing/unexpected/duplicate', detail: {

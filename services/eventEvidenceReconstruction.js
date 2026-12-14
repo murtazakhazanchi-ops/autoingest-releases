@@ -166,6 +166,8 @@ function buildFileEvidence(eventFolderPath, eventJson, filePath) {
     eventDescription: eventJson?.eventName || null,
     groups: group ? [group] : [], diskComponents: components,
   };
+  // Event Dump (RC.15.1): unsorted media gets the four-field Dump policy, never a component's metadata.
+  if (isDump) { evidence.scope = 'dump'; evidence.eventCity = eventJson?.globalCity || null; }
 
   const diagnostics = photographerUnresolved ? [PHOTOGRAPHER_UNRESOLVED_QMZ] : [];
   if (group) {
@@ -230,6 +232,7 @@ function buildEventEvidenceContext(eventFolderPath, eventJson, files) {
       eventDescription: eventJson?.eventName || null,
       groups: [...groupsByKey.values()],
       diskComponents: components,
+      eventCity: eventJson?.globalCity || null,   // Event Dump policy City (files in <event>/Dump/ — see exifService)
       eventJsonPath: path.join(eventFolderPath, 'event.json'),
     },
     files: outFiles,

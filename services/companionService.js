@@ -74,7 +74,7 @@ const IPC_HANDLE_CHANNELS = [
   'companion:setView', 'companion:listEvents', 'companion:chooseEvent',
   'companion:divideCommand', 'companion:divideEvents', 'companion:divideAssets', 'companion:divideThumbs',
   'companion:divideReview', 'companion:divideImport', 'companion:importDecision',
-  'companion:ejectCard', 'companion:cleanupReview', 'companion:cleanupRun', 'companion:cleanupClose', 'companion:cancelQueued',
+  'companion:ejectCard', 'companion:cleanupReview', 'companion:cleanupRun', 'companion:cleanupClose', 'companion:cleanupCheckAgain', 'companion:cancelQueued',
   'companion:importPause', 'companion:importResume', 'companion:importCancel', 'companion:openMetadataManagement',
 ];
 
@@ -267,7 +267,8 @@ function _cleanupView(sourceId) {
   const c = _cleanups.get(sourceId);
   if (!c) return _cleanup ? { state: 'idle' } : null;
   return { state: c.state, counts: c.counts || null, reasons: c.reasons || [], blockers: c.blockers || [], progress: c.progress || null,
-    summary: c.summary || null, kept: c.kept || [], verified: c.verified || null, fsType: c.fsType || null,
+    summary: c.summary || null, kept: c.kept || [], failures: c.failures || [], elapsedMs: c.elapsedMs || null, canCheckAgain: !!(c.runId && c.summary && c.summary.unconfirmed > 0 && c.state === 'done'),
+    checking: !!c.checking, verified: c.verified || null, fsType: c.fsType || null,
     breakdown: c.breakdown || null, trash: c.trash || null, remove: c.remove || null, method: c.method || null,
     reviewKey: c.state === 'review' ? String(c.at) : null,
     label: c.label || null };
@@ -418,6 +419,10 @@ function _registerIpc() {
   ipcMain.handle('companion:cleanupRun', (event, payload) => {
     if (!_isFromPopup(event)) return { ok: false, reason: 'invalid' };
     return _cleanupRun(payload);
+  });
+  ipcMain.handle('companion:cleanupCheckAgain', (event, payload) => {
+    if (!_isFromPopup(event)) return { ok: false, reason: 'invalid' };
+    return _cleanupCheckAgain(payload);
   });
   ipcMain.handle('companion:cleanupClose', (event, payload) => {
     if (!_isFromPopup(event)) return { ok: false, reason: 'invalid' };
@@ -581,13 +586,34 @@ async function _cleanupRun(payload) {
   _pushSnapshot();
   let r;
   try {
-    r = await _cleanup.run(entry.reviewId, { method, confirmDelete: method === 'delete' && payload.confirmDelete === true, onProgress: (p) => { entry.progress = { done: p.done, total: p.total, trashed: p.trashed }; _pushSnapshot(); } });
+    r = await _cleanup.run(entry.reviewId, { method, confirmDelete: method === 'delete' && payload.confirmDelete === true, onProgress: (p) => {
+      entry.progress = { done: p.done, total: p.total, trashed: p.trashed, removed: p.removed, bytes: p.bytes, bytesTotal: p.bytesTotal,
+        kept: p.kept, failed: p.failed, unconfirmed: p.unconfirmed, elapsedMs: p.elapsedMs, status: p.status, method: p.method };
+      _pushSnapshot();
+    } });
   } catch {
     r = { ok: false, blockers: ['Cleanup stopped unexpectedly — review the card again.'] };
   }
   entry.reviewId = null;
-  if (r && r.ok) Object.assign(entry, { state: 'done', summary: r.summary, kept: _keptReasons(r.files), progress: null });
+  if (r && r.ok) Object.assign(entry, { state: 'done', runId: r.id, summary: r.summary, elapsedMs: r.elapsedMs || null, kept: _keptReasons(r.files), failures: _keptReasons(r.files, 'failed'), progress: null });
   else Object.assign(entry, { state: 'refused', blockers: (r && r.blockers) || ['Cleanup did not run.'], progress: null });
+  // The card's contents changed: list it afresh now (not at the next card change).
+  if (r && r.ok && _assessor && typeof _assessor.refresh === 'function') { try { _assessor.refresh(sourceId); } catch { /* next poll */ } }
+  _pushSnapshot();
+  return { ok: !!(r && r.ok), summary: r && r.summary };
+}
+
+/** "Check again": looks for this card's unconfirmed Trash moves once more (by content). Never moves anything. */
+async function _cleanupCheckAgain(payload) {
+  const sourceId = _sourceIdOf(payload);
+  if (!sourceId || !_cleanup || typeof _cleanup.checkAgain !== 'function') return { ok: false, reason: 'invalid' };
+  const entry = _cleanups.get(sourceId);
+  if (!entry || entry.state !== 'done' || !entry.runId || entry.checking) return { ok: false, reason: 'no-run' };
+  entry.checking = true; _pushSnapshot();
+  let r;
+  try { r = await _cleanup.checkAgain(entry.runId); } catch { r = { ok: false }; }
+  entry.checking = false;
+  if (r && r.ok && _cleanups.get(sourceId) === entry) entry.summary = r.summary;
   _pushSnapshot();
   return { ok: !!(r && r.ok), summary: r && r.summary };
 }
@@ -595,11 +621,12 @@ async function _cleanupRun(payload) {
 /**
  * Why files stayed on the card, grouped: [{ reason, count }] (reason text only — never a path), most frequent first.
  * @param {Array<{ state: string, error: string|null }>} files
+ * @param {string} [state]  'not-removed' (kept) or 'failed' (the move / deletion was refused)
  */
-function _keptReasons(files) {
+function _keptReasons(files, state = 'not-removed') {
   const by = new Map();
   for (const f of files || []) {
-    if (!f || f.state !== 'not-removed') continue;
+    if (!f || f.state !== state) continue;
     const reason = String(f.error || 'Not verified at cleanup time').replace(/^Not verified at cleanup time: /, '');
     by.set(reason, (by.get(reason) || 0) + 1);
   }

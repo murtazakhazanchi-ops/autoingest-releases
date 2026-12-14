@@ -113,7 +113,7 @@ const SourceCleanup = (() => {
         <dt>Recover from</dt><dd>${trashWhere}</dd>
       </dl>
       ${rv.blockers.length ? `<div class="dsr-block" role="alert">${rv.blockers.map(b => `<p>${esc(b)}</p>`).join('')}</div>` : ''}
-      ${recovered.length ? `<p class="dsr-note">An earlier cleanup was interrupted and has been reconciled: ${recovered.map(r => `${r.summary.trashed} in the Trash, ${r.summary.notRemoved} left on the source${r.summary.attention ? `, ${r.summary.attention} need attention` : ''}`).join('; ')}. Nothing was repeated.</p>` : ''}
+      ${recovered.length ? `<p class="dsr-note">An earlier cleanup was interrupted and has been reconciled: ${recovered.map(r => `${r.summary.trashed} in the Trash, ${r.summary.notRemoved} left on the source${r.summary.unconfirmed ? `, ${r.summary.unconfirmed} not confirmed in the Trash` : ''}${r.summary.attention ? `, ${r.summary.attention} need attention` : ''}`).join('; ')}. Nothing was repeated.</p>` : ''}
       ${groups.length ? `<details class="dsr-problems scx-excluded"${c.eligibleFiles ? '' : ' open'}><summary>Why ${plural(c.excluded, 'file')} ${c.excluded === 1 ? 'is' : 'are'} excluded</summary><ul>${groups.map(([r, n]) => `<li><strong>${n.toLocaleString()}</strong> — ${esc(r)}</li>`).join('')}</ul>
         <ul class="scx-list">${(rv.excluded || []).slice(0, 80).map(e => `<li>${esc(e.rel)} — ${esc(e.reason)}</li>`).join('')}${c.excluded > 80 ? `<li>…and ${(c.excluded - 80).toLocaleString()} more</li>` : ''}</ul></details>` : ''}
       <p class="xem-statement">Only files verified against their archive copy are moved to the Trash. Nothing is deleted permanently. Unimported, changed or unverified files stay on the source, and camera folders are never removed.</p>
@@ -171,14 +171,17 @@ const SourceCleanup = (() => {
     const kept = res.files.filter(f => f.state !== 'trashed');
     _dropFromWorkspace(trashed.map(f => `${rv.source.root}${sep}${f.rel}`));
     try {
-      _scLastBatch = { deleted: s.trashed, failed: s.notRemoved + s.attention, timestamp: Date.now(),
+      _scLastBatch = { deleted: s.trashed, failed: s.notRemoved + (s.failed || 0) + (s.unconfirmed || 0) + s.attention, timestamp: Date.now(),
         errors: kept.map(f => ({ file: f.rel.split(/[\\/]/).pop(), error: f.error || f.state })) };
     } catch { /* Activity Log panel not present */ }
-    const tone = s.attention ? 'warn' : 'ok';
-    const o = _show(`<h3 id="scxTitle">${s.attention ? 'Cleanup finished — some files need attention' : 'Cleanup finished'}</h3>
+    const unsure = (s.unconfirmed || 0) + s.attention;
+    const tone = unsure || s.failed ? 'warn' : 'ok';
+    const o = _show(`<h3 id="scxTitle">${unsure ? 'Cleanup finished — some files need attention' : 'Cleanup finished'}</h3>
       <dl class="xem-facts scx-facts">
-        <dt>In the Trash</dt><dd><strong>${plural(s.trashed, 'file')}</strong> · ${bytes(s.bytes)}</dd>
+        <dt>In the Trash (confirmed)</dt><dd><strong>${plural(s.trashed, 'file')}</strong> · ${bytes(s.bytes)}</dd>
         <dt>Left on the source</dt><dd>${plural(s.notRemoved, 'file')}</dd>
+        ${s.failed ? `<dt>Could not be moved</dt><dd class="scx-warn">${plural(s.failed, 'file')} — still on the source</dd>` : ''}
+        ${s.unconfirmed ? `<dt>Not confirmed in the Trash</dt><dd class="scx-warn">${plural(s.unconfirmed, 'file')} — left the source but AutoIngest could not confirm them in its Trash; they were not moved or deleted again. Check the Trash before reusing the card</dd>` : ''}
         ${s.attention ? `<dt>Need attention</dt><dd class="scx-warn">${plural(s.attention, 'file')} — left the source but were not found in the Trash; check the Trash before reusing the card</dd>` : ''}
       </dl>
       ${kept.length ? `<details class="dsr-problems"${tone === 'warn' ? ' open' : ''}><summary>${plural(kept.length, 'file')} not moved</summary><ul>${kept.slice(0, 80).map(f => `<li>${esc(f.rel)} — ${esc(f.error || f.state)}</li>`).join('')}</ul></details>` : ''}
@@ -186,7 +189,7 @@ const SourceCleanup = (() => {
       <div class="dup-actions"><button type="button" class="dup-btn dup-btn-primary" id="scxDone">Done</button></div>`);
     o.querySelector('#scxDone').addEventListener('click', close);
     o.querySelector('#scxDone').focus();
-    showMessage(`${plural(s.trashed, 'file')} moved to the Trash${s.notRemoved ? `, ${s.notRemoved} left on the source` : ''}.`, 8000);
+    showMessage(`${plural(s.trashed, 'file')} moved to the Trash${s.notRemoved ? `, ${s.notRemoved} left on the source` : ''}${s.unconfirmed ? `, ${s.unconfirmed} not confirmed in the Trash` : ''}${s.failed ? `, ${s.failed} could not be moved` : ''}.`, 8000);
   }
 
   /** Removes trashed files from the open source's grid and selection (nothing else changes). */

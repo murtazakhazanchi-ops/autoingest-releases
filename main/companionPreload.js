@@ -45,6 +45,7 @@ contextBridge.exposeInMainWorld('companion', {
   cleanupRun:      (sourceId, method = 'trash', confirmDelete = false) => ipcRenderer.invoke('companion:cleanupRun',
     method === 'delete' ? { sourceId, confirm: true, method, confirmDelete: confirmDelete === true } : { sourceId, confirm: true, method: 'trash' }),
   cleanupClose:    (sourceId) => ipcRenderer.invoke('companion:cleanupClose', { sourceId }),
+  cleanupCheckAgain: (sourceId) => ipcRenderer.invoke('companion:cleanupCheckAgain', { sourceId }),
   cancelQueued:    (sourceId) => ipcRenderer.invoke('companion:cancelQueued', { sourceId }),
   // Parallel imports — this card's copy only.
   importPause:     (sourceId) => ipcRenderer.invoke('companion:importPause', { sourceId }),

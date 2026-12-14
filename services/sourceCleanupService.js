@@ -47,6 +47,13 @@ const DONE_KEEP = 100;
 const MAX_DEFERRALS = 3;
 const METADATA_PENDING_REASON = 'Its archive copy is still receiving metadata — Move to Trash now, or Delete Permanently once metadata has finished';
 const METHODS = new Set(['trash', 'delete']);
+const FINAL_STATES = new Set(['trashed', 'deleted', 'not-removed', 'failed', 'needs-attention', 'unconfirmed']);
+const UNCONFIRMED_REASON = 'Left the card, but AutoIngest could not confirm it in the card\'s Trash — open the card\'s Trash in Finder (Put Back restores it), or use Check again';
+/** Move to Trash: the journal log is flushed after this many outcomes or this long, whichever comes first. */
+const TRASH_FLUSH_FILES = 25;
+const TRASH_FLUSH_MS = 1000;
+/** End-of-run confirmation of unconfirmed Trash moves (ms between attempts). */
+const FINAL_CONFIRM_DELAYS_MS = [500, 1500];
 const KIND = (p) => {
   const e = path.extname(p).toLowerCase();
   if (e === '.xmp') return 'xmp';
@@ -73,6 +80,7 @@ const KIND = (p) => {
  * @param {(root: string) => Promise<Array<{path:string,size:number}>>} deps.listSource
  * @param {(msg: string) => void} [deps.log]
  * @param {object} [deps.testHooks]  { crashAfterTrash(n), crashAfterDelete(n) } — tests only
+ * @param {number} [deps.trashWorkers]  Move to Trash: assets moved at once (default 3)
  * @param {string} [deps.platform]  process.platform (tests)
  * @param {(root: string) => Promise<boolean>} [deps.isSystemVolume]  the startup disk check (tests); default: same device as '/'
  */
@@ -169,7 +177,7 @@ function createSourceCleanupService(deps) {
    * is enough. What pending metadata MEANS is decided per method in run(): nothing for Move to Trash (the file
    * stays recoverable); for Delete Permanently see _metadataPending.
    */
-  const eligibilityIo = () => ({ ...deps.io, canonicalOf, writing: undefined });
+  const eligibilityIo = () => ({ fingerprint: deps.evidence.fingerprint, ...deps.io, canonicalOf, writing: undefined, full: false });
 
   /**
    * Delete Permanently refuses while the archive copy still has metadata queued or being written: ExifTool's
@@ -230,13 +238,60 @@ function createSourceCleanupService(deps) {
   }
 
   // ── journal / recovery ───────────────────────────────────────────────────────
+  // A run's journal is TWO files (RC.15.1): <op>.json — the plan, written durably once before anything is touched
+  // (every file with its import fingerprint) — and <op>.log — one JSON line per state change, appended. Appending
+  // keeps the cost per file constant (RC.15 rewrote and flushed the whole plan twice per file). Delete Permanently
+  // flushes every intent and outcome before the next unlink; Move to Trash flushes in small batches — a file
+  // whose outcome was not flushed is found again by recovery from the real card / Trash state (by content).
+  const _logOf = (file) => file.replace(/\.json$/, '.log');
+
+  function _openLog(file) {
+    let fh = null, created = false, lines = [], chain = Promise.resolve();
+    const doFlush = async (sync) => {
+      if (!fh) { fh = await fsp.open(_logOf(file), 'a'); created = true; }
+      if (lines.length) {
+        const batch = lines; lines = [];
+        try { await fh.write(batch.join('\n') + '\n'); } catch (err) { lines = batch.concat(lines); throw err; }   // kept for the next flush
+      }
+      if (sync) { await fh.sync(); if (created) { created = false; await _syncDir(path.dirname(file)); } }
+    };
+    // Flushes are serialized (Move to Trash runs several assets at once). A failed flush rejects the caller.
+    const flush = ({ sync = true } = {}) => { const p = chain.then(() => doFlush(sync)); chain = p.catch(() => {}); return p; };
+    return {
+      /** Buffers records; with { sync: true } they (and everything before them) are written and flushed now. */
+      append(records, { sync = false } = {}) {
+        if (records && records.length) lines.push(...records.map(r => JSON.stringify(r)));
+        return sync ? flush({ sync: true }) : Promise.resolve();
+      },
+      flush,
+      async close() { await chain; if (fh) { const h = fh; fh = null; await h.close().catch(() => {}); } },
+    };
+  }
+
+  /** Applies a run's log to its plan (a torn last line — power loss mid-append — is ignored). */
+  async function _fold(file, doc) {
+    let text = '';
+    try { text = await fsp.readFile(_logOf(file), 'utf8'); } catch { return doc; }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      let r; try { r = JSON.parse(line); } catch { continue; }
+      const f = Number.isInteger(r.i) ? doc.files[r.i] : null;
+      if (!f) continue;
+      const { i, ...rest } = r;
+      Object.assign(f, rest);
+      if (!('error' in rest) && rest.state && rest.state !== 'not-removed') delete f.error;
+    }
+    return doc;
+  }
+
   async function _openJournals() {
     let names = [];
     try { names = (await fsp.readdir(journalDir)).filter(n => n.endsWith('.json')); } catch { return []; }
     const out = [];
     for (const n of names) {
-      try { out.push({ file: path.join(journalDir, n), doc: JSON.parse(await fsp.readFile(path.join(journalDir, n), 'utf8')) }); }
-      catch { out.push({ file: path.join(journalDir, n), doc: null }); }
+      const file = path.join(journalDir, n);
+      try { out.push({ file, doc: await _fold(file, JSON.parse(await fsp.readFile(file, 'utf8'))) }); }
+      catch { out.push({ file, doc: null }); }
     }
     return out;
   }
@@ -245,21 +300,43 @@ function createSourceCleanupService(deps) {
     await _writeJson(file, doc);
     await fsp.mkdir(doneDir, { recursive: true });
     await fsp.rename(file, path.join(doneDir, path.basename(file)));
+    await fsp.unlink(_logOf(file)).catch(() => {});
     try {
       const old = (await fsp.readdir(doneDir)).filter(n => n.endsWith('.json')).sort();
       for (const n of old.slice(0, Math.max(0, old.length - DONE_KEEP))) await fsp.unlink(path.join(doneDir, n)).catch(() => {});
     } catch { /* keep */ }
   }
 
-  /** Reconciles every unfinished run from the real source/Trash state. Never trashes anything. */
+  /** The import fingerprint of a journaled file (newer journals carry it; older ones: from the import evidence). */
+  async function _fpFor(f, evidenceCache, root) {
+    if (f.fp) return f.fp;
+    if (!root) return null;
+    if (!evidenceCache.has(root)) evidenceCache.set(root, await deps.evidence.forSource(deps.userData, root).catch(() => new Map()));
+    const ev = evidenceCache.get(root).get(path.resolve(f.path));
+    return (ev && ev.src_fp) || null;
+  }
+
+  /**
+   * Where a Move-to-Trash file is NOW — on the card, in the card's Trash (the same content), or neither. Never moves
+   * anything. Used by recovery, by the end-of-run confirmation and by "Check again".
+   */
+  async function _locateTrashed(f, cap, fp, delays) {
+    const where = await deps.trash.locate(f.path, f.size, f.trashBefore || [], cap, fp, delays).catch(() => ({ where: 'unknown' }));
+    if (where.where === 'source') return { state: 'not-removed', error: 'Still on the source (left untouched)' };
+    if (where.where === 'trash') return { state: 'trashed', trashPath: where.trashPath, verifiedBy: fp ? 'content' : 'name-size' };
+    return { state: 'unconfirmed', error: UNCONFIRMED_REASON, diag: where.diag || null };
+  }
+
+  /** Reconciles every unfinished run from the real source/Trash state. Never trashes or deletes anything. */
   async function recover() {
     if (running) return [];
     const reports = [];
+    const evidenceCache = new Map();
     for (const { file, doc } of await _openJournals()) {
       if (!doc || doc.schema !== SCHEMA) { reports.push({ id: path.basename(file), state: 'unreadable' }); continue; }
       let cap = doc.capability || null;
       for (const f of doc.files) {
-        if (f.state === 'trashed' || f.state === 'deleted' || f.state === 'not-removed' || f.state === 'needs-attention') continue;
+        if (FINAL_STATES.has(f.state)) continue;
         if (f.state === 'deleting') {
           // Permanent deletion interrupted: never repeated. A file still there (same identity) was not deleted;
           // a missing file is NOT assumed deleted — it needs the operator's attention.
@@ -273,33 +350,45 @@ function createSourceCleanupService(deps) {
           }
           continue;
         }
-        if (f.state !== 'trashing') {
-          // never started — but never assumed: a file no longer on the source is put to the operator
+        if ((doc.method || 'trash') !== 'trash' && f.state !== 'trashing') {
+          // Delete Permanently, never started — but never assumed: a file no longer on the source is put to the operator
           const st = await fsp.lstat(f.path).catch(() => null);
           if (st && st.isFile()) { f.state = 'not-removed'; f.error = 'Not started before the interruption'; }
-          else { f.state = 'needs-attention'; f.error = 'Not on the source after the interruption, and not recorded as removed — check the card and the Trash'; }
+          else { f.state = 'needs-attention'; f.error = 'Not on the source after the interruption, and not recorded as removed — check the card'; }
           continue;
         }
-        const where = await deps.trash.locate(f.path, f.size, f.trashBefore || [], cap).catch(() => ({ where: 'unknown' }));
-        if (where.where === 'source') { f.state = 'not-removed'; f.error = 'Still on the source after the interruption (left untouched)'; }
-        else if (where.where === 'trash') { f.state = 'trashed'; f.trashPath = where.trashPath; f.recovered = true; }
-        else { f.state = 'needs-attention'; f.error = 'Not on the source and not found in the Trash (card removed?) — check the Trash and the card'; }
+        // Move to Trash: planned or in flight when interrupted — the move may have happened after the last flushed
+        // log line, so the file is looked for (by content) on the card and in its Trash.
+        const r = await _locateTrashed(f, cap, await _fpFor(f, evidenceCache, doc.source && doc.source.root), [0]);
+        Object.assign(f, r); if (r.state === 'trashed') { delete f.error; f.recovered = true; }
+        if (r.state === 'not-removed') f.error = f.state === 'planned' ? 'Not started before the interruption' : 'Still on the source after the interruption (left untouched)';
       }
       doc.state = 'reconciled';
       doc.reconciledAt = new Date().toISOString();
       doc.summary = _summary(doc.files);
       await _finish(file, doc);
-      log(`[source-cleanup] interrupted run reconciled: ${doc.summary.trashed} trashed, ${doc.summary.notRemoved} not removed, ${doc.summary.attention} need attention`);
-      reports.push({ id: doc.id, state: 'reconciled', summary: doc.summary, startedAt: doc.startedAt });
+      log(`[source-cleanup] interrupted run reconciled: ${doc.summary.trashed} trashed, ${doc.summary.deleted} deleted, ${doc.summary.notRemoved} not removed, ${doc.summary.unconfirmed} unconfirmed, ${doc.summary.attention} need attention`);
+      reports.push({ id: doc.id, state: 'reconciled', method: doc.method || 'trash', summary: doc.summary, startedAt: doc.startedAt });
     }
     return reports;
   }
 
+  /**
+   * Final disposition counts, each established independently:
+   *   trashed      left the source AND found in its Trash as the same content (recoverable)
+   *   deleted      permanently deleted after explicit confirmation (journaled outcome)
+   *   notRemoved   still at its original path (kept: not verified now, refused by a last check, not started)
+ *   failed       the Trash / deletion was attempted and refused — still at its original path
+   *   unconfirmed  Move to Trash: left the source, but not (yet) found in the Trash — never counted as trashed
+   *   attention    anything else uncertain (e.g. an interrupted permanent deletion)
+   */
   function _summary(files) {
-    const s = { trashed: 0, deleted: 0, notRemoved: 0, attention: 0, bytes: 0 };
+    const s = { trashed: 0, deleted: 0, notRemoved: 0, failed: 0, unconfirmed: 0, attention: 0, bytes: 0, trashedBytes: 0, deletedBytes: 0 };
     for (const f of files) {
-      if (f.state === 'trashed') { s.trashed++; s.bytes += f.size || 0; }
-      else if (f.state === 'deleted') { s.deleted++; s.bytes += f.size || 0; }
+      if (f.state === 'trashed') { s.trashed++; s.bytes += f.size || 0; s.trashedBytes += f.size || 0; }
+      else if (f.state === 'deleted') { s.deleted++; s.bytes += f.size || 0; s.deletedBytes += f.size || 0; }
+      else if (f.state === 'unconfirmed') s.unconfirmed++;
+      else if (f.state === 'failed') s.failed++;
       else if (f.state === 'needs-attention') s.attention++;
       else s.notRemoved++;
     }
@@ -380,6 +469,11 @@ function createSourceCleanupService(deps) {
   }
 
   // ── run ──────────────────────────────────────────────────────────────────────
+  /** The journal record of one file's current state (appended to the run's log). */
+  const _rec = (m) => ({ i: m.i, state: m.state, error: m.error || null, ...(m.trashPath ? { trashPath: m.trashPath } : {}),
+    ...(m.trashBefore && m.trashBefore.length ? { trashBefore: m.trashBefore } : {}), ...(m.evidence ? { evidence: m.evidence, dest: m.dest } : {}),
+    ...(m.partialAsset ? { partialAsset: true } : {}), ...(m.verifiedBy ? { verifiedBy: m.verifiedBy } : {}), ...(m.diag ? { diag: m.diag } : {}) });
+
   async function run(reviewId, { onProgress, method = 'trash', confirmDelete = false } = {}) {
     if (!METHODS.has(method)) return { ok: false, blockers: ['Unknown cleanup method.'] };
     if (method === 'delete' && confirmDelete !== true) return { ok: false, blockers: ['Permanent deletion needs your explicit confirmation.'] };
@@ -402,91 +496,228 @@ function createSourceCleanupService(deps) {
     if (!rv.assets.length) return { ok: false, blockers: ['Nothing is eligible for cleanup.'] };
     if (!(await _lock())) return { ok: false, blockers: ['Another AutoIngest window or instance is cleaning a source — try again when it finishes.'] };
     running = rv.sourceRoot;
+    const started = Date.now();
     // The card is in use until the last Trash move is journaled: Eject Card refuses meanwhile.
     const ioToken = deps.sourceIo ? deps.sourceIo.begin('cleanup', rv.sourceRoot) : 0;
     const id = `sc-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
     const file = path.join(journalDir, `${id}.json`);
+    const jlog = _openLog(file);
+    let evidence = new Map();
+    try { evidence = await deps.evidence.forSource(deps.userData, rv.sourceRoot); } catch { /* every asset is then verified in full */ }
     const doc = {
-      schema: SCHEMA, version: 1, id, state: 'running', method, startedAt: new Date().toISOString(), pid: process.pid,
+      schema: SCHEMA, version: 2, id, state: 'running', method, startedAt: new Date().toISOString(), pid: process.pid,
       source: { root: rv.sourceRoot }, capability: { platform: cap.platform, trashDir: cap.trashDir, volume: cap.volume, fsType: cap.fsType },
       files: [],
     };
     for (const asset of rv.assets) for (const p of asset.files) {
       const f = rv.byPath.get(p) || { path: p, size: 0 };
-      doc.files.push({ asset: asset.id, path: p, size: f.size, dest: f.dest || null, verified: f.verified || null, batchId: f.batchId || null, state: 'planned' });
+      const ev = evidence.get(path.resolve(p));
+      doc.files.push({ i: doc.files.length, asset: asset.id, path: p, size: f.size, dest: f.dest || null, verified: f.verified || null, batchId: f.batchId || null,
+        fp: (ev && ev.src_fp) || null, state: 'planned' });
     }
     const total = doc.files.length;
-    let done = 0, trashedCount = 0;
-    const emit = (status) => { if (onProgress) { try { onProgress({ id, done, total, trashed: trashedCount, status }); } catch { /* observer */ } } };
+    const bytesTotal = doc.files.reduce((n, f) => n + (f.size || 0), 0);
+    const c = { done: 0, removed: 0, bytes: 0, kept: 0, failed: 0, unconfirmed: 0 };
+    const emit = (status) => {
+      if (!onProgress) return;
+      try {
+        onProgress({ id, method, status, done: c.done, total, trashed: c.removed, removed: c.removed, bytes: c.bytes, bytesTotal,
+          kept: c.kept, failed: c.failed, unconfirmed: c.unconfirmed, elapsedMs: Date.now() - started });
+      } catch { /* observer */ }
+    };
+    const count = (m) => {
+      c.done++;
+      if (m.state === 'trashed' || m.state === 'deleted') { c.removed++; c.bytes += m.size || 0; }
+      else if (m.state === 'failed') c.failed++;
+      else if (m.state === 'unconfirmed' || m.state === 'needs-attention') c.unconfirmed++;
+      else c.kept++;
+    };
+    const keep = async (members, reason, { sync = false } = {}) => {
+      for (const m of members) { m.state = 'not-removed'; m.error = reason; count(m); }
+      await jlog.append(members.map(_rec), { sync });
+      emit('running');
+    };
     try {
-      await _writeJson(file, doc);
+      await _writeJson(file, doc);         // the plan, durable before anything is touched
       emit('verifying');
-      // Delete Permanently: an asset whose archive copy still has metadata pending goes to the back of the line (at
-      // most MAX_DEFERRALS times, never waited on — cleanup never trails the metadata writer); still pending at its
-      // last turn → kept, with the reason. Move to Trash is never held back by metadata.
-      const queue = rv.assets.map(asset => ({ asset, deferred: 0 }));
-      while (queue.length) {
-        const { asset, deferred } = queue.shift();
-        const members = doc.files.filter(f => f.asset === asset.id);
-        const rootOk = await fsp.stat(rv.sourceRoot).then(s => s.isDirectory(), () => false);
-        if (!rootOk) {
-          for (const m of doc.files.filter(x => x.state === 'planned')) { m.state = 'not-removed'; m.error = 'The source was disconnected'; }
-          break;
+      if (method === 'delete') await _runDelete(rv, doc, evidence, jlog, { count, keep, emit });
+      else await _runTrash(rv, doc, evidence, cap, jlog, { count, keep, emit });
+      await jlog.flush();
+      // End of run: every unconfirmed Trash move is looked for once more (by content), after a short delay.
+      const unsure = doc.files.filter(f => f.state === 'unconfirmed');
+      if (unsure.length) {
+        emit('confirming');
+        // Bounded: one wait per pass for ALL unconfirmed files (not per file), at most FINAL_CONFIRM_DELAYS_MS.length passes.
+        const results = new Map();
+        for (const d of FINAL_CONFIRM_DELAYS_MS) {
+          const open = unsure.filter(m => !results.has(m) || results.get(m).state === 'unconfirmed');
+          if (!open.length) break;
+          await new Promise(r => setTimeout(r, d));
+          for (const m of open) results.set(m, await _locateTrashed(m, cap, m.fp, [0]));
         }
-        // Delete Permanently: pin each file's identity BEFORE it is hashed; the unlink is refused unless the
-        // file is still exactly that one (inode, size, modification time) — so what is deleted is what was verified.
-        const pinned = method === 'delete' ? new Map(await Promise.all(members.map(async m => [m.path, await fsp.lstat(m.path).catch(() => null)]))) : null;
-        // Re-verify the whole asset now — never trust the review's result for a card that may have changed.
-        const evidence = await deps.evidence.forSource(deps.userData, rv.sourceRoot);
-        if (method === 'delete' && members.some(m => _metadataPending(m.dest))) {
-          if (deferred < MAX_DEFERRALS && queue.length) { queue.push({ asset, deferred: deferred + 1 }); continue; }
-          for (const m of members) { m.state = 'not-removed'; m.error = METADATA_PENDING_REASON; }
-          done += members.length; emit('running');
-          await _writeJson(file, doc);
-          continue;
+        for (const m of unsure) {
+          const r = results.get(m) || { state: 'unconfirmed' };
+          if (r.state === 'trashed') { m.state = 'trashed'; m.trashPath = r.trashPath; m.verifiedBy = r.verifiedBy; m.error = null; m.confirmedLate = true; c.unconfirmed--; c.removed++; c.bytes += m.size || 0; }
+          else if (r.state === 'not-removed') { m.state = 'not-removed'; m.error = 'Back on the card — left untouched'; c.unconfirmed--; c.kept++; }
+          else if (r.state === 'unconfirmed') m.diag = { ...(m.diag || {}), final: r.diag || null };
         }
-        const fresh = await deps.eligibility.assess({ sourceRoot: rv.sourceRoot, files: members.map(m => ({ path: m.path, size: m.size })), evidence, io: eligibilityIo() });
-        const bad = fresh.files.find(r => !r.eligible);
-        if (bad) {
-          for (const m of members) { m.state = 'not-removed'; m.error = `Not verified at cleanup time: ${bad.reason}`; }
-          done += members.length; emit('running');
-          await _writeJson(file, doc);
-          continue;
-        }
-        if (method === 'delete') {
-          await _deleteAsset(rv, members, fresh, pinned, file, doc, () => { done++; emit('running'); }, () => { trashedCount++; });
-          continue;
-        }
-        for (const m of members) {
-          m.state = 'trashing';
-          const res = await deps.trash.trashFile(m.path, cap, undefined, { beforeTrash: async (cands) => { m.trashBefore = cands; await _writeJson(file, doc); } });
-          if (res.outcome === 'trashed') { m.state = 'trashed'; m.trashPath = res.trashPath; trashedCount++; }
-          else { m.state = res.outcome; m.error = res.error; }
-          done++;
-          await _writeJson(file, doc);
-          emit('running');
-          if (deps.testHooks && typeof deps.testHooks.crashAfterTrash === 'function') deps.testHooks.crashAfterTrash(trashedCount);
-          if (res.outcome !== 'trashed') {
-            // The asset is now split (some files trashed, this one not): stop this asset and say so.
-            for (const rest of members.filter(x => x.state === 'planned')) { rest.state = 'not-removed'; rest.error = `Kept: ${path.basename(m.path)} could not be moved (${res.error})`; done++; }
-            const gone = members.filter(x => x.state === 'trashed');
-            if (gone.length) for (const g of gone) g.partialAsset = true;
-            break;
-          }
-        }
+        if (unsure.some(m => m.state === 'unconfirmed')) log(`[source-cleanup] ${unsure.filter(m => m.state === 'unconfirmed').length} file(s) left the source but could not be confirmed in its Trash (${_diagSummary(unsure)})`);
       }
       doc.state = 'done';
       doc.finishedAt = new Date().toISOString();
+      doc.elapsedMs = Date.now() - started;
       doc.summary = _summary(doc.files);
+      await jlog.close();
       await _finish(file, doc);
       emit('done');
-      log(`[source-cleanup] ${method === 'delete' ? `${doc.summary.deleted} file(s) permanently deleted` : `${doc.summary.trashed} file(s) moved to the Trash`}, ${doc.summary.notRemoved} not removed, ${doc.summary.attention} need attention`);
-      return { ok: true, id, method, summary: doc.summary, files: doc.files.map(f => ({ rel: path.relative(rv.sourceRoot, f.path), state: f.state, error: f.error || null, trashPath: f.trashPath || null, partialAsset: !!f.partialAsset, size: f.size })) };
+      const s = doc.summary;
+      log(`[source-cleanup] ${method === 'delete' ? `${s.deleted} file(s) permanently deleted` : `${s.trashed} file(s) moved to the Trash`}, ${s.notRemoved} not removed, ${s.failed} failed, ${s.unconfirmed} unconfirmed, ${s.attention} need attention, ${doc.elapsedMs} ms`);
+      return { ok: true, id, method, elapsedMs: doc.elapsedMs, summary: s, files: doc.files.map(f => ({ rel: path.relative(rv.sourceRoot, f.path), state: f.state, error: f.error || null, trashPath: f.trashPath || null, partialAsset: !!f.partialAsset, size: f.size })) };
     } finally {
+      await jlog.close();
       running = null;
       if (deps.sourceIo) deps.sourceIo.end(ioToken);
       await _unlock();
     }
+  }
+
+  /** Error codes only — never names or paths. */
+  function _diagSummary(files) {
+    const codes = new Map();
+    for (const f of files) {
+      const d = f.diag || {};
+      for (const k of [d.listError, d.statError, d.final && d.final.listError, d.moveError ? 'move-error' : null, d.fingerprintMismatch ? 'content-mismatch' : null]) if (k) codes.set(k, (codes.get(k) || 0) + 1);
+    }
+    return codes.size ? [...codes].map(([k, n]) => `${k}×${n}`).join(', ') : 'no listing error';
+  }
+
+  /** Bounded concurrency for Move to Trash (assets in parallel; one asset's files in order). */
+  const TRASH_WORKERS = 3;
+
+  /**
+   * Move to Trash. Each asset: the fast revalidation of what the review verified in full (eligibility.recheck: same
+   * card file — size, time, content fingerprint — and the very archive copy that was verified); anything that does
+   * not match is re-verified in full. Then each file is moved and proven to be in the card's Trash by content.
+   * Outcomes are appended to the journal log and flushed in small batches.
+   */
+  async function _runTrash(rv, doc, evidence, cap, jlog, { count, keep, emit }) {
+    const queue = rv.assets.slice();
+    let lastFlush = Date.now(), sinceFlush = 0, disconnected = false;
+    const maybeFlush = async (force = false) => {
+      if (force || sinceFlush >= TRASH_FLUSH_FILES || Date.now() - lastFlush >= TRASH_FLUSH_MS) { sinceFlush = 0; lastFlush = Date.now(); await jlog.flush(); }
+    };
+    const worker = async () => {
+      while (queue.length && !disconnected) {
+        const asset = queue.shift();
+        const members = doc.files.filter(f => f.asset === asset.id);
+        if (!(await fsp.stat(rv.sourceRoot).then(s => s.isDirectory(), () => false))) { disconnected = true; break; }
+        const quick = await deps.eligibility.recheck({ sourceRoot: rv.sourceRoot, files: members.map(m => rv.byPath.get(m.path) || { path: m.path }), evidence, io: eligibilityIo() }).catch(() => ({ ok: false }));
+        if (!quick.ok) {
+          const fresh = await deps.eligibility.assess({ sourceRoot: rv.sourceRoot, files: members.map(m => ({ path: m.path, size: m.size })), evidence, io: eligibilityIo() });
+          const bad = fresh.files.find(r => !r.eligible);
+          if (bad) { await keep(members, `Not verified at cleanup time: ${bad.reason}`); continue; }
+        }
+        for (const m of members) {
+          m.state = 'trashing';
+          jlog.append([_rec(m)]);
+          let res;
+          try {
+            res = await deps.trash.trashFile(m.path, cap, undefined, {
+              fingerprint: m.fp,
+              // A same-name entry already in the Trash: its candidates are made durable before the move, to tell the new one apart.
+              beforeTrash: async (cands) => { if (cands && cands.length) { m.trashBefore = cands; await jlog.append([_rec(m)], { sync: true }); } },
+            });
+          } catch (err) {
+            // Never assumed: where the file is now decides (on the card → failed; elsewhere → unconfirmed).
+            const r = await _locateTrashed(m, cap, m.fp, [0]);
+            res = r.state === 'trashed' ? { outcome: 'trashed', trashPath: r.trashPath }
+              : r.state === 'not-removed' ? { outcome: 'not-removed', error: `The Trash request failed (${(err && err.code) || 'error'})` }
+              : { outcome: 'unconfirmed', diag: { moveError: (err && err.code) || 'error' } };
+          }
+          if (res.outcome === 'trashed') { m.state = 'trashed'; m.trashPath = res.trashPath; m.verifiedBy = m.fp ? 'content' : 'name-size'; m.error = null; }
+          else if (res.outcome === 'unconfirmed') { m.state = 'unconfirmed'; m.error = UNCONFIRMED_REASON; m.diag = res.diag || null; }
+          else { m.state = 'failed'; m.error = res.error; }
+          count(m);
+          await jlog.append([_rec(m)]);
+          sinceFlush++;
+          await maybeFlush();
+          emit('running');
+          if (deps.testHooks && typeof deps.testHooks.crashAfterTrash === 'function') { await jlog.flush(); deps.testHooks.crashAfterTrash(doc.files.filter(f => f.state === 'trashed').length); }
+          if (m.state !== 'trashed') {
+            // The asset is now split (some files moved, this one not): stop this asset and say so.
+            const rest = members.filter(x => x.state === 'planned');
+            if (rest.length) await keep(rest, `Kept: ${path.basename(m.path)} could not be ${m.state === 'unconfirmed' ? 'confirmed in the Trash' : 'moved'}`);
+            for (const g of members.filter(x => x.state === 'trashed')) { g.partialAsset = true; jlog.append([_rec(g)]); }
+            break;
+          }
+        }
+      }
+    };
+    const workers = Math.max(1, Math.min(Number(deps.trashWorkers) || TRASH_WORKERS, 8));
+    // Every worker finishes before the run ends (lock, journal and the card's busy state are released only after the
+    // last move). On an error the other workers stop taking new assets; the first error is raised afterwards.
+    let firstError = null;
+    const guarded = async () => { try { await worker(); } catch (err) { if (!firstError) firstError = err; queue.length = 0; } };
+    await Promise.all(Array.from({ length: Math.min(workers, queue.length) }, guarded));
+    if (firstError) throw firstError;
+    if (disconnected) await keep(doc.files.filter(x => x.state === 'planned'), 'The source was disconnected');
+    await maybeFlush(true);
+  }
+
+  /**
+   * Delete Permanently — unchanged in what it proves: every asset is re-verified IN FULL (both sides hashed again,
+   * io.full) right before it is deleted, and every intent and outcome is flushed before the next unlink.
+   */
+  async function _runDelete(rv, doc, evidence, jlog, { count, keep, emit }) {
+    // An asset whose archive copy still has metadata pending goes to the back of the line (at most MAX_DEFERRALS
+    // times, never waited on); still pending at its last turn → kept, with the reason.
+    const queue = rv.assets.map(asset => ({ asset, deferred: 0 }));
+    while (queue.length) {
+      const { asset, deferred } = queue.shift();
+      const members = doc.files.filter(f => f.asset === asset.id);
+      if (!(await fsp.stat(rv.sourceRoot).then(s => s.isDirectory(), () => false))) {
+        await keep(doc.files.filter(x => x.state === 'planned'), 'The source was disconnected', { sync: true });
+        break;
+      }
+      // Pin each file's identity BEFORE it is hashed; the unlink is refused unless the file is still exactly that one.
+      const pinned = new Map(await Promise.all(members.map(async m => [m.path, await fsp.lstat(m.path).catch(() => null)])));
+      const fresh0 = await deps.evidence.forSource(deps.userData, rv.sourceRoot).catch(() => evidence);
+      if (members.some(m => _metadataPending(m.dest))) {
+        if (deferred < MAX_DEFERRALS && queue.length) { queue.push({ asset, deferred: deferred + 1 }); continue; }
+        await keep(members, METADATA_PENDING_REASON, { sync: true });
+        continue;
+      }
+      const fresh = await deps.eligibility.assess({ sourceRoot: rv.sourceRoot, files: members.map(m => ({ path: m.path, size: m.size })), evidence: fresh0, io: { ...eligibilityIo(), full: true } });
+      const bad = fresh.files.find(r => !r.eligible);
+      if (bad) { await keep(members, `Not verified at cleanup time: ${bad.reason}`, { sync: true }); continue; }
+      await _deleteAsset(rv, members, fresh, pinned, jlog, doc, count, emit);
+    }
+  }
+
+  /** "Check again": looks for a finished run's unconfirmed files (by content) on the card and in its Trash. Never moves anything. */
+  async function checkAgain(runId) {
+    if (running) return { ok: false, blockers: ['A cleanup is running.'] };
+    const file = path.join(doneDir, `${String(runId || '').replace(/[^A-Za-z0-9._-]/g, '')}.json`);
+    let doc;
+    try { doc = JSON.parse(await fsp.readFile(file, 'utf8')); } catch { return { ok: false, blockers: ['That cleanup is no longer recorded.'] }; }
+    if (!doc || doc.schema !== SCHEMA) return { ok: false, blockers: ['That cleanup is no longer recorded.'] };
+    const cap = doc.capability ? { ...doc.capability } : null;
+    const evidenceCache = new Map();
+    let changed = 0;
+    // An RC.15 record (journal version 1) called the same uncertainty "needs attention" for a Move to Trash file that
+    // left the source — it is looked for the same way. A Delete Permanently file is never "found" here.
+    const isUncertain = (f) => f.state === 'unconfirmed' || ((doc.method || 'trash') === 'trash' && f.state === 'needs-attention' && !f.evidence);
+    for (const f of doc.files) {
+      if (!isUncertain(f)) continue;
+      const r = await _locateTrashed(f, cap, await _fpFor(f, evidenceCache, doc.source && doc.source.root), [0, 300]);
+      if (r.state === 'trashed') { f.state = 'trashed'; f.trashPath = r.trashPath; f.verifiedBy = r.verifiedBy; f.error = null; f.confirmedLate = true; changed++; }
+      else if (r.state === 'not-removed') { f.state = 'not-removed'; f.error = 'Back on the card (put back from the Trash?) — left untouched'; changed++; }
+    }
+    doc.summary = _summary(doc.files);
+    doc.checkedAgainAt = new Date().toISOString();
+    if (changed) await _writeJson(file, doc);
+    return { ok: true, id: doc.id, method: doc.method || 'trash', summary: doc.summary, changed,
+      files: doc.files.map(f => ({ rel: doc.source && doc.source.root ? path.relative(doc.source.root, f.path) : path.basename(f.path), state: f.state, error: f.error || null, size: f.size })) };
   }
 
   /**
@@ -494,18 +725,19 @@ function createSourceCleanupService(deps) {
    * with its evidence (durable) → unlink → confirm it is gone → journal the outcome. Stops the asset at the
    * first file that cannot be deleted (the rest stay on the card).
    */
-  async function _deleteAsset(rv, members, fresh, pinned, file, doc, onDone, onDeleted) {
+  async function _deleteAsset(rv, members, fresh, pinned, jlog, doc, count, emit) {
     const byPath = new Map(fresh.files.map(r => [r.path, r]));
+    const keepAll = async (list, reasonFor) => {
+      for (const k of list) { k.state = 'not-removed'; k.error = reasonFor(k); count(k); }
+      await jlog.append(list.map(_rec), { sync: true });
+      emit('running');
+    };
     // 1. Every file of the asset passes the last checks (archive copy flushed to stable storage) — or none is deleted.
     for (const m of members) {
       const refusal = await _deleteRefusal(rv, m, byPath.get(path.resolve(m.path)), pinned && pinned.get(m.path), { flushCopy: true });
-      if (refusal) {
-        for (const k of members) { k.state = 'not-removed'; k.error = k === m ? `Kept: ${refusal}` : `Kept with ${path.basename(m.path)}: ${refusal}`; onDone(); }
-        await _writeJson(file, doc);
-        return;
-      }
+      if (refusal) { await keepAll(members, k => (k === m ? `Kept: ${refusal}` : `Kept with ${path.basename(m.path)}: ${refusal}`)); return; }
     }
-    // 2. ONE durable journal write: intent + verification evidence (identity pinned before hashing, the verified
+    // 2. ONE durable journal append: intent + verification evidence (identity pinned before hashing, the verified
     //    content hash, the archive copy's identity) for the whole asset, before anything irreversible happens.
     for (const m of members) {
       const fr = byPath.get(path.resolve(m.path));
@@ -514,35 +746,34 @@ function createSourceCleanupService(deps) {
       m.dest = fr.dest;
       m.state = 'deleting';
     }
-    await _writeJson(file, doc);           // throws → nothing is deleted (recovery finds every file still there)
-    // 3. Each file: re-checked immediately before its unlink, then confirmed gone.
+    await jlog.append(members.map(_rec), { sync: true });   // throws → nothing is deleted (recovery finds every file still there)
+    // 3. Each file: re-checked immediately before its unlink, then confirmed gone; its outcome is durable before the next.
     for (let i = 0; i < members.length; i++) {
       const m = members[i];
       const refusal = await _deleteRefusal(rv, m, byPath.get(path.resolve(m.path)), pinned && pinned.get(m.path));
       if (refusal) {
-        for (const k of members.slice(i)) { k.state = 'not-removed'; k.error = k === m ? `Kept: ${refusal}` : `Kept with ${path.basename(m.path)}: ${refusal}`; onDone(); }
-        if (i > 0) for (const g of members.slice(0, i)) g.partialAsset = true;
-        await _writeJson(file, doc);
+        if (i > 0) for (const g of members.slice(0, i)) { g.partialAsset = true; jlog.append([_rec(g)]); }
+        await keepAll(members.slice(i), k => (k === m ? `Kept: ${refusal}` : `Kept with ${path.basename(m.path)}: ${refusal}`));
         return;
       }
       try {
         await fsp.unlink(m.path);
         const still = await fsp.lstat(m.path).catch(err => (err.code === 'ENOENT' ? null : err));
         if (still) throw new Error('The file is still on the card after deletion');
-        m.state = 'deleted';
-        onDeleted();
+        m.state = 'deleted'; m.error = null;
       } catch (err) {
         const st = await fsp.lstat(m.path).catch(() => null);
-        if (st) { m.state = 'not-removed'; m.error = `Could not delete: ${err.code || 'error'}`; }
+        if (st) { m.state = 'failed'; m.error = `Could not delete: ${err.code || 'error'}`; }
         else { m.state = 'needs-attention'; m.error = 'Deletion reported an error but the file is gone — check the card'; }
       }
-      onDone();
-      await _writeJson(file, doc);         // this file's outcome, durable before the next unlink
+      count(m);
+      await jlog.append([_rec(m)], { sync: true });
+      emit('running');
       if (deps.testHooks && typeof deps.testHooks.crashAfterDelete === 'function') deps.testHooks.crashAfterDelete(doc.files.filter(f => f.state === 'deleted').length);
       if (m.state !== 'deleted') {
-        for (const rest of members.slice(i + 1)) { rest.state = 'not-removed'; rest.error = `Kept: ${path.basename(m.path)} could not be deleted`; onDone(); }
-        for (const g of members.slice(0, i)) g.partialAsset = true;
-        await _writeJson(file, doc);
+        for (const g of members.slice(0, i)) { g.partialAsset = true; jlog.append([_rec(g)]); }
+        if (i + 1 < members.length) await keepAll(members.slice(i + 1), () => `Kept: ${path.basename(m.path)} could not be deleted`);
+        else await jlog.flush();
         return;
       }
     }
@@ -559,7 +790,7 @@ function createSourceCleanupService(deps) {
     return out;
   }
 
-  return { review, run, recover, history, scopeRefusal, canonicalOf, get running() { return running; } };
+  return { review, run, recover, checkAgain, history, scopeRefusal, canonicalOf, get running() { return running; } };
 }
 
 module.exports = { createSourceCleanupService, SCHEMA };

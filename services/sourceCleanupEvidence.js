@@ -76,7 +76,10 @@ async function recordBatch(userData, batch) {
       if (!srcId || (typeof f.size === 'number' && srcId.size !== f.size)) continue;   // changed during the import
       let fp = null;
       try { fp = await fingerprint(f.src); } catch { continue; }
-      files.push({ src: path.resolve(f.src), dest: path.resolve(f.dest), size: srcId.size, src_id: srcId, src_fp: fp });
+      // The archive copy's identity when the import committed (RC.15.1) — background pre-verification hashes it later.
+      let destId = null;
+      try { destId = await _statIdentity(f.dest); } catch { /* not readable now: verified in full at cleanup */ }
+      files.push({ src: path.resolve(f.src), dest: path.resolve(f.dest), size: srcId.size, src_id: srcId, src_fp: fp, ...(destId ? { dest_id: destId } : {}) });
     }
     if (!files.length) return { ok: false, recorded: 0, reason: 'no source file still identical' };
     const doc = {
@@ -93,7 +96,7 @@ async function recordBatch(userData, batch) {
     await fsp.writeFile(tmp, JSON.stringify(doc), 'utf8');
     const fh = await fsp.open(tmp, 'r+'); try { await fh.sync(); } finally { await fh.close(); }
     await fsp.rename(tmp, file);
-    return { ok: true, recorded: files.length };
+    return { ok: true, recorded: files.length, file };
   } catch (err) {
     return { ok: false, recorded: 0, reason: err.message };
   }
@@ -128,6 +131,32 @@ async function forSource(userData, sourceRoot) {
   return out;
 }
 
+/**
+ * Background archive pre-verification (RC.15.1): records, for entries of one evidence file, the SHA-256 of the
+ * archive copy and that copy's identity when it was hashed (a stable read: identical before and after). Cleanup then
+ * compares the card file against this hash instead of re-reading the archive while the operator waits — valid only
+ * while the copy still has exactly that identity. Atomic rewrite (tmp → fsync → rename); never throws.
+ * @param {string} file  evidence file (recordBatch().file)
+ * @param {Map<string, { sha256: string, id: object }>} byDest  resolved dest path → result
+ */
+async function markArchiveVerified(file, byDest) {
+  try {
+    const doc = JSON.parse(await fsp.readFile(file, 'utf8'));
+    if (!doc || doc.schema !== SCHEMA || !Array.isArray(doc.files)) return false;
+    let n = 0;
+    for (const f of doc.files) {
+      const r = f && byDest.get(path.resolve(f.dest));
+      if (r && r.sha256 && r.id) { f.dest_verified = { sha256: r.sha256, id: r.id, at: new Date().toISOString() }; n++; }
+    }
+    if (!n) return false;
+    const tmp = `${file}.tmp`;
+    await fsp.writeFile(tmp, JSON.stringify(doc), 'utf8');
+    const fh = await fsp.open(tmp, 'r+'); try { await fh.sync(); } finally { await fh.close(); }
+    await fsp.rename(tmp, file);
+    return true;
+  } catch { return false; }
+}
+
 /** Removes evidence files older than MAX_AGE_MS. Best effort. */
 async function prune(userData, now = Date.now()) {
   let removed = 0;
@@ -141,4 +170,4 @@ async function prune(userData, now = Date.now()) {
   return removed;
 }
 
-module.exports = { recordBatch, forSource, prune, fingerprint, evidenceDir, SCHEMA, VERSION };
+module.exports = { recordBatch, forSource, prune, fingerprint, markArchiveVerified, statIdentity: _statIdentity, evidenceDir, SCHEMA, VERSION };

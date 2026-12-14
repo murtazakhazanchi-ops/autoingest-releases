@@ -355,6 +355,20 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, readTags
     return { stopped: true, idle: !_running.has(job) };
   }
 
+  /**
+   * RC.15.1: after Source Cleanup the card's contents changed — it is listed (assessed) afresh, so the card shows
+   * what is on it now. No-op for a card that is not attached.
+   */
+  function refresh(sourceId) {
+    const job = _jobs.get(sourceId);
+    if (!job) return false;
+    _cancel(job, 'source changed (cleanup)');
+    _jobs.delete(sourceId);
+    _enqueue(_newJob(job));
+    _emit(true);
+    return true;
+  }
+
   /** After a refused/failed eject: a card whose assessment was stopped is assessed afresh. */
   function resume(card) {
     const job = card && _jobs.get(card.sourceId);
@@ -387,7 +401,7 @@ function createCardAssessor({ listMedia, readTags, readIdentity = null, readTags
     };
   }
 
-  return { sync, revalidate, get, verify, quiesce, resume, shutdown, getDiagnostics };
+  return { sync, revalidate, get, verify, quiesce, resume, refresh, shutdown, getDiagnostics };
 }
 
 module.exports = { createCardAssessor, DEFAULT_CONCURRENCY, MAX_PARALLEL_JOBS, READ_CHUNK };

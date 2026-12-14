@@ -60,6 +60,7 @@ const config = require('../config/app.config');
 const { log } = require('../services/logger');
 const { resolveExpectedMetadata } = require('../services/metadataExpectationService');
 const queueStore = require('./metadataQueueStore');
+const { DUMP_POLICY } = require('../services/metadataExpectationService');
 
 // Absolute path to the ExifTool config file that declares the XMP-ajs namespace.
 // When packaged, __dirname resolves inside app.asar which OS-level child processes
@@ -200,6 +201,7 @@ function _drain() {
  * @returns {object}
  */
 function _buildTags(expectation, isRaw) {
+  if (expectation && expectation.policy === DUMP_POLICY) return _buildDumpTags(expectation, isRaw);
   const { photographer, photographerUnresolved, component, keywords, hijriDate, eventDescription, copyright } = expectation;
   const location = component?.location || '';
   const city     = component?.city     || '';
@@ -247,6 +249,90 @@ function _buildTags(expectation, isRaw) {
   return tags;
 }
 
+/**
+ * Event Dump policy (services/metadataExpectationService.js DUMP_POLICY): newly assigns ONLY Description, City,
+ * Country and Creator (EXIF Artist / IPTC By-line on images), plus the rights fields every AutoIngest write already
+ * carries. No keywords, no Sublocation and no Hijri date are assigned. The removals (_buildDumpRemovalArgs) take
+ * off only values AutoIngest itself manages; anything else already on the file — camera metadata, capture dates,
+ * the photographer's own keywords — is left as it is.
+ */
+function _buildDumpTags(expectation, isRaw) {
+  const { photographer, photographerUnresolved, component, eventDescription, copyright } = expectation;
+  const city = component?.city || '', country = component?.country || '';
+  const tags = {
+    'XMP-dc:Rights':          copyright,
+    'XMP-dc:Description':     eventDescription || '',
+    'XMP-xmp:CreatorTool':    'AutoIngest',
+    'XMP-xmpRights:Marked':   'True',
+    'XMP-ajs:HijriDate':      '',   // AutoIngest's own field: never on unsorted media (the photo may belong to another event)
+  };
+  if (city) tags['XMP-photoshop:City'] = city;
+  if (country) tags['XMP-photoshop:Country'] = country;
+  if (!photographerUnresolved) tags['XMP-dc:Creator'] = photographer ? [photographer] : [];
+  if (!isRaw) {
+    Object.assign(tags, {
+      'IPTC:CopyrightNotice':  copyright,
+      'IPTC:Credit':           'Aljamea-tus-Saifiyah',
+      'IPTC:Caption-Abstract': eventDescription || '',
+    });
+    if (city) tags['IPTC:City'] = city;
+    if (country) tags['IPTC:Country-PrimaryLocationName'] = country;
+    if (!photographerUnresolved) {
+      tags['EXIF:Artist']  = photographer || '';
+      tags['IPTC:By-line'] = photographer || '';
+    }
+  }
+  return tags;
+}
+
+/**
+ * ExifTool "-TAG-=VALUE" arguments: a list item is removed only if present; a single-value tag is deleted only if
+ * it equals one of the values. So a Dump write removes exactly the managed component keywords / Sublocation and
+ * nothing else (an unrelated keyword or location stays).
+ */
+function _buildDumpRemovalArgs(expectation, isRaw) {
+  if (!expectation || expectation.policy !== DUMP_POLICY) return [];
+  const { htmlEncode } = require('exiftool-vendored/dist/WriteTask');
+  const kws = Array.isArray(expectation.managedKeywords) ? expectation.managedKeywords : [];
+  const locs = Array.isArray(expectation.managedLocations) ? expectation.managedLocations : [];
+  const out = [];
+  for (const k of kws) out.push(`-XMP-dc:Subject-=${htmlEncode(k)}`);
+  for (const l of locs) out.push(`-XMP-iptcCore:Location-=${htmlEncode(l)}`);
+  if (!isRaw) {
+    for (const k of kws) out.push(`-IPTC:Keywords-=${htmlEncode(k)}`);
+    for (const l of locs) out.push(`-IPTC:Sub-location-=${htmlEncode(l)}`);
+  }
+  return out;
+}
+
+/**
+ * Transaction evidence for a Dump write: the managed values the write is about to take off (keywords, Sublocation,
+ * Hijri date), read just before it — journaled with the outcome so a removal can always be reviewed or undone by
+ * hand. null when there is nothing to remove (the normal case for a fresh import).
+ */
+async function _dumpManagedBefore(dest, isRaw, expectation) {
+  const target = isRaw ? dest.slice(0, dest.length - path.extname(dest).length) + '.xmp' : _normalizeArchivePath(dest);
+  try { await fsp.access(target); } catch { return null; }
+  let t;
+  try { t = await _getExifTool().read(target); } catch { return { unreadable: true }; }
+  const out = {};
+  const kw = [...new Set([..._managedPresent(t.Subject ?? t['XMP-dc:Subject'], expectation.managedKeywords), ...(isRaw ? [] : _managedPresent(t.Keywords ?? t['IPTC:Keywords'], expectation.managedKeywords))])];
+  if (kw.length) out.keywords = kw;
+  const loc = _managedPresent(t.Location ?? t['XMP-iptcCore:Location'], expectation.managedLocations);
+  if (loc.length) out.location = loc[0];
+  const hijri = _norm(t.HijriDate ?? t['XMP-ajs:HijriDate']);
+  if (hijri.length) out.hijriDate = hijri[0];
+  return Object.keys(out).length ? out : null;
+}
+
+/** Whether `dest` is inside the Dump folder of the event whose event.json is `eventJsonPath`. */
+function _isInEventDump(eventJsonPath, dest) {
+  if (!eventJsonPath || !dest) return false;
+  const rel = path.relative(path.dirname(eventJsonPath), dest);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  return require('../services/photographerSequenceService').isEventDumpName(rel.split(path.sep)[0]);
+}
+
 // ── Path normalization ────────────────────────────────────────────────────────
 // Bug fix (metadata-xmp-write-failure): a forward-slash-shaped UNC path
 // ("//server/share/...") reaches this service on Windows/NAS archives —
@@ -280,10 +366,10 @@ function _normalizeArchivePath(filePath) {
  * @param {boolean} isRaw
  * @returns {Promise<string|null>}  Sidecar path if created, else null.
  */
-async function _writeMetadata(filePath, tags, isRaw) {
+async function _writeMetadata(filePath, tags, isRaw, extraArgs = []) {
   const et = _getExifTool();
   // -config is now a startup arg (exiftoolArgs in constructor). Only per-write flags here.
-  const writeArgs = ['-overwrite_original'];
+  const writeArgs = ['-overwrite_original', ...extraArgs];
 
   filePath = _normalizeArchivePath(filePath);
 
@@ -348,7 +434,15 @@ function _buildEvidence(file, context) {
   const eventDescription        = context.eventDescription || null;
 
   if (Array.isArray(context.diskComponents)) {
-    return { filePath: file.src, photographer, photographerUnresolved, hijriDate, eventDescription, groups: context.groups, diskComponents: context.diskComponents };
+    const ev = { filePath: file.src, photographer, photographerUnresolved, hijriDate, eventDescription, groups: context.groups, diskComponents: context.diskComponents };
+    // Event Dump policy: decided by where the file IS (or lands) — <event>/Dump/… — for every workflow alike.
+    if (context.scope === 'dump' || _isInEventDump(context.eventJsonPath, file.dest)) {
+      ev.scope = 'dump';
+      ev.eventCity = context.eventCity || null;
+      if (Array.isArray(context.extraManagedKeywords)) ev.extraManagedKeywords = context.extraManagedKeywords;
+      if (Array.isArray(context.extraManagedLocations)) ev.extraManagedLocations = context.extraManagedLocations;
+    }
+    return ev;
   }
   return {
     filePath: file.src, photographer, photographerUnresolved, hijriDate, eventDescription,
@@ -377,6 +471,7 @@ function _arraysEqualUnordered(a, b) {
  * @returns {{ complete: boolean, mismatches: string[] }}
  */
 function _compareReadback(actual, expectation, isRaw) {
+  if (expectation && expectation.policy === DUMP_POLICY) return _compareDumpReadback(actual, expectation, isRaw);
   const mismatches = [];
   const check = (field, expected, actualVal, ordered) => {
     const e = _norm(expected), a = _norm(actualVal);
@@ -404,6 +499,34 @@ function _compareReadback(actual, expectation, isRaw) {
     check('keywords(iptc)',  expectation.keywords,  actual.Keywords ?? actual['IPTC:Keywords'], false);
   }
 
+  return { complete: mismatches.length === 0, mismatches };
+}
+
+/** Managed values (case/whitespace-insensitive) present in a read-back list. */
+function _managedPresent(actualVal, managed) {
+  const m = new Set((managed || []).map(v => String(v).trim().toLowerCase()));
+  return _norm(actualVal).filter(v => m.has(v.toLowerCase()));
+}
+
+/**
+ * Event Dump read-back: the four fields (+ rights) exactly; no managed keyword, no managed Sublocation and no Hijri
+ * date present. Unrelated keywords / locations already on the file are not mismatches.
+ */
+function _compareDumpReadback(actual, expectation, isRaw) {
+  const mismatches = [];
+  const same = (e, a) => _arraysEqualUnordered(_norm(e), _norm(a));
+  if (!expectation.photographerUnresolved && !same(expectation.photographer, actual.Creator ?? actual['XMP-dc:Creator'])) mismatches.push('photographer');
+  if (!same(expectation.copyright, actual.Rights ?? actual['XMP-dc:Rights'])) mismatches.push('copyright');
+  if (!same(expectation.eventDescription || '', actual.Description ?? actual['XMP-dc:Description'])) mismatches.push('description');
+  if (expectation.component?.city && !same(expectation.component.city, actual.City ?? actual['XMP-photoshop:City'])) mismatches.push('city');
+  if (expectation.component?.country && !same(expectation.component.country, actual.Country ?? actual['XMP-photoshop:Country'])) mismatches.push('country');
+  if (_managedPresent(actual.Subject ?? actual['XMP-dc:Subject'], expectation.managedKeywords).length) mismatches.push('keywords');
+  if (_managedPresent(actual.Location ?? actual['XMP-iptcCore:Location'], expectation.managedLocations).length) mismatches.push('location');
+  if (_norm(actual.HijriDate ?? actual['XMP-ajs:HijriDate']).length) mismatches.push('hijriDate');
+  if (!isRaw) {
+    if (!same(expectation.copyright, actual.CopyrightNotice ?? actual['IPTC:CopyrightNotice'])) mismatches.push('copyright(iptc)');
+    if (_managedPresent(actual.Keywords ?? actual['IPTC:Keywords'], expectation.managedKeywords).length) mismatches.push('keywords(iptc)');
+  }
   return { complete: mismatches.length === 0, mismatches };
 }
 
@@ -590,7 +713,19 @@ async function _writeAndVerify(file, status, expectation, isRaw) {
   }
 
   const tags    = _buildTags(effectiveExpectation, isRaw);
-  const sidecar = await _writeMetadata(file.dest, tags, isRaw);
+  let removalExpectation = effectiveExpectation;
+  if (effectiveExpectation.policy === DUMP_POLICY) {
+    status.removed = await _dumpManagedBefore(file.dest, isRaw, effectiveExpectation);
+    // ExifTool's "-TAG-=VALUE" matches exactly: the values found on the file (their own spelling/case) are removed too.
+    if (status.removed && !status.removed.unreadable) {
+      removalExpectation = {
+        ...effectiveExpectation,
+        managedKeywords: [...new Set([...(effectiveExpectation.managedKeywords || []), ...(status.removed.keywords || [])])],
+        managedLocations: [...new Set([...(effectiveExpectation.managedLocations || []), ...(status.removed.location ? [status.removed.location] : [])])],
+      };
+    }
+  }
+  const sidecar = await _writeMetadata(file.dest, tags, isRaw, _buildDumpRemovalArgs(removalExpectation, isRaw));
   status.sidecar = sidecar;
 
   // Always-on, bounded read-back — only the fields just written, not a full dump.
@@ -692,7 +827,7 @@ async function _processFile(batchId, file, status, batch, resolved) {
       status.status = 'done';
       status.classification = 'complete';
       batch.done++;
-      await _journal(batchId, file.dest, 'complete', { classification: 'complete' });
+      await _journal(batchId, file.dest, 'complete', { classification: 'complete', ...(status.removed ? { removed: status.removed } : {}) });
     } else {
       status.status = 'done';
       status.classification = 'partial';
@@ -700,7 +835,7 @@ async function _processFile(batchId, file, status, batch, resolved) {
       batch.done++;
       batch.partial = (batch.partial || 0) + 1;
       log(`[exifService] Partial (read-back mismatch): ${path.basename(file.dest)} — ${cmp.mismatches.join(', ')}`);
-      await _journal(batchId, file.dest, 'partial', { classification: 'partial', error: status.error });
+      await _journal(batchId, file.dest, 'partial', { classification: 'partial', error: status.error, ...(status.removed ? { removed: status.removed } : {}) });
     }
   } catch (err) {
     if (err.message && err.message.includes('BatchCluster has ended')) {
@@ -1111,13 +1246,15 @@ async function resumeFrozenFile(batchId, fileEntry) {
   const { dest, isRaw, expectation } = fileEntry;
   await _journal(batchId, dest, 'writing');
   try {
-    const cmp = await _writeAndVerify({ dest }, { sidecar: null }, expectation, isRaw);
+    const st = { sidecar: null };
+    const cmp = await _writeAndVerify({ dest }, st, expectation, isRaw);
+    const removed = st.removed ? { removed: st.removed } : {};
     if (cmp.complete) {
-      await _journal(batchId, dest, 'complete', { classification: 'complete' });
+      await _journal(batchId, dest, 'complete', { classification: 'complete', ...removed });
       return { classification: 'complete' };
     }
     const error = `Read-back mismatch: ${cmp.mismatches.join(', ')}`;
-    await _journal(batchId, dest, 'partial', { classification: 'partial', error });
+    await _journal(batchId, dest, 'partial', { classification: 'partial', error, ...removed });
     return { classification: 'partial', error };
   } catch (err) {
     if (err.message && err.message.includes('BatchCluster has ended')) _resetExifTool();

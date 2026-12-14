@@ -71,10 +71,12 @@ function createDumpSortMetadata(deps) {
   }
 
   /** Durably records the moved photos of one sort (idempotent per txId). Called before the journal is finished. */
-  async function record(real, txId, rels, { eventName = null } = {}) {
+  async function record(real, txId, rels, { eventName = null, managed = null } = {}) {
     const dir = recordDir(real);
     await io.mkdir(dir, { recursive: true });
     const doc = { schema: SCHEMA, version: VERSION, txId, eventName: eventName || path.basename(real), files: rels, createdAt: new Date().toISOString() };
+    // Cross-event move (RC.15.1): the source event's managed vocabulary — foreign metadata to take off in this event.
+    if (managed && (Array.isArray(managed.keywords) || Array.isArray(managed.locations))) doc.managed = { keywords: managed.keywords || [], locations: managed.locations || [] };
     await journal.atomicWrite(io, path.join(dir, `${txId}.json`), JSON.stringify(doc));
     await _editIndex(list => [...list.filter(e => !(e.txId === txId)), { eventPath: real, txId }]);
     return { state: 'queued', files: rels.length };
@@ -140,6 +142,7 @@ function createDumpSortMetadata(deps) {
       Object.assign(st, { state: 'verifying', pending: abs.length });
       _publish(st);
       const r = abs.length ? await deps.verify(real, abs, {
+        managed: rec.managed || null,
         onBatchProgress: (p) => {
           if (p && p.event === 'file_done') { st.written = p.done || 0; st.failed = (st.verifyFailed || 0) + (p.failed || 0); st.pending = Math.max(0, st.queued - st.written - (p.failed || 0)); _publish(st); }
           if (deps.forwardBatch) { try { deps.forwardBatch(p, real); } catch { /* observer only */ } }

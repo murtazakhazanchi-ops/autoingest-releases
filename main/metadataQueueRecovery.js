@@ -34,6 +34,8 @@ function _expectationsEqual(a, b) {
     } : null,
     keywords: Array.isArray(e.keywords) ? [...e.keywords].sort() : e.keywords,
     hijriDate: e.hijriDate, eventDescription: e.eventDescription, copyright: e.copyright,
+    policy: e.policy || null, policyVersion: e.policyVersion || null,
+    managedKeywords: Array.isArray(e.managedKeywords) ? [...e.managedKeywords].sort() : null,
   });
   return norm(a) === norm(b);
 }
@@ -109,6 +111,15 @@ async function resumeInterruptedBatches() {
       }
       const freshEvidence = _buildFreshEvidenceForFile(entry, liveEventJson, manifest.eventJsonPath);
       const fresh = freshEvidence ? resolveExpectedMetadata(freshEvidence) : null;
+      // Event Dump policy (RC.15.1): a file still in a Dump that was queued under the old (component) policy resumes
+      // with the Dump policy — never writes the component metadata frozen before the update.
+      if (fresh && fresh.status === 'resolved' && fresh.policy === 'event-dump' && !_expectationsEqual(fresh, entry.expectation)
+        && (!entry.expectation || entry.expectation.policy !== 'event-dump')) {
+        await queueStore.appendJournalEntry(batchId, { dest: entry.dest, status: 'policy-upgraded', policy: fresh.policy, policyVersion: fresh.policyVersion });
+        await exifService.resumeFrozenFile(batchId, { dest: entry.dest, isRaw: entry.isRaw, expectation: fresh });
+        summary.filesResumed++;
+        return;
+      }
       if (fresh && !_expectationsEqual(fresh, entry.expectation)) {
         await queueStore.appendJournalEntry(batchId, {
           dest: entry.dest, status: 'stale',

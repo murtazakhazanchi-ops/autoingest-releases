@@ -18,6 +18,9 @@
  * is the same before and after it was hashed (a stable read; a copy replaced mid-hash is hashed again).
  * Only when the caller supplies io.writing is a write IN FLIGHT on that very copy waited out first (bounded);
  * Source Cleanup does not (sourceCleanupService.js decides per method what pending metadata means).
+ * RC.15.1: when the archive copy was hashed in the background after the import (sourceCleanupPreverify.js) and is
+ * still exactly that file, only the card file is read and compared with that hash (io.full disables this — Delete
+ * Permanently). recheck() is the fast revalidation Move to Trash uses right before each asset is moved.
  * Files are judged per ASSET (same folder + same base name: RAW + JPEG + XMP sidecar, or a video): an
  * asset is cleaned only when every one of its files on the source is eligible, so a RAW is never removed
  * while its JPEG or sidecar stays behind unverified.
@@ -35,7 +38,7 @@ const WRITE_POLL_MS = 100;
 /** Hash attempts while the archive copy keeps changing under the read. */
 const STABLE_READ_ATTEMPTS = 3;
 const _sleep = (ms) => new Promise(r => setTimeout(r, ms));
-const _same = (a, b) => !!a && !!b && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+const _same = (a, b) => !!a && !!b && a.ino === b.ino && a.size === b.size && Math.round(a.mtimeMs) === Math.round(b.mtimeMs);
 
 /** Asset key: folder + base name, case-insensitive. */
 function assetKey(p) {
@@ -104,6 +107,22 @@ async function assess({ sourceRoot, files, evidence, io, onProgress }) {
     // Content: identical bytes, or — the copy's metadata was written by AutoIngest — identical image data.
     // Stable read: the copy must be the same file (inode, size, modification time) before and after hashing.
     const ext = path.extname(p).toLowerCase();
+    // RC.15.1 — archive pre-verified in the background after the import (sourceCleanupPreverify.js): compare the card
+    // file's own SHA-256 with the recorded hash of the archive copy, trusted ONLY while the copy still has exactly
+    // the identity it had when it was hashed (and has it again after the card file was read). Not for io.full
+    // (Delete Permanently re-reads both sides), and anything that does not match falls through to the full check.
+    const pv = ev.dest_verified;
+    if (!io.full && pv && pv.sha256 && pv.id && path.resolve(canon.path) === path.resolve(ev.dest) && _same(dst, pv.id)) {
+      try {
+        const a = await io.sha256(real);
+        const again = await io.stat(canon.path);
+        if (a && a === pv.sha256 && _same(again, pv.id)) {
+          r.eligible = true; r.verified = 'sha256'; r.via = 'archive-preverified'; r.hash = a;
+          r.destId = { ino: again.ino, size: again.size, mtimeMs: again.mtimeMs };
+          return r;
+        }
+      } catch { /* fall through to the full check */ }
+    }
     for (let attempt = 1; ; attempt++) {
       let before, after, verdict = null;
       try {
@@ -163,4 +182,35 @@ async function assess({ sourceRoot, files, evidence, io, onProgress }) {
   };
 }
 
-module.exports = { assess, assetKey, under, WRITE_WAIT_MS, STABLE_READ_ATTEMPTS };
+/**
+ * Move to Trash, immediately before each asset is moved (RC.15.1): a FAST revalidation of what the review just
+ * verified in full, instead of hashing every file again. Each file must still be the same regular file inside the
+ * source (size and modification time as imported, first/last-64 KB fingerprint as imported) and its archive copy
+ * must still be the very file that was verified (same path, inode, size, modification time). Anything else →
+ * { ok: false } and the caller re-verifies the asset in full. Never used for Delete Permanently.
+ * @param {{ sourceRoot: string, files: object[], evidence: Map, io: object }} args  files = the review's per-file
+ *   results ({ path, size, dest, destId, verified })
+ * @returns {Promise<{ ok: boolean, reason?: string }>}
+ */
+async function recheck({ sourceRoot, files, evidence, io }) {
+  const realRoot = await io.realpath(sourceRoot);
+  for (const f of files) {
+    const ev = evidence.get(path.resolve(f.path));
+    if (!ev || !f.verified || !f.dest || !f.destId) return { ok: false, reason: 'not verified by the review' };
+    let real;
+    try { real = await io.realpath(f.path); } catch { return { ok: false, reason: 'File no longer on the source' }; }
+    if (!under(realRoot, real)) return { ok: false, reason: 'Outside the selected source' };
+    const st = await io.stat(real).catch(() => null);
+    if (!st || !st.isFile()) return { ok: false, reason: 'Not a regular file' };
+    const id = ev.src_id || {};
+    if (st.size !== ev.size || st.size !== f.size || (id.mtimeMs && Math.abs(Math.round(st.mtimeMs) - id.mtimeMs) > 2000)) return { ok: false, reason: 'Changed on the source since it was imported' };
+    try { if ((await io.fingerprint(real)) !== ev.src_fp) return { ok: false, reason: 'Changed on the source since it was imported' }; }
+    catch { return { ok: false, reason: 'Cannot read the file' }; }
+    const dst = await io.stat(f.dest).catch(() => null);
+    if (!dst || !dst.isFile() || !_same(dst, f.destId)) return { ok: false, reason: 'Its archive copy changed since the review' };
+    if (dst.dev === st.dev && dst.ino === st.ino) return { ok: false, reason: 'Source and archive copy are the same file' };
+  }
+  return { ok: true };
+}
+
+module.exports = { assess, recheck, assetKey, under, WRITE_WAIT_MS, STABLE_READ_ATTEMPTS };

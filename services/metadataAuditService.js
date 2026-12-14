@@ -25,7 +25,7 @@ const path   = require('path');
 const crypto = require('crypto');
 const config = require('../config/app.config');
 const exifService = require('../main/exifService');
-const { resolveExpectedMetadata, METADATA_CONTRACT_VERSION, RESOLVER_VERSION } = require('./metadataExpectationService');
+const { resolveExpectedMetadata, METADATA_CONTRACT_VERSION, RESOLVER_VERSION, DUMP_POLICY } = require('./metadataExpectationService');
 const { buildFileEvidence } = require('./eventEvidenceReconstruction');
 const photographerSeqService = require('./photographerSequenceService');
 const queueStore = require('../main/metadataQueueStore');
@@ -161,6 +161,42 @@ function _keywordDiff(expectedKeywords, actualRaw) {
   return { expected, actual, missing, unexpected, duplicates, caseVariants, whitespaceVariants, compliant };
 }
 
+/** Advisory: a Dump photo carries component metadata AutoIngest assigned before the Event Dump policy (RC.15.1). */
+const DUMP_PREMATURE_COMPONENT_METADATA = 'dump:premature-component-metadata';
+
+/**
+ * Event Dump policy diffs. The four fields (+ rights) are compared exactly. Keywords: only managed ones (this event's
+ * component vocabulary) are "unexpected" — Repair removes exactly those; any other keyword is reported as kept
+ * (`preserved`), never removed, because AutoIngest cannot tell it apart from the photographer's own. Sublocation:
+ * a managed value is "unexpected", any other value is kept. Hijri date: AutoIngest's own field — never on Dump media.
+ */
+function _dumpDiffs(expectation, actual) {
+  const lower = (a) => new Set((a || []).map(v => String(v).trim().toLowerCase()));
+  const managedKw = lower(expectation.managedKeywords), managedLoc = lower(expectation.managedLocations);
+  const actualKw = actual.Subject ?? actual['XMP-dc:Subject'];
+  const list = actualKw == null ? [] : (Array.isArray(actualKw) ? actualKw : [actualKw]).map(String);
+  const unexpected = list.filter(k => managedKw.has(k.trim().toLowerCase()));
+  const preserved = list.filter(k => !managedKw.has(k.trim().toLowerCase()));
+  const loc = _norm1(actual.Location ?? actual['XMP-iptcCore:Location']);
+  const hijri = _norm1(actual.HijriDate ?? actual['XMP-ajs:HijriDate']);
+  const optional = (expected, act) => (expected ? _fieldDiff(expected, act) : { expected: '', actual: _norm1(act), status: 'match' });
+  return {
+    fields: {
+      photographer: _fieldDiff(expectation.photographer, actual.Creator ?? actual['XMP-dc:Creator']),
+      description:  _fieldDiff(expectation.eventDescription, actual.Description ?? actual['XMP-dc:Description']),
+      location:     { expected: '', actual: loc, status: loc && managedLoc.has(loc.toLowerCase()) ? 'unexpected' : 'match', ...(loc && !managedLoc.has(loc.toLowerCase()) ? { preserved: true } : {}) },
+      city:         optional(expectation.component?.city, actual.City ?? actual['XMP-photoshop:City']),
+      country:      optional(expectation.component?.country, actual.Country ?? actual['XMP-photoshop:Country']),
+      copyright:    _fieldDiff(expectation.copyright, actual.Rights ?? actual['XMP-dc:Rights']),
+      hijriDate:    { expected: '', actual: hijri, status: hijri ? 'unexpected' : 'match' },
+    },
+    keywords: {
+      expected: [], actual: list, missing: [], unexpected, preserved, duplicates: [], caseVariants: [], whitespaceVariants: [],
+      compliant: unexpected.length === 0, policy: DUMP_POLICY,
+    },
+  };
+}
+
 // ── Per-file classification (read-only) ─────────────────────────────────────────
 
 /**
@@ -292,6 +328,25 @@ async function classifyOneFile(eventFolderPath, eventJson, filePath) {
         attributionMismatch = true;
       }
     }
+  }
+
+  if (expectation.policy === DUMP_POLICY) {
+    const d = _dumpDiffs(expectation, actual);
+    const status = (Object.values(d.fields).every(f => f.status === 'match') && d.keywords.compliant && !expectation.photographerUnresolved
+      && !attributionConflict && !attributionMismatch && !rawEmbeddedUnverified) ? 'complete' : 'partial';
+    const intentDiagnostics = [
+      ...(evidence.intentDiagnostics || []),
+      ...(suspectedCreatorCorruption ? [CREATOR_SUSPECTED_CORRUPTION] : []),
+      ...(attributionConflict ? [CREATOR_ATTRIBUTION_CONFLICT] : []),
+      ...(attributionMismatch ? [CREATOR_ATTRIBUTION_MISMATCH] : []),
+      ...(rawEmbeddedUnverified ? [CREATOR_RAW_EMBEDDED_UNVERIFIED] : []),
+      ...(d.keywords.unexpected.length || d.fields.location.status !== 'match' || d.fields.hijriDate.status !== 'match' ? [DUMP_PREMATURE_COMPONENT_METADATA] : []),
+    ];
+    return {
+      ...base, status, photographer: expectation.photographer, component: null, metadataPolicy: DUMP_POLICY,
+      fields: d.fields, keywords: d.keywords, error: null, ambiguityReason: null, evidenceSource: expectation.evidenceSource || null,
+      expectation, verifyPath, snapshot, intentDiagnostics: intentDiagnostics.length ? intentDiagnostics : null,
+    };
   }
 
   const fields = {
@@ -738,6 +793,7 @@ module.exports = {
   _fieldDiff, _keywordDiff,
   _jobDir, _statePath, _reportPath,
   CREATOR_SUSPECTED_CORRUPTION,
+  DUMP_PREMATURE_COMPONENT_METADATA,
   CREATOR_ATTRIBUTION_CONFLICT,
   CREATOR_ATTRIBUTION_MISMATCH,
   CREATOR_RAW_EMBEDDED_UNVERIFIED,

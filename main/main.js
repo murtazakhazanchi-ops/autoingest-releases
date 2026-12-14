@@ -471,7 +471,7 @@ function _startCompanion() {
       // Companion workflow stabilization: source-I/O registry, safe Eject Card and the EQI-4 cleanup engine.
       sourceIo,
       ejector: volumeEject,
-      cleanup: { review: (root, opts) => sourceCleanup.review(root, opts), run: (id, opts) => sourceCleanup.run(id, opts) },
+      cleanup: { review: (root, opts) => sourceCleanup.review(root, opts), run: (id, opts) => sourceCleanup.run(id, opts), checkAgain: (id) => sourceCleanup.checkAgain(id) },
     });
   } catch (err) {
     log(`[main] companion failed to start: ${err.message}`);
@@ -1167,6 +1167,9 @@ async function _persistMetadataStateAndCompact(batchId, eventJsonFilePath) {
  *   verificationRequired: number, batchDone: Promise<object|null> }|undefined>}  batchDone settles at the
  *   repair batch's batch_complete (null when nothing was queued) — existing callers ignore it.
  */
+/** Read-back mismatches that mean "a Dump photo carries managed component metadata" (see _verifyAndReconcile). */
+const DUMP_REMOVAL_MISMATCHES = new Set(['keywords', 'keywords(iptc)', 'location', 'hijriDate']);
+
 async function _verifyAndReconcile(eventJsonFilePath, files, context, hooks = null) {
   if (!files || files.length === 0) return;
 
@@ -1187,6 +1190,15 @@ async function _verifyAndReconcile(eventJsonFilePath, files, context, hooks = nu
     if (r.status === 'ambiguous') { extraCounts.eligible++; extraCounts.ambiguous++; continue; }
     if (r.status === 'read-error') { extraCounts.eligible++; extraCounts.failed++; continue; }
     // incomplete
+    // Event Dump policy (RC.15.1): an existing photo that carries premature/foreign component metadata in a Dump is
+    // NOT changed by an automatic pass (re-import, Transfer verification) — taking values off archive photos needs
+    // the operator: Metadata Audit → Repair (preview + explicit run), or their own Sort Dump / cross-event move.
+    if (r.expectation && r.expectation.policy === 'event-dump' && !(hooks && hooks.dumpCleanup)
+      && (r.mismatches || []).some(m => DUMP_REMOVAL_MISMATCHES.has(m))) {
+      extraCounts.eligible++; extraCounts.verificationRequired++;
+      log('[metadata] Dump photo carries component metadata from an earlier import — left for Metadata Audit & Repair');
+      continue;
+    }
     if (settings.getAutoMetadataEnabled()) {
       const src = files.find(f => f.dest === r.dest);
       if (src) toQueue.push(src);
@@ -1668,6 +1680,8 @@ async function _commitImportTransactionCore(event, {
         files: result.copiedFiles,
       });
       if (!_ev.ok) log(`[source-cleanup] no cleanup evidence recorded for this import (${_ev.reason})`);
+      // RC.15.1: the archive copies are hashed in the background now (never the card), so cleanup does not re-read them.
+      else if (_ev.file) { try { sourceCleanupPreverify.enqueue(_ev.file); } catch { /* cleanup verifies in full */ } }
     }
 
     // Post-import EXIF metadata hook — fire-and-forget; never blocks the response.
@@ -1701,6 +1715,7 @@ async function _commitImportTransactionCore(event, {
         eventDescription: originalEventJson?.eventName || null,
         groups:           groups || [],
         diskComponents:   originalEventJson?.components || [],
+        eventCity:        originalEventJson?.globalCity || null,   // Event Dump policy (files landing in <event>/Dump/)
         eventJsonPath:    eventJsonPath ? path.join(eventJsonPath, 'event.json') : null,
       };
       const baseEmit = win
@@ -1746,6 +1761,9 @@ async function _commitImportTransactionCore(event, {
         eventDescription: originalEventJson?.eventName || null,
         groups:           groups || [],
         diskComponents:   originalEventJson?.components || [],
+        eventCity:        originalEventJson?.globalCity || null,
+        // Lets the resolver see that a skipped file sits in <event>/Dump/ (Event Dump policy, never a component's).
+        eventJsonPath:    path.join(eventJsonPath, 'event.json'),
       };
       const verifyEventJsonPath = path.join(eventJsonPath, 'event.json');
       _verifyAndReconcile(
@@ -3935,10 +3953,14 @@ const _dumpSortHolds = new Map();   // collection\0event\0folder → { lockPath,
  * component's tags and queues the incomplete ones on the existing metadata batch; returns WITHOUT waiting
  * for that batch (`batchDone` settles at its batch_complete).
  */
-async function _dumpSortVerifyInBackground(realEvent, files, { onBatchProgress } = {}) {
+async function _dumpSortVerifyInBackground(realEvent, files, { onBatchProgress, managed = null } = {}) {
   const doc = JSON.parse(await fsp.readFile(path.join(realEvent, 'event.json'), 'utf8'));
   const built = buildEventEvidenceContext(realEvent, doc, files.map(f => ({ src: f, dest: f })));
-  const r = await _verifyAndReconcile(built.context.eventJsonPath, built.files, built.context, { onProgress: onBatchProgress });
+  // A cross-event move into this event's Dump: the source event's managed values are foreign here (RC.15.1).
+  if (managed) Object.assign(built.context, { extraManagedKeywords: managed.keywords || [], extraManagedLocations: managed.locations || [] });
+  // The operator moved these photos: their destination's policy applies in full — including taking premature or
+  // foreign component metadata off photos that are (still) in a Dump.
+  const r = await _verifyAndReconcile(built.context.eventJsonPath, built.files, built.context, { onProgress: onBatchProgress, dumpCleanup: true });
   if (!r) throw new Error('metadata verification could not run');
   return r;
 }
@@ -4019,6 +4041,15 @@ async function _dumpSortRenameBlocker(folderPath) {
 // ── EQI-4 Safe Source Cleanup ────────────────────────────────────────────────
 // Source card / drive / folder → the OS's recoverable Trash, only for files verified against their archive
 // copy (services/sourceCleanupService.js). Never Sort Dump, never an archive or staging path.
+// Test seam (RC.15.1 live listing-fault test): listing a volume's .Trashes/<uid> folder fails, as it did on the RC.15
+// card. Honoured only under a test identity, never by the production app.
+if (process.env.AI_RC151_TEST_TRASH_LIST_FAULT && app.getName() !== 'AutoIngest') {
+  const _origReaddir = fsp.readdir;
+  fsp.readdir = function (d, ...rest) {
+    if (/[\\/]\.Trashes[\\/]\d+[\\/]?$/.test(String(d))) { const e = new Error('simulated Trash listing fault'); e.code = 'EIO'; return Promise.reject(e); }
+    return _origReaddir.call(this, d, ...rest);
+  };
+}
 const sourceCleanupEvidence = require('../services/sourceCleanupEvidence');
 const sourceCleanup = require('../services/sourceCleanupService').createSourceCleanupService({
   userData: app.getPath('userData'),
@@ -4058,6 +4089,16 @@ const sourceCleanup = require('../services/sourceCleanupService').createSourceCl
     crashAfterTrash: (n) => { if (n >= Number(process.env.AI_EQI4_TEST_CRASH_AFTER)) process.kill(process.pid, 'SIGKILL'); },
     crashAfterDelete: (n) => { if (n >= Number(process.env.AI_EQI4_TEST_CRASH_AFTER)) process.kill(process.pid, 'SIGKILL'); },
   } : null,
+});
+
+// RC.15.1 background archive pre-verification (services/sourceCleanupPreverify.js): archive copies only, one at a
+// time, paused while any import is copying.
+const sourceCleanupPreverify = require('../services/sourceCleanupPreverify').createPreverify({
+  userData: app.getPath('userData'),
+  evidence: sourceCleanupEvidence,
+  sha256: (p) => _sha256File(p),
+  isBusy: () => _importTxActive > 0 || companionService.isImportRunning(),
+  log,
 });
 
 /** fsync through a read-only descriptor (on macOS Node's fsync is F_FULLFSYNC). Never opens a file for writing. */
@@ -4104,9 +4145,11 @@ ipcMain.handle('sourceCleanup:run', async (_e, { reviewId } = {}) => {
   return sourceCleanup.run(reviewId, { onProgress: (p) => { if (w && !w.isDestroyed()) w.webContents.send('sourceCleanup:progress', { phase: 'run', ...p }); } });
 });
 ipcMain.handle('sourceCleanup:history', async () => sourceCleanup.history(20));
+ipcMain.handle('sourceCleanup:checkAgain', async (_e, { runId } = {}) => sourceCleanup.checkAgain(runId));
 app.whenReady().then(() => {
   sourceCleanup.recover().catch(err => log(`[source-cleanup] recovery failed: ${err.message}`));
   sourceCleanupEvidence.prune(app.getPath('userData')).catch(() => {});
+  setTimeout(() => { sourceCleanupPreverify.resume().catch(() => {}); }, 15000).unref?.();
 });
 
 const crossEventMove = require('../services/crossEventMoveService').createCrossEventMoveService({

@@ -8,8 +8,11 @@
  * ~/.Trash; on an external/removable volume (APFS, HFS+, exFAT, FAT32) to <volume>/.Trashes/<uid>/, from
  * where Finder's Put Back restores it. Before trashing, the volume must be local, writable and of a kind
  * that keeps a Trash (apfs, hfs, msdos, exfat); network, read-only and unknown volumes are refused.
- * After trashing, the file must be gone from the source AND found in that Trash (same size, same name or
- * Finder's "name <time>" variant) — otherwise the outcome is "needs attention", never "done".
+ * After trashing, the file must be gone from the source AND found in that Trash as the same CONTENT (same
+ * size and first/last-64 KB fingerprint, under its name or Finder's "name <time>" variant) — otherwise the
+ * outcome is "unconfirmed" (left the source, not found in the Trash), never "done". RC.15.1: the exact name is
+ * checked with a stat (no directory listing per file), confirmation is retried briefly, and unconfirmed files
+ * are checked again at the end of the run and on demand ("Check again").
  *
  * Windows — shell.trashItem (IFileOperation, allow-undo). Removable drives usually have no Recycle Bin and
  * Windows would then delete permanently, so only a fixed drive with a <drive>:\$Recycle.Bin folder is
@@ -89,10 +92,10 @@ async function capability(root, deps = _defaultDeps()) {
 }
 
 /** Trash entries that could be `name` once trashed (on a collision macOS appends " <time>" to the name). */
-async function _macCandidates(trashDir, name) {
+async function _macCandidates(trashDir, name, diag = null) {
   const ext = path.extname(name), stem = path.basename(name, ext);
   let entries = [];
-  try { entries = await fsp.readdir(trashDir); } catch { return []; }
+  try { entries = await fsp.readdir(trashDir); } catch (err) { if (diag) diag.listError = (err && err.code) || 'error'; return []; }
   // Measured (macOS 26, APFS/HFS+/exFAT/FAT32): a second "IMG_0001.JPG" lands as "IMG_0001.JPG 17-03-41-809.JPG".
   return entries.filter(n => !n.startsWith('._') && (n === name || n.startsWith(`${name} `) || (n.startsWith(`${stem} `) && n.endsWith(ext)))).map(n => path.join(trashDir, n));
 }
@@ -110,56 +113,106 @@ async function _winCandidates(binDir, name) {
   return out;
 }
 
-const _candidates = (cap, name) => (cap.platform === 'win32' ? _winCandidates(cap.trashDir, name) : _macCandidates(cap.trashDir, name));
+const _candidates = (cap, name, diag) => (cap.platform === 'win32' ? _winCandidates(cap.trashDir, name) : _macCandidates(cap.trashDir, name, diag));
+const _sleep = (ms) => new Promise(r => setTimeout(r, ms));
+/** Per-file confirmation attempts (ms). Anything still unconfirmed is re-checked once more at the end of the run. */
+const CONFIRM_DELAYS_MS = [0, 30, 120];
 
-/** A Trash entry of `size` that was not there before (`before` = candidate paths listed before the move). */
-async function _newEntry(cap, name, size, before) {
+/**
+ * Content fingerprint: SHA-256 of the size + first/last 64 KB (services/sourceCleanupEvidence.js) — the same
+ * fingerprint the import recorded, so a Trash entry is identified by CONTENT, not by its name and size.
+ */
+const _fingerprint = (p) => require('./sourceCleanupEvidence').fingerprint(p);
+
+/** `p` is a regular file of `size` whose content fingerprint is `fp` (when known). */
+async function _isEntry(p, size, fp, diag) {
+  try {
+    const st = await fsp.stat(p);
+    if (!st.isFile() || st.size !== size) return false;
+    if (fp && (await _fingerprint(p)) !== fp) { if (diag) diag.fingerprintMismatch = (diag.fingerprintMismatch || 0) + 1; return false; }
+    return true;
+  } catch (err) { if (diag && err && err.code !== 'ENOENT') diag.statError = err.code || 'error'; return false; }
+}
+
+/**
+ * A Trash entry for `name` that was not there before (`before` = entries recorded before the move), of `size`,
+ * with content fingerprint `fp`. The exact name is checked with ONE stat (no directory listing, so neither a large
+ * Trash folder nor a stale directory listing can hide it); the folder is listed only for Finder's collision names.
+ */
+async function _findEntry(cap, name, size, before, fp, diag = {}) {
   const had = new Set(before || []);
-  for (const p of await _candidates(cap, name)) {
+  if (cap.platform !== 'win32') {
+    const exact = path.join(cap.trashDir, name);
+    if (!had.has(exact) && await _isEntry(exact, size, fp, diag)) return exact;
+  }
+  for (const p of await _candidates(cap, name, diag)) {
     if (had.has(p)) continue;
-    try { const st = await fsp.stat(p); if (st.isFile() && st.size === size) return p; } catch { /* next */ }
+    if (await _isEntry(p, size, fp, diag)) return p;
+  }
+  return null;
+}
+
+/** Bounded confirmation: the Trash entry may appear a moment after the move on some volumes. */
+async function _confirm(cap, name, size, before, fp, delays, diag) {
+  for (const d of delays) {
+    if (d) await _sleep(d);
+    diag.attempts = (diag.attempts || 0) + 1;
+    const found = await _findEntry(cap, name, size, before, fp, diag);
+    if (found) return found;
   }
   return null;
 }
 
 /**
- * Moves one file to the Trash and proves where it went.
+ * Moves one file to the Trash and proves where it went: gone from the source AND present in that volume's Trash
+ * as the same content (name or Finder's collision name, same size, same first/last-64 KB fingerprint).
  * @param {string} file
  * @param {{ trashDir: string, platform: string }} cap  capability() result (ok)
- * @param {object} [hooks]  { beforeTrash(candidates) } — the journal records the Trash entries that existed before
- * @returns {Promise<{ outcome: 'trashed', trashPath: string } | { outcome: 'not-removed', error: string } | { outcome: 'needs-attention', error: string }>}
+ * @param {object} [hooks]  { fingerprint: the import's content fingerprint of this file; beforeTrash(entries) }
+ * @returns {Promise<{ outcome: 'trashed', trashPath: string, diag: object }
+ *   | { outcome: 'not-removed', error: string }
+ *   | { outcome: 'unconfirmed', error: string, diag: object }>}  unconfirmed = left the source, not (yet) found in the
+ *   Trash — never reported as trashed, never retried as a move.
  */
 async function trashFile(file, cap, deps = _defaultDeps(), hooks = null) {
   if (!cap || !cap.ok) return { outcome: 'not-removed', error: (cap && cap.reason) || 'Trash unavailable' };
   if (typeof deps.trashItem !== 'function') return { outcome: 'not-removed', error: 'Trash unavailable' };
   let st;
   try { st = await fsp.stat(file); } catch { return { outcome: 'not-removed', error: 'File no longer on the source' }; }
-  const before = await _candidates(cap, path.basename(file));
+  const name = path.basename(file);
+  let fp = hooks && typeof hooks.fingerprint === 'string' ? hooks.fingerprint : null;
+  if (!fp) { try { fp = await _fingerprint(file); } catch { /* identified by name + size only */ } }
+  const diag = {};
+  // Entries that could be confused with this one afterwards. Without a same-name entry (the normal case) nothing is
+  // listed; with one (a collision), the existing candidates are recorded so the new entry is told apart.
+  let before = [];
+  if (cap.platform === 'win32') before = await _candidates(cap, name);
+  else if (await fsp.lstat(path.join(cap.trashDir, name)).then(() => true, () => false)) before = await _candidates(cap, name, diag);
   if (hooks && typeof hooks.beforeTrash === 'function') await hooks.beforeTrash(before);
-  try {
-    await deps.trashItem(file);
-  } catch (err) {
-    const still = await fsp.stat(file).then(() => true, () => false);
-    return still ? { outcome: 'not-removed', error: `The Trash refused it: ${err.message}` }
-      : { outcome: 'needs-attention', error: `Reported an error but the file left the source: ${err.message}` };
-  }
+  let moveError = null;
+  try { await deps.trashItem(file); } catch (err) { moveError = err; }
   const still = await fsp.stat(file).then(() => true, () => false);
-  if (still) return { outcome: 'not-removed', error: 'The file is still on the source after the Trash request' };
-  const found = await _newEntry(cap, path.basename(file), st.size, before);
-  if (!found) return { outcome: 'needs-attention', error: 'The file left the source but was not found in the Trash' };
-  return { outcome: 'trashed', trashPath: found };
+  if (still) return { outcome: 'not-removed', error: moveError ? `The Trash refused it: ${moveError.message}` : 'The file is still on the source after the Trash request' };
+  const delays = (hooks && Array.isArray(hooks.confirmDelays)) ? hooks.confirmDelays : CONFIRM_DELAYS_MS;
+  const found = await _confirm(cap, name, st.size, before, fp, delays, diag);
+  if (found) return { outcome: 'trashed', trashPath: found, diag, before };
+  if (moveError) diag.moveError = moveError.message;
+  return { outcome: 'unconfirmed', error: 'Left the card, but AutoIngest could not confirm it in the card\'s Trash', diag, before };
 }
 
 /**
- * Recovery: where an interrupted cleanup's file is now — never repeats a removal. `before` is the list of
- * Trash entries the journal recorded just before the interrupted move.
+ * Where a file is now — never repeats a removal. `before` = Trash entries recorded before the move; `fp` = its
+ * content fingerprint (identifies the Trash entry by content). Used by recovery after an interruption and by
+ * "Check again" after an unconfirmed move.
+ * @returns {Promise<{ where: 'source'|'trash'|'unknown', trashPath?: string, diag?: object }>}
  */
-async function locate(file, size, before, cap) {
+async function locate(file, size, before, cap, fp = null, delays = [0]) {
   const onSource = await fsp.stat(file).then(s => s.isFile() && s.size === size, () => false);
   if (onSource) return { where: 'source' };
   if (!cap || !cap.trashDir) return { where: 'unknown' };
-  const found = await _newEntry(cap, path.basename(file), size, before);
-  return found ? { where: 'trash', trashPath: found } : { where: 'unknown' };
+  const diag = {};
+  const found = await _confirm(cap, path.basename(file), size, before, fp, delays, diag);
+  return found ? { where: 'trash', trashPath: found } : { where: 'unknown', diag };
 }
 
 module.exports = { capability, trashFile, locate, parseMountTable, MAC_TRASH_FS };

@@ -538,25 +538,57 @@
       parts.push(row);
     } else if (c.state === 'running') {
       const p = c.progress || { done: 0, total: 0 };
-      parts.push(el('p', 'scx-line', c.method === 'delete'
-        ? `Permanently deleting verified files… ${p.done.toLocaleString()} of ${p.total.toLocaleString()}`
-        : `Moving verified files to the card's Trash… ${p.done.toLocaleString()} of ${p.total.toLocaleString()}`));
+      const del = c.method === 'delete';
+      const bytes = window.ImportProgress.bytes;
+      parts.push(el('p', 'scx-line scx-main', p.status === 'confirming'
+        ? 'Confirming the last files in the card\'s Trash…'
+        : `${del ? 'Permanently deleting' : 'Moving to the card\'s Trash'} — ${p.done.toLocaleString()} of ${plural(p.total, 'file')}`));
+      const facts = [];
+      if (p.bytesTotal) facts.push(`${bytes(p.bytes || 0)} of ${bytes(p.bytesTotal)}`);
+      if (p.elapsedMs != null) facts.push(`${Math.max(1, Math.round(p.elapsedMs / 1000))} s`);
+      if (p.kept) facts.push(`${p.kept.toLocaleString()} kept`);
+      if (p.failed) facts.push(`${p.failed.toLocaleString()} failed`);
+      if (p.unconfirmed) facts.push(`${p.unconfirmed.toLocaleString()} not confirmed yet`);
+      if (facts.length) parts.push(el('p', 'scx-line', facts.join(' · ')));
     } else if (c.state === 'done') {
+      // Each disposition separately (RC.15.1) — a file that left the card is never reported as "0 moved", and is
+      // never reported as moved unless it was found in the Trash.
       const m = c.summary || {};
-      parts.push(el('p', 'scx-line scx-main', c.method === 'delete'
-        ? `${plural(m.deleted || 0, 'file')} permanently deleted (${window.ImportProgress.bytes(m.bytes || 0)} freed on the card).`
-        : `${plural(m.trashed || 0, 'file')} moved to the card's Trash.`));
+      const del = c.method === 'delete';
+      const bytes = window.ImportProgress.bytes;
+      const secs = c.elapsedMs ? ` in ${Math.max(1, Math.round(c.elapsedMs / 1000))} s` : '';
+      if (del) parts.push(el('p', 'scx-line scx-main', m.deleted
+        ? `Successfully deleted permanently: ${plural(m.deleted, 'file')} (${bytes(m.deletedBytes || m.bytes || 0)} freed on the card)${secs}.`
+        : 'No file was permanently deleted.'));
+      else if (m.trashed) parts.push(el('p', 'scx-line scx-main', `Moved to the card's Trash and confirmed: ${plural(m.trashed, 'file')} (${bytes(m.trashedBytes || m.bytes || 0)})${secs}.`));
+      else if (!m.unconfirmed) parts.push(el('p', 'scx-line scx-main', 'No file was moved to the Trash.'));
+      if (m.unconfirmed) {
+        parts.push(el('p', 'scx-block', `${plural(m.unconfirmed, 'file')} left the card but could not be confirmed in its Trash. AutoIngest did not move or delete them again.`));
+        parts.push(el('p', 'scx-line', 'Open the card\'s Trash in Finder (Put Back restores a file), or Check again. Do not erase the card until they are accounted for.'));
+      }
+      if (m.failed) {
+        const fails = Array.isArray(c.failures) ? c.failures : [];
+        if (!fails.length) parts.push(el('p', 'scx-block', `${plural(m.failed, 'file')} could not be ${del ? 'deleted' : 'moved'} — still on the card.`));
+        for (const k of fails) parts.push(el('p', 'scx-block', `${plural(k.count, 'file')} could not be ${del ? 'deleted' : 'moved'} — still on the card (${String(k.reason).replace(/\.$/, '')}).`));
+      }
       if (m.notRemoved) {
         // the exact reason(s) each file stayed (RC.14 hotfix) — e.g. its archive copy is still receiving metadata
         const kept = Array.isArray(c.kept) ? c.kept : [];
         if (!kept.length) parts.push(el('p', 'scx-line', `${plural(m.notRemoved, 'file')} kept on the card.`));
-        for (const k of kept) parts.push(el('p', 'scx-line', `${plural(k.count, 'file')} kept on the card — ${String(k.reason).replace(/\.$/, "")}.`));
+        for (const k of kept) parts.push(el('p', 'scx-line', `${plural(k.count, 'file')} kept on the card — ${String(k.reason).replace(/\.$/, '')}.`));
       }
       if (m.attention) parts.push(el('p', 'scx-block', `${plural(m.attention, 'file')} need attention — check the card in Finder.`));
-      parts.push(el('p', 'scx-line', c.method === 'delete'
+      parts.push(el('p', 'scx-line', del
         ? 'Permanently deleted files cannot be restored by AutoIngest, Trash or Put Back. Their verified copies are in the archive.'
         : 'Finder → the card\'s Trash → Put Back restores a file. Empty the Trash to free the space.'));
-      const row = el('div', 'scx-actions'); row.append(close()); parts.push(row);
+      const row = el('div', 'scx-actions');
+      if (c.canCheckAgain) {
+        const again = el('button', 'btn btn-small', c.checking ? 'Checking…' : 'Check again');
+        again.type = 'button'; again.disabled = !!c.checking;
+        again.onclick = () => { again.disabled = true; api.cleanupCheckAgain(id); };
+        row.append(again);
+      }
+      row.append(close()); parts.push(row);
     }
     host.dataset.state = c.state;
     host.replaceChildren(...parts);

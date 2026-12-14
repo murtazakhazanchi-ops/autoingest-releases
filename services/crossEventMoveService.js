@@ -379,11 +379,23 @@ function createCrossEventMoveService(deps) {
       applyDestRecords: (x) => _applyDestRecords(x),
       applySourceRecords: (x) => _applySourceRecords(x),
       mirrorStaging: (x) => _mirrorStaging(x),
-      queueMetadata: ({ doc, pairs, realB }) => {
+      queueMetadata: async ({ doc, pairs, realB }) => {
         const rels = pairs.filter(p => p.role === 'media' && p.kind !== 'video').map(p => p.dest);
-        return rels.length && deps.metadata ? deps.metadata.record(realB, doc.txId, rels, { eventName: doc.destination.eventName }) : Promise.resolve({ state: 'not-needed' });
+        if (!rels.length || !deps.metadata) return { state: 'not-needed' };
+        // RC.15.1: what event A manages (its component keywords / Sublocation) is foreign in B — photos that land
+        // in B's Dump lose those values (B's Dump policy), and B's components decide the rest.
+        return deps.metadata.record(realB, doc.txId, rels, { eventName: doc.destination.eventName, managed: await _sourceVocabulary(doc.source && doc.source.eventPath) });
       },
     };
+  }
+
+  /** Event A's managed metadata vocabulary (null when its event.json cannot be read — B's own still applies). */
+  async function _sourceVocabulary(realA) {
+    if (!realA) return null;
+    try {
+      const a = JSON.parse(await fsp.readFile(path.join(realA, 'event.json'), 'utf8'));
+      return require('./metadataExpectationService').managedVocabulary(a && a.components);
+    } catch { return null; }
   }
 
   function _snapshotDoc(doc) {
