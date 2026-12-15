@@ -118,6 +118,7 @@ window.ImportProgress = (function () {
       if (b.skipped) parts.push(`${b.skipped.toLocaleString()} skipped`);
       if (b.failed) parts.push(`${b.failed.toLocaleString()} failed`);
       if (e.metadata && META[e.metadata.state]) parts.push(e.metadata.state === 'writing' && e.metadata.total ? `metadata ${e.metadata.done || 0}/${e.metadata.total}` : META[e.metadata.state]);
+      if (e.metadata && e.metadata.recovery === 'unprotected') parts.push(e.metadata.state === 'writing' ? 'recovery record not saved — keep AutoIngest open until metadata finishes' : 'recovery record was not saved');
       if (e.sync && SYNC[e.sync]) parts.push(SYNC[e.sync]);
       li.append(head, bar, el('p', 'ip-event-meta', parts.join(' · ')));
       if (e.error && (e.status === 'failed' || e.status === 'not-started')) li.append(el('p', 'ip-event-error', e.error === 'source-disconnected' ? 'The card was removed — nothing more was copied.' : e.error));

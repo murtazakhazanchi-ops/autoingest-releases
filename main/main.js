@@ -302,11 +302,33 @@ let _splashWin = null;
 // window has been closed. See services/mxControlService.js.
 let _mxMainWin = null;
 
+// A metadata batch whose crash-recovery record could not be saved is shown to the operator, never only
+// logged: if AutoIngest quits before that batch finishes, its metadata is not resumed automatically.
+// One message at a time (a full disk fails every batch); no file paths in it.
+let _recoveryAlertOpen = false;
+function _registerRecoveryFailureAlert() {
+  exifService.setRecoveryFailureHandler(({ code }) => {
+    log(`[main] metadata recovery record could not be saved (${code || 'error'})`);
+    if (_recoveryAlertOpen) return;
+    _recoveryAlertOpen = true;
+    dialog.showMessageBox({
+      type: 'warning',
+      message: 'Metadata recovery record could not be saved',
+      detail: `AutoIngest could not save the record it uses to resume metadata after a crash (${code || 'error'}). `
+        + 'Metadata is still being written. Keep AutoIngest open until metadata finishes. '
+        + 'Check free space on this Mac\'s startup disk. If AutoIngest quits before metadata finishes, '
+        + 'run Metadata Audit for this event afterwards.',
+      buttons: ['OK'],
+    }).catch(() => {}).finally(() => { _recoveryAlertOpen = false; });
+  });
+}
+
 app.whenReady().then(() => {
   if (!isMac) Menu.setApplicationMenu(null);
   log('App started');
   loadImportIndex();
   settings.init();
+  _registerRecoveryFailureAlert();
   realtimeOps.init();
   // Seed operator name from the last active user so presence is correct from first connect.
   try {

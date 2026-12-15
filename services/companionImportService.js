@@ -102,6 +102,7 @@ function createCompanionImportService(deps0) {
   /** Local First mirror setup per event, one at a time (two jobs may target one event) */
   const _eventLocks = new Map();
   let _pushTimer = null;
+  const _recoveryEarly = new Set(); // metadata batchIds whose recovery record failed before the op knew the batch
   const _lfPending = new Map();     // metadata batchId → pending Local First manifest
   const _metaEarly = new Map();     // batchId → terminal outcome that arrived before the commit returned
 
@@ -528,6 +529,7 @@ function createCompanionImportService(deps0) {
         const ev = op.events[i];
         ev.batchId = summary && summary.metadataBatchId ? summary.metadataBatchId : null;
         if (ev.batchId && !ev.metadata) ev.metadata = { state: 'writing', done: 0, total: (summary.copiedFiles || []).length, failed: 0 };
+        if (ev.batchId && ev.metadata && _recoveryEarly.delete(ev.batchId)) ev.metadata = { ...ev.metadata, recovery: 'unprotected' };
         if (ev.batchId && _metaEarly.has(ev.batchId)) { ev.metadata = _metaEarly.get(ev.batchId); _metaEarly.delete(ev.batchId); }
         if (!ev.batchId) ev.metadata = (Number(summary && summary.copied) || 0) > 0 ? { state: 'not-run' } : null;
         if (importMode === 'local-first') _registerLocalFirst(op, i, it, prepared, summary);
@@ -613,10 +615,18 @@ function createCompanionImportService(deps0) {
       _push();
       return;
     }
+    if (p.event === 'recovery_unprotected') {
+      // Shown beside the import (main.js also alerts the operator): a crash now would not resume this batch.
+      if (ev && ev.batchId === p.batchId && ev.metadata) { ev.metadata = { ...ev.metadata, recovery: 'unprotected' }; _push(); }
+      else _recoveryEarly.add(p.batchId);
+      return;
+    }
     if (p.event !== 'batch_complete') return;
     const failed = Number(p.failed) || 0;
     const partial = (Number(p.partial) || 0) + (Number(p.ambiguous) || 0);
-    const outcome = { state: failed > 0 ? 'some-failed' : partial > 0 ? 'needs-review' : 'complete', done: Number(p.done) || 0, failed, total: Number(p.total) || 0 };
+    const outcome = { state: failed > 0 ? 'some-failed' : partial > 0 ? 'needs-review' : 'complete', done: Number(p.done) || 0, failed, total: Number(p.total) || 0,
+      ...(p.recoveryUnprotected ? { recovery: 'unprotected' } : {}) };
+    _recoveryEarly.delete(p.batchId);
     if (ev && ev.batchId === p.batchId) ev.metadata = outcome; else _metaEarly.set(p.batchId, outcome);
     const pend = _lfPending.get(p.batchId);
     if (pend) { _lfPending.delete(p.batchId); _appendSync(pend.op, pend.i, pend.manifest, outcome); }

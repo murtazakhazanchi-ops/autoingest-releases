@@ -590,43 +590,69 @@ async function _journal(batchId, dest, status, extra = {}) {
   }
 }
 
+// A manifest that cannot be saved leaves the batch unrecoverable after a crash, so it is never only
+// a log line: one transient failure is retried, a persistent one is raised through this handler
+// (main.js shows the operator an actionable message) and reported on the batch's progress events.
+// Metadata writing still proceeds — refusing to write would not make the archive any safer.
+const MANIFEST_RETRY_DELAY_MS = 500;
+let _recoveryFailureHandler = null;
+function setRecoveryFailureHandler(fn) { _recoveryFailureHandler = typeof fn === 'function' ? fn : null; }
+
+function _raiseRecoveryFailure(info) {
+  if (!_recoveryFailureHandler) return;
+  try { _recoveryFailureHandler(info); } catch (err) { log(`[exifService] recovery-failure handler threw: ${err.message}`); }
+}
+
 /**
- * Writes the batch manifest once, before any file is processed. Best-effort: a
- * manifest write failure is logged but never blocks metadata writing itself —
- * durability is a safety net, not a precondition for the primary write path.
+ * Writes the batch manifest once, before any file is processed, retrying one transient failure.
+ * Never throws; a manifest write failure never blocks metadata writing itself.
+ * @returns {Promise<{ok:true}|{ok:false, code:string}>}
  */
 async function _writeBatchManifest(batchId, resolved, context) {
   try {
-    const settings = require('../services/settings');
-    const mainArchiveRoot = settings.getMainArchiveRoot ? settings.getMainArchiveRoot() : null;
-    const archiveRootIdentity = mainArchiveRoot
-      ? await queueStore.readRootIdentity(path.join(mainArchiveRoot, '.autoingest', 'root', 'archive-root.json'))
-      : null;
-
-    const eventDir = context.eventJsonPath ? path.dirname(context.eventJsonPath) : null;
-    const files = await Promise.all(resolved.map(async ({ file, isRaw, isVideo, evidence, expectation }) => {
-      let size = null;
-      try { size = (await fsp.stat(file.dest)).size; } catch { /* not yet on disk / unreadable — non-fatal */ }
-      return {
-        src: file.src, dest: file.dest,
-        relDestPath: eventDir ? path.relative(eventDir, file.dest) : null,
-        size, isRaw, isVideo, evidence, expectation,
-      };
-    }));
-
-    await queueStore.writeManifestOnce(batchId, {
-      schemaVersion: 1,
-      batchId,
-      metadataContractVersion: require('../services/metadataExpectationService').METADATA_CONTRACT_VERSION,
-      resolverVersion: require('../services/metadataExpectationService').RESOLVER_VERSION,
-      archiveRootIdentity,
-      eventJsonPath: context.eventJsonPath || null,
-      queuedAt: new Date().toISOString(),
-      files,
-    });
-  } catch (err) {
-    log(`[exifService] manifest write failed for batch ${batchId}: ${err.message}`);
+    await _writeBatchManifestOnce(batchId, resolved, context);
+    return { ok: true };
+  } catch (first) {
+    log(`[exifService] manifest write failed for batch ${batchId} (${first.code || 'error'}) — retrying once`);
+    await new Promise(r => setTimeout(r, MANIFEST_RETRY_DELAY_MS));
+    try {
+      await _writeBatchManifestOnce(batchId, resolved, context);
+      return { ok: true };
+    } catch (err) {
+      log(`[exifService] manifest write failed for batch ${batchId} (${err.code || 'error'}) — crash recovery unavailable for this batch`);
+      return { ok: false, code: err.code || err.name || 'error' };
+    }
   }
+}
+
+async function _writeBatchManifestOnce(batchId, resolved, context) {
+  const settings = require('../services/settings');
+  const mainArchiveRoot = settings.getMainArchiveRoot ? settings.getMainArchiveRoot() : null;
+  const archiveRootIdentity = mainArchiveRoot
+    ? await queueStore.readRootIdentity(path.join(mainArchiveRoot, '.autoingest', 'root', 'archive-root.json'))
+    : null;
+
+  const eventDir = context.eventJsonPath ? path.dirname(context.eventJsonPath) : null;
+  const files = await Promise.all(resolved.map(async ({ file, isRaw, isVideo, evidence, expectation }) => {
+    let size = null;
+    try { size = (await fsp.stat(file.dest)).size; } catch { /* not yet on disk / unreadable — non-fatal */ }
+    return {
+      src: file.src, dest: file.dest,
+      relDestPath: eventDir ? path.relative(eventDir, file.dest) : null,
+      size, isRaw, isVideo, evidence, expectation,
+    };
+  }));
+
+  await queueStore.writeManifestOnce(batchId, {
+    schemaVersion: 1,
+    batchId,
+    metadataContractVersion: require('../services/metadataExpectationService').METADATA_CONTRACT_VERSION,
+    resolverVersion: require('../services/metadataExpectationService').RESOLVER_VERSION,
+    archiveRootIdentity,
+    eventJsonPath: context.eventJsonPath || null,
+    queuedAt: new Date().toISOString(),
+    files,
+  });
 }
 
 // ── Shared per-file processor ─────────────────────────────────────────────────
@@ -949,7 +975,12 @@ function applyBatch(batchId, copiedFiles, context, emitFn) {
   // The ordering guarantee above is unchanged: this job still awaits the manifest before anything else.
   const manifestWritten = _writeBatchManifest(batchId, resolved.map((r, i) => ({ file: copiedFiles[i], ...r })), context);
   _enqueue(async () => {
-    await manifestWritten;
+    const manifest = await manifestWritten;
+    if (!manifest.ok) {
+      batch.recoveryUnprotected = true;
+      _raiseRecoveryFailure({ batchId, code: manifest.code, total: batch.total });
+      if (emitFn) emitFn({ batchId, event: 'recovery_unprotected', code: manifest.code, total: batch.total });
+    }
 
     let preflightErr = null;
     try {
@@ -1012,6 +1043,7 @@ function applyBatch(batchId, copiedFiles, context, emitFn) {
               batchId, event: 'batch_complete',
               done: batch.done, skipped: batch.skipped, failed: batch.failed, total: batch.total,
               partial: batch.partial, ambiguous: batch.ambiguous, excluded: batch.excluded,
+              ...(batch.recoveryUnprotected ? { recoveryUnprotected: true } : {}),
             });
           }
           log(`[exifService] Batch ${batchId} complete — ${batch.done} ok, ${batch.skipped} skipped, ${batch.failed} failed`);
@@ -1099,6 +1131,7 @@ function retryFailed(batchId, emitFn) {
             batchId, event: 'batch_complete',
             done: batch.done, skipped: batch.skipped, failed: batch.failed, total: batch.total,
             partial: batch.partial, ambiguous: batch.ambiguous, excluded: batch.excluded,
+            ...(batch.recoveryUnprotected ? { recoveryUnprotected: true } : {}),
           });
           if (stillFailed.length > 0) {
             emitFn({
@@ -1313,6 +1346,7 @@ function classifyForVerification(destPath) {
 }
 
 module.exports = {
+  setRecoveryFailureHandler,
   applyBatch, retryFailed, getBatchStatus, hasActiveBatch, isDestinationPending, queueSummary, shutdown, readFileTags, readGroupedTags, readGroupedTagsBatch, READ_BATCH_MAX, resumeFrozenFile,
   classifyForVerification, compareReadback: _compareReadback, buildEvidence: _buildEvidence,
   RAW_EXTENSIONS, VIDEO_EXTENSIONS,
@@ -1321,6 +1355,8 @@ module.exports = {
   // reviewed, approved correction (e.g. a future "apply this repair-plan item" action)
   // calls this directly; it is never wired into any automatic/routine code path.
   applyExplicitAttributionCorrection,
+  // Test-only: manifest scale/recovery tests write real manifests without running ExifTool.
+  _writeBatchManifest, _resolveForFile,
   // Test-only: exposes the tag builder so test/fieldSpecsConsistency.test.js can
   // behaviorally verify it stays in sync with the resolver's field set (closure item
   // #10's interim guardrail) without hand-copying a duplicate field list into the

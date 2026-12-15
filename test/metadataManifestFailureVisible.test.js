@@ -1,0 +1,98 @@
+'use strict';
+
+// A crash-recovery manifest that cannot be saved must never be only a log line: without it a crash
+// mid-batch leaves that import's metadata unrecoverable. One transient failure is retried; a persistent
+// one raises the registered recovery-failure handler once, emits a 'recovery_unprotected' progress event
+// and marks batch_complete — and metadata writing itself still proceeds.
+//
+// Run with the real Electron binary (exifService needs app.getPath through logger/settings):
+//   node_modules/.bin/electron --no-sandbox --user-data-dir=<tmp> test/metadataManifestFailureVisible.test.js
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+
+process.env.AUTOINGEST_METADATA_QUEUE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-mq-fail-queue-'));
+
+const queueStore = require('../main/metadataQueueStore');
+const exifService = require('../main/exifService');
+
+let passed = 0;
+async function t(name, fn) {
+  try { await fn(); passed++; console.log(`  ok — ${name}`); }
+  catch (err) { console.error(`  FAIL — ${name}`); console.error(err); process.exitCode = 1; }
+}
+const ctx = () => ({ photographer: 'Testali Bhai', hijriDate: '1448-02-10', eventDescription: 'Waaz Mubarak', groups: [],
+  diskComponents: [{ location: 'Hall B', city: 'Surat', country: 'India', types: ['Majlis'], folderName: null }] });
+
+async function files(dir, n) {
+  await fsp.mkdir(dir, { recursive: true });
+  const out = [];
+  for (let i = 1; i <= n; i++) {
+    const p = path.join(dir, `F_${i}.cr2`);
+    await fsp.writeFile(p, Buffer.from(`raw-${i}`));
+    out.push({ src: p, dest: p });
+  }
+  return out;
+}
+
+function run(batchId, list) {
+  const events = [];
+  return new Promise((resolve) => {
+    exifService.applyBatch(batchId, list, ctx(), (p) => { events.push(p); if (p.event === 'batch_complete') resolve(events); });
+  });
+}
+
+(async () => {
+  console.log('metadataManifestFailureVisible');
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'ai-mq-fail-'));
+  const orig = queueStore.writeManifestOnce;
+  const alerts = [];
+  exifService.setRecoveryFailureHandler((info) => alerts.push(info));
+
+  await t('a persistent manifest failure is surfaced (handler + event + batch_complete flag); metadata still written', async () => {
+    let calls = 0;
+    queueStore.writeManifestOnce = async () => { calls++; const e = new Error('no space left on device'); e.code = 'ENOSPC'; throw e; };
+    const id = `fail-${Date.now()}`;
+    const events = await run(id, await files(path.join(root, 'a'), 3));
+    assert.equal(calls, 2, 'retried once before giving up');
+    assert.equal(alerts.length, 1, 'handler raised exactly once');
+    assert.equal(alerts[0].batchId, id);
+    assert.equal(alerts[0].code, 'ENOSPC');
+    assert.ok(!JSON.stringify(alerts[0]).includes(root), 'alert carries no file paths');
+    assert.ok(events.some(e => e.event === 'recovery_unprotected' && e.batchId === id), 'progress event emitted');
+    const done = events.find(e => e.event === 'batch_complete');
+    assert.equal(done.recoveryUnprotected, true);
+    assert.equal(done.done, 3, 'metadata writing proceeds');
+  });
+
+  await t('one transient failure is retried silently and the manifest lands', async () => {
+    alerts.length = 0;
+    let calls = 0;
+    queueStore.writeManifestOnce = async (...a) => { calls++; if (calls === 1) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return orig(...a); };
+    const id = `transient-${Date.now()}`;
+    const events = await run(id, await files(path.join(root, 'b'), 2));
+    assert.equal(alerts.length, 0);
+    assert.ok(!events.some(e => e.event === 'recovery_unprotected'));
+    assert.notEqual(events.find(e => e.event === 'batch_complete').recoveryUnprotected, true);
+    const m = await queueStore.readManifest(id);
+    assert.ok(m && m.files.length === 2, 'manifest on disk after the retry');
+  });
+
+  await t('a healthy batch raises nothing', async () => {
+    alerts.length = 0;
+    queueStore.writeManifestOnce = orig;
+    const events = await run(`ok-${Date.now()}`, await files(path.join(root, 'c'), 2));
+    assert.equal(alerts.length, 0);
+    assert.ok(!events.some(e => e.event === 'recovery_unprotected'));
+  });
+
+  queueStore.writeManifestOnce = orig;
+  console.log(`${passed} passed`);
+  await exifService.shutdown().catch(() => {});
+  await fsp.rm(root, { recursive: true, force: true }).catch(() => {});
+  await fsp.rm(process.env.AUTOINGEST_METADATA_QUEUE_DIR, { recursive: true, force: true }).catch(() => {});
+  process.exit(process.exitCode || 0);
+})();
