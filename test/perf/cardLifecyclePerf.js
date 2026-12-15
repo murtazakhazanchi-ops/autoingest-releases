@@ -44,6 +44,8 @@ const SCENARIOS = {
   // transfer is released; destination metadata is only awaited afterwards.
   'turnaround-100': { cards: [{ label: 'T100', pairs: 100 }], cleanupAt: 'released', ejectEarly: true, realMount: true },
   'turnaround-1000': { cards: [{ label: 'T1000', jpg: 1000 }], cleanupAt: 'released', ejectEarly: true, realMount: true },
+  // Safety gate: the recovery record cannot be saved — the operator must see it, persistently, and nothing else changes.
+  'recovery-unprotected': { cards: [{ label: 'TRU', pairs: 50 }], cleanupAt: 'released', ejectEarly: true, realMount: true, failManifest: true },
   'turnaround-two': { cards: [{ label: 'TTA', pairs: 100, ph: P1 }, { label: 'TTB', pairs: 100, ph: P2, prefix: 'BBB' }], parallel: true, cleanupAt: 'released', ejectEarly: true, realMount: true },
   'warm-cache': { cards: [{ label: 'WARM', jpg: 1000 }], warm: true },
   'insert-during-import': { cards: [{ label: 'IDA', pairs: 100, ph: P1 }, { label: 'IDB', jpg: 300, ph: P2, prefix: 'BBB' }], during: true },
@@ -178,6 +180,10 @@ const SCENARIOS = {
     await waitFor(async () => (await snap()).dump?.event?.eventName === E1, 15000);
     await app.evaluate(({ BrowserWindow }) => { for (const w of BrowserWindow.getAllWindows()) if ((w.webContents.getURL() || '').endsWith('index.html')) w.close(); });
     await sleep(1500);
+    if (sc.failManifest) {
+      await mainRequire(app, 'electron', 'global.__aiDialogs = []; m.dialog.showMessageBox = async (o) => { global.__aiDialogs.push({ type: o.type, message: o.message }); return { response: 0 }; }; return true;');
+      await mainRequire(app, './metadataQueueStore', "m.writeManifestOnce = async () => { const e = new Error('no space left on device'); e.code = 'ENOSPC'; throw e; }; return true;");
+    }
     if (sc.slowMetaMs) await mainRequire(app, 'exiftool-vendored', `const P = m.ExifTool.prototype; if (!P.__aiOrigWrite) { P.__aiOrigWrite = P.write; P.write = async function (...a) { await new Promise(r => setTimeout(r, arg)); return P.__aiOrigWrite.apply(this, a); }; } return true;`, sc.slowMetaMs);
 
     // ── cards (prepared before the clock starts) ──
@@ -291,6 +297,7 @@ const SCENARIOS = {
         result.cards[c.spec.label].cleanupEntry = rnc && { state: rnc.state, elapsedMs: rnc.elapsedMs, kept: rnc.kept, failures: rnc.failures };
         result.cards[c.spec.label].cleanup = run && { ok: run.ok, reason: run.reason, summary: run.summary || (run.view && run.view.summary) || null, keys: Object.keys(run || {}) };
         if (sc.ejectEarly) await ejectAndReset(c);
+        if (sc.failManifest) result.gate = { ...(result.gate || {}), barAfterEject: await withPopup(app, (page) => page.textContent('#bg-text')) };
       }
       if (sc.cleanupAt === 'released') {
         if (sc.ejectEarly) {
@@ -298,6 +305,12 @@ const SCENARIOS = {
           const idle = async () => { for (let i = 0; ; i++) { try { return !(await mainRequire(app, './exifService', 'return m.hasActiveBatch();')); } catch (e) { if (i >= 25) throw e; await sleep(200); } } };
           await waitFor(idle, 1800000, 200);
           await mark('all metadata finished (archive processing complete)', 'idle');
+          if (sc.failManifest) {
+            await sleep(1500);
+            result.gate = { ...(result.gate || {}), barAfterMetadata: await withPopup(app, (page) => page.textContent('#bg-text')),
+              summary: await mainRequire(app, './exifService', 'const q = m.queueSummary(); return { unprotected: q.unprotectedBatches.length, unprotectedActive: q.unprotectedActive, failed: q.failedBatches.length };'),
+              dialogs: await mainRequire(app, 'electron', 'return global.__aiDialogs;') };
+          }
         } else {
           for (const c of cards) { await waitFor(async () => { const o = await opOf(c.spec.label); return o && o.state !== 'pending'; }, 1800000, 200); await mark(`${c.spec.label} metadata finished after cleanup`, 'idle'); }
         }
