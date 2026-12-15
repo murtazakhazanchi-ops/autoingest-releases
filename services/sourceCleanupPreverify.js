@@ -25,7 +25,12 @@
 const path = require('path');
 const fsp = require('fs').promises;
 
-const FLUSH_EVERY = 20;          // evidence rewritten after this many hashes (and at the end of a batch)
+// Evidence is rewritten when at least MIN_FLUSH_INTERVAL_MS has passed since the last rewrite (and at the end of
+// a batch). Each rewrite re-serialises (and fsyncs) the WHOLE import's evidence, so the former rule — every 20
+// hashes — grew with the square of the import (844 MB written for 5,000 files). A time rule bounds both the
+// rewrites (≤ one per interval) and what a quit or crash can lose (≤ one interval of hashes; cleanup re-verifies
+// in full anything not recorded).
+const MIN_FLUSH_INTERVAL_MS = 2000;
 const BUSY_POLL_MS = 1000;
 const MAX_AGE_MS = 3 * 24 * 3600 * 1000;   // startup resume: evidence recorded within this window
 
@@ -37,10 +42,12 @@ const MAX_AGE_MS = 3 * 24 * 3600 * 1000;   // startup resume: evidence recorded 
  * @param {() => boolean} [deps.isBusy]  true while an import is copying (pre-verification waits)
  * @param {(m: string) => void} [deps.log]
  * @param {(ms: number) => Promise<void>} [deps.sleep]
+ * @param {() => number} [deps.now]  clock (tests)
  */
 function createPreverify(deps) {
   const log = deps.log || (() => {});
   const sleep = deps.sleep || ((ms) => new Promise(r => setTimeout(r, ms)));
+  const now = deps.now || Date.now;
   const queue = [];               // evidence files
   const queued = new Set();
   let running = false;
@@ -57,7 +64,8 @@ function createPreverify(deps) {
     try { doc = JSON.parse(await fsp.readFile(file, 'utf8')); } catch { return; }
     if (!doc || !Array.isArray(doc.files) || doc.importMode === 'local-first') return;
     let pending = new Map();
-    const flush = async () => { if (pending.size) { await deps.evidence.markArchiveVerified(file, pending); pending = new Map(); } };
+    let lastFlush = now();
+    const flush = async () => { if (pending.size) { await deps.evidence.markArchiveVerified(file, pending); pending = new Map(); } lastFlush = now(); };
     for (const f of doc.files) {
       if (!f || !f.dest || f.dest_verified) { stats.skipped++; continue; }
       await _waitIdle();
@@ -70,7 +78,8 @@ function createPreverify(deps) {
         pending.set(path.resolve(f.dest), { sha256, id: { ino: after.ino, size: after.size, mtimeMs: Math.round(after.mtimeMs), dev: after.dev } });
         stats.hashed++;
       } catch { stats.failed++; }
-      if (pending.size >= FLUSH_EVERY) await flush();
+      // Bounded both ways: never more than one rewrite per interval, never more than one interval of hashes unrecorded.
+      if (pending.size && now() - lastFlush >= MIN_FLUSH_INTERVAL_MS) await flush();
     }
     await flush();
   }
@@ -116,4 +125,4 @@ function createPreverify(deps) {
   return { enqueue, resume, get active() { return running || queue.length > 0; }, get stats() { return { ...stats, queued: queue.length }; } };
 }
 
-module.exports = { createPreverify };
+module.exports = { createPreverify, MIN_FLUSH_INTERVAL_MS };
