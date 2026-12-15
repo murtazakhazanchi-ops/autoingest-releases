@@ -630,7 +630,10 @@ async function shoot(page, dir, name) {
     const exited = new Promise((res) => { proc.once('exit', res); setTimeout(res, 120000); });
     await withPopup(app, async (page) => {
       await backToOverview(page);
-      await page.click(`${rowP} .cleanup-btn`);
+      // A retry after the popup closed finds the review already running or finished in the main process:
+      // never start a second review.
+      const scx = await page.getAttribute(`${rowP} .scx`, 'data-state').catch(() => null);
+      if (!scx || scx === 'idle') await page.click(`${rowP} .cleanup-btn`);
       await page.waitForSelector(`${rowP} .scx[data-state="review"]`, { timeout: 120000 });
       await page.check(`${rowP} .scx input[type=radio][value=delete]`);
       await page.check(`${rowP} .scx-danger input[type=checkbox]`);

@@ -46,7 +46,16 @@ function createHelpers({ projectRoot, packaged = false }) {
 
   async function openPopup(app) {
     const existing = app.windows().find(p => p.url().endsWith('companion.html'));
-    if (existing && !existing.isClosed()) return existing;
+    if (existing && !existing.isClosed()) {
+      // A popup the app showed by itself (card inserted, import finished) hides after 15 s unless it gains
+      // focus — by design. Playwright input never focuses a window, so a step adopting that popup as-is was
+      // closed by the app mid-step whenever it ran past 15 s (the intermittent "page closed" failures).
+      // Open it the way the operator's own click does instead: that cancels the automatic dismissal.
+      const d = await diag(app);
+      if (process.env.AI_LIVE_DIAG) console.log(`[live-diag] adopt popup autoDismissPending=${d.autoDismissPending} focused=${d.popupFocused} t=${Date.now()}`);
+      if (d.autoDismissPending) await mainRequire(app, '../services/companionService', 'm.showPopup(); return true;');
+      return existing;
+    }
     const pageP = app.waitForEvent('window', { predicate: p => p.url().endsWith('companion.html'), timeout: 15000 });
     await mainRequire(app, '../services/companionService', 'm.showPopup(); return true;');
     const page = await pageP;
@@ -62,6 +71,7 @@ function createHelpers({ projectRoot, packaged = false }) {
       const page = await openPopup(app);
       try { return await fn(page); }
       catch (err) {
+        if (process.env.AI_LIVE_DIAG) console.log(`[live-diag] popup step failed attempt=${attempt} t=${Date.now()} ${String(err && err.message).split('\n')[0]}`);
         if (attempt >= 3 || !/closed|Target page/i.test(String(err && err.message))) throw err;
         await sleep(500);
       }
