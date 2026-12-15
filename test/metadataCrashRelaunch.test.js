@@ -13,7 +13,8 @@ const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
 
-const PROJECT_ROOT = '/Users/funun_pa/Projects/_Auto-Ingest-Software/electron-app-v24';
+// The checkout this test lives in (it used to name one fixed checkout, so other worktrees silently tested it).
+const PROJECT_ROOT = path.resolve(__dirname, '..');
 
 function log(...args) { console.log('[crash-e2e]', ...args); }
 let failures = 0;
