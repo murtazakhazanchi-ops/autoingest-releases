@@ -427,6 +427,39 @@ async function _writeMetadata(filePath, tags, isRaw, extraArgs = []) {
 // not decision logic — which shape to use is signaled by the presence of
 // `diskComponents` (standard/reapply) vs `component` (QMZ) on the context object.
 
+// Per-file evidence carries only the group the resolver would pick for that file — the FIRST group
+// listing it by normalised path (resolveExpectedMetadata never looks past it) — with only that file.
+// Carrying the whole groups array made every evidence O(batch) and the batch manifest O(batch²):
+// 128 MB at 1,000 files, past V8's string limit (manifest write fails) at ~2,000.
+// The lookup is indexed once per groups array and rebuilt whenever a group or its file list changes.
+const _groupIndex = new WeakMap();
+function _groupShape(groups) {
+  return groups.map(g => (g && Array.isArray(g.files) ? `${g.files.length}` : '-')).join(',');
+}
+function _firstGroupFor(groups, filePath) {
+  let idx = _groupIndex.get(groups);
+  const shape = _groupShape(groups);
+  if (!idx || idx.shape !== shape || idx.refs.some((r, i) => r !== groups[i] || (r && r.files !== idx.lists[i]))) {
+    const map = new Map();
+    for (const g of groups) {
+      if (!g || !Array.isArray(g.files)) continue;
+      for (const f of g.files) {
+        if (typeof f !== 'string') continue;
+        const k = path.normalize(f);
+        if (!map.has(k)) map.set(k, [g, f]);
+      }
+    }
+    idx = { shape, map, refs: [...groups], lists: groups.map(g => g && g.files) };
+    _groupIndex.set(groups, idx);
+  }
+  return typeof filePath === 'string' ? idx.map.get(path.normalize(filePath)) || null : null;
+}
+function _evidenceGroups(groups, filePath) {
+  if (!Array.isArray(groups)) return groups;
+  const hit = _firstGroupFor(groups, filePath);
+  return hit ? [{ ...hit[0], files: [hit[1]] }] : [];
+}
+
 function _buildEvidence(file, context) {
   const photographer           = file.photographer != null ? file.photographer : (context.photographer || '');
   const photographerUnresolved = !!file.photographerUnresolved;
@@ -434,7 +467,7 @@ function _buildEvidence(file, context) {
   const eventDescription        = context.eventDescription || null;
 
   if (Array.isArray(context.diskComponents)) {
-    const ev = { filePath: file.src, photographer, photographerUnresolved, hijriDate, eventDescription, groups: context.groups, diskComponents: context.diskComponents };
+    const ev = { filePath: file.src, photographer, photographerUnresolved, hijriDate, eventDescription, groups: _evidenceGroups(context.groups, file.src), diskComponents: context.diskComponents };
     // Event Dump policy: decided by where the file IS (or lands) — <event>/Dump/… — for every workflow alike.
     if (context.scope === 'dump' || _isInEventDump(context.eventJsonPath, file.dest)) {
       ev.scope = 'dump';
