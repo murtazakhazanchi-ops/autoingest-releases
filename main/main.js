@@ -287,6 +287,13 @@ const sourceMonitor = createSourceMonitor({
   getTargets: () => windowRegistry.getAppWindows(),
   log,
   intervalMs: POLL_INTERVAL_MS,
+  // macOS: a change under /Volumes asks for an early poll, so an inserted (or the next) card shows up
+  // in well under a second instead of 0–5 s later. Never reports drives itself; polling stays the source of truth.
+  watchMounts: process.platform === 'darwin' ? (onChange) => {
+    const w = fs.watch('/Volumes', { persistent: false }, () => onChange());
+    w.on('error', (err) => { log(`[sourceMonitor] mount watch stopped (${err && err.code ? err.code : 'error'}) — interval polling only`); try { w.close(); } catch { /* closed */ } });
+    return () => w.close();
+  } : null,
 });
 
 // ── App lifecycle ─────────────────────────────────────────────────────────────

@@ -58,14 +58,20 @@ function createAttachmentTracker() {
   return { update, reset };
 }
 
+// After a mount-table change, poll soon and once more a little later: macOS can list the mount point
+// before the disk arbitration details drivelist reads are ready. The interval poll remains the fallback.
+const MOUNT_CHANGE_POLL_DELAYS_MS = [250, 1500];
+
 /**
  * @param {object} deps
  * @param {() => Promise<{dcim: Array, removable: Array}>} deps.listDrives
  * @param {() => Array<import('electron').BrowserWindow>} deps.getTargets  windows to broadcast to
  * @param {(msg: string) => void} [deps.log]
  * @param {number} [deps.intervalMs]
+ * @param {(onChange: () => void) => (() => void)} [deps.watchMounts] optional: calls onChange when the mount
+ *   table may have changed; returns a stop function. Only ever triggers an early poll — never reports drives.
  */
-function createSourceMonitor({ listDrives, getTargets, log = () => {}, intervalMs = DEFAULT_POLL_INTERVAL_MS }) {
+function createSourceMonitor({ listDrives, getTargets, log = () => {}, intervalMs = DEFAULT_POLL_INTERVAL_MS, watchMounts = null }) {
   const _consumers = new Set();
   const _subscribers = new Set();
   const _tracker = createAttachmentTracker();
@@ -106,15 +112,41 @@ function createSourceMonitor({ listDrives, getTargets, log = () => {}, intervalM
     return _inFlight;
   }
 
+  let _unwatch = null;
+  let _early = [];
+  function _clearEarly() { for (const h of _early) clearTimeout(h); _early = []; }
+  function _onMountChange() {
+    if (!_handle || _early.length) return;     // stopped, or a burst already has its early polls scheduled
+    _early = MOUNT_CHANGE_POLL_DELAYS_MS.map((ms, i, all) => setTimeout(() => {
+      if (i === all.length - 1) _early = [];
+      if (_handle) pollNow();
+    }, ms));
+  }
+  function _watch() {
+    if (!watchMounts || _unwatch) return;
+    try {
+      const stop = watchMounts(() => _onMountChange());
+      _unwatch = typeof stop === 'function' ? stop : null;
+    } catch (err) {
+      log(`[sourceMonitor] mount watch unavailable (${err && err.code ? err.code : 'error'}) — interval polling only`);
+    }
+  }
+  function _unwatchAll() {
+    _clearEarly();
+    if (_unwatch) { try { _unwatch(); } catch { /* already closed */ } _unwatch = null; }
+  }
+
   function _start() {
     if (_handle) return;
     _handle = setInterval(() => { pollNow(); }, intervalMs);
+    _watch();
   }
 
   function _stop() {
     if (!_handle) return;
     clearInterval(_handle);
     _handle = null;
+    _unwatchAll();
     _tracker.reset();
     _latest = { cards: [], removable: [], polledAt: null };
   }
@@ -154,10 +186,11 @@ function createSourceMonitor({ listDrives, getTargets, log = () => {}, intervalM
       consumers: [..._consumers].sort(),
       subscriberCount: _subscribers.size,
       pollCount: _pollCount,
+      watchingMounts: !!_unwatch,
     };
   }
 
   return { acquire, release, subscribe, pollNow, getLatest, getDiagnostics };
 }
 
-module.exports = { createSourceMonitor, createAttachmentTracker, DEFAULT_POLL_INTERVAL_MS };
+module.exports = { createSourceMonitor, createAttachmentTracker, DEFAULT_POLL_INTERVAL_MS, MOUNT_CHANGE_POLL_DELAYS_MS };
