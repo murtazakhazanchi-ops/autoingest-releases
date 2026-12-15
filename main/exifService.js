@@ -173,7 +173,13 @@ const _batches = new Map();
 
 // ── Queue ─────────────────────────────────────────────────────────────────────
 
-const MAX_CONCURRENCY = 2;
+// Files processed at once — one per persistent ExifTool process (maxProcs above). A file's write is a
+// chain of short ExifTool tasks (read attribution, read Dump values, write, read back), and on macOS
+// every task is held ≥100 ms by batch-cluster's streamFlushMillis — so the queue is latency-bound,
+// not CPU- or disk-bound (measured: 0.12 ExifTool cores busy at 2). Each file's own chain stays
+// strictly sequential; only independent files overlap. 2 → 4 halved Event Dump metadata time
+// (1,000 JPEGs 218 s → 114 s) with Source Cleanup review during metadata unchanged.
+const MAX_CONCURRENCY = 4;
 let _running = 0;
 const _queue = [];
 
