@@ -314,19 +314,24 @@ let _mxMainWin = null;
 // One message at a time (a full disk fails every batch); no file paths in it.
 let _recoveryAlertOpen = false;
 function _registerRecoveryFailureAlert() {
-  exifService.setRecoveryFailureHandler(({ code }) => {
-    log(`[main] metadata recovery record could not be saved (${code || 'error'})`);
+  exifService.setRecoveryFailureHandler(({ code, interrupted, count }) => {
+    if (interrupted) log(`[main] ${count} metadata batch(es) were interrupted without a recovery record`);
+    else log(`[main] metadata recovery record could not be saved (${code || 'error'})`);
     if (_recoveryAlertOpen) return;
     _recoveryAlertOpen = true;
-    dialog.showMessageBox({
-      type: 'warning',
+    const box = interrupted ? {
+      message: 'Metadata may be incomplete for an earlier import',
+      detail: `AutoIngest quit before it finished writing metadata for ${count === 1 ? 'one import' : `${count} imports`} whose recovery record could not be saved, so that metadata will not resume by itself. `
+        + 'Run Metadata Audit for the event shown in the menu-bar companion, then dismiss the notice there.',
+    } : {
       message: 'Metadata recovery record could not be saved',
       detail: `AutoIngest could not save the record it uses to resume metadata after a crash (${code || 'error'}). `
         + 'Metadata is still being written. Keep AutoIngest open until metadata finishes. '
         + 'Check free space on this Mac\'s startup disk. If AutoIngest quits before metadata finishes, '
         + 'run Metadata Audit for this event afterwards.',
-      buttons: ['OK'],
-    }).catch(() => {}).finally(() => { _recoveryAlertOpen = false; });
+    };
+    dialog.showMessageBox({ type: 'warning', ...box, buttons: ['OK'] })
+      .catch(() => {}).finally(() => { _recoveryAlertOpen = false; });
   });
 }
 
@@ -348,6 +353,8 @@ app.whenReady().then(() => {
   // Resume metadata batches an unclean exit left mid-write. Runs once, after a
   // short delay so it never competes with startup I/O for the splash screen.
   setTimeout(() => {
+    // Batches that were writing without a recovery record when AutoIngest last quit: reported, never silent.
+    exifService.loadInterruptedUnprotected().catch(err => log(`[main] unprotected-batch markers unreadable (${err.code || 'error'})`));
     metadataQueueRecovery.resumeInterruptedBatches()
       // EQI-3.1: Sort Dump metadata left unfinished resumes only after the interrupted batches have been
       // replayed, so a file an interrupted batch still owns is never given a second metadata task.
@@ -449,7 +456,7 @@ function _startCompanion() {
   if (process.env.AUTOINGEST_DISABLE_COMPANION === '1' || !settings.getCompanionEnabled()) return;
   try {
     companionService.init({
-      monitor: sourceMonitor, openApp: _openAutoIngest, openMetadata: _openMetadataManagement, metadataSummary: () => exifService.queueSummary(), log,
+      monitor: sourceMonitor, openApp: _openAutoIngest, openMetadata: _openMetadataManagement, metadataSummary: () => exifService.queueSummary(), dismissRecoveryNotice: (id) => exifService.dismissInterruptedUnprotected(id), log,
       // EQI-1 Event Dump: file-level "already imported" (the same global index the workspace uses)
       // and the photographer list the operator chooses from.
       isImported: (name, size) => typeof name === 'string' && Number.isFinite(size)

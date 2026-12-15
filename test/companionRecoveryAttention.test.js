@@ -35,4 +35,12 @@ t('opening Metadata Management acknowledges unprotected batches too', () => {
   _test.acknowledge({ ...base, failedBatches: ['f1'], unprotectedBatches: ['u1'] }, acked);
   assert.deepEqual([...acked].sort(), ['f1', 'u1']);
 });
+t('a batch interrupted without its recovery record (previous session) is attention and is NOT acknowledged by opening Metadata Management', () => {
+  const q = { ...base, interruptedUnprotected: [{ batchId: 'c1', eventId: 'E', total: 3 }] };
+  const acked = new Set();
+  _test.acknowledge(q, acked);
+  const v = _test.metadataView(q, acked);
+  assert.equal(v.attention, 1);
+  assert.deepEqual(v.interrupted, [{ batchId: 'c1', eventId: 'E', total: 3 }]);
+});
 console.log(`companionRecoveryAttention: ${pass} passed`);

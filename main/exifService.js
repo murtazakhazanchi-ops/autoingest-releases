@@ -604,6 +604,41 @@ const MANIFEST_RETRY_DELAY_MS = 500;
 let _recoveryFailureHandler = null;
 function setRecoveryFailureHandler(fn) { _recoveryFailureHandler = typeof fn === 'function' ? fn : null; }
 
+/** The batch finished: its unprotected marker is no longer needed (cleared after it was written). */
+function _clearUnprotectedMarker(batchId, batch) {
+  batch.unprotectedCleared = Promise.resolve(batch.unprotectedMarker)
+    .then(() => queueStore.clearUnprotected(batchId))
+    .catch((err) => log(`[exifService] unprotected-batch marker not removed (${err.code || 'error'})`));
+}
+/** Test hook: resolves once a finished batch's marker has been removed. */
+function _unprotectedMarkerSettled(batchId) {
+  const b = _batches.get(batchId);
+  return Promise.resolve(b && (b.unprotectedCleared || b.unprotectedMarker));
+}
+
+// Batches of an EARLIER session that were writing without a recovery record when AutoIngest quit or
+// crashed: their metadata may be incomplete and will not resume. Reported until the operator dismisses them.
+const _interruptedUnprotected = new Map();
+async function loadInterruptedUnprotected() {
+  let found = 0;
+  for (const m of await queueStore.listUnprotected()) {
+    if (_batches.has(m.batchId) || _interruptedUnprotected.has(m.batchId)) continue;
+    _interruptedUnprotected.set(m.batchId, { batchId: m.batchId, eventId: m.eventId || null, total: m.total || 0 });
+    found++;
+  }
+  if (found > 0) {
+    log(`[exifService] ${found} metadata batch(es) were interrupted without a recovery record`);
+    _raiseRecoveryFailure({ interrupted: true, count: _interruptedUnprotected.size });
+  }
+  return found;
+}
+async function dismissInterruptedUnprotected(batchId) {
+  if (!_interruptedUnprotected.has(batchId)) return false;
+  await queueStore.clearUnprotected(batchId);
+  _interruptedUnprotected.delete(batchId);
+  return true;
+}
+
 function _raiseRecoveryFailure(info) {
   if (!_recoveryFailureHandler) return;
   try { _recoveryFailureHandler(info); } catch (err) { log(`[exifService] recovery-failure handler threw: ${err.message}`); }
@@ -984,6 +1019,10 @@ function applyBatch(batchId, copiedFiles, context, emitFn) {
     const manifest = await manifestWritten;
     if (!manifest.ok) {
       batch.recoveryUnprotected = true;
+      // Durable: if AutoIngest quits before this batch finishes, the next launch still reports it.
+      batch.unprotectedMarker = queueStore.markUnprotected(batchId, {
+        total: batch.total, eventId: context.eventJsonPath ? path.basename(path.dirname(context.eventJsonPath)) : null,
+      }).then(() => true, (err) => { log(`[exifService] unprotected-batch marker not saved (${err.code || 'error'})`); return false; });
       _raiseRecoveryFailure({ batchId, code: manifest.code, total: batch.total });
       if (emitFn) emitFn({ batchId, event: 'recovery_unprotected', code: manifest.code, total: batch.total });
     }
@@ -1053,6 +1092,7 @@ function applyBatch(batchId, copiedFiles, context, emitFn) {
             });
           }
           log(`[exifService] Batch ${batchId} complete — ${batch.done} ok, ${batch.skipped} skipped, ${batch.failed} failed`);
+          if (batch.recoveryUnprotected) _clearUnprotectedMarker(batchId, batch);
 
           if (batch.failed > 0) {
             const failedFiles = batch.files.filter(f => f.status === 'error');
@@ -1189,7 +1229,8 @@ function isDestinationPending(dest) {
  * Aggregate state of the ONE metadata queue (every batch this session: main window, menu bar, Sort Dump),
  * for the companion's compact status bar. Counts only — never paths or names.
  * unprotectedBatches: batches whose crash-recovery record could not be saved (kept after they finish);
- * unprotectedActive: how many of those are still being written.
+ * unprotectedActive: how many of those are still being written;
+ * interruptedUnprotected: such batches of an earlier session that never finished (until dismissed).
  * @returns {{ active: number, queued: number, done: number, total: number, failedBatches: string[],
  *   unprotectedBatches: string[], unprotectedActive: number, batches: number }}
  */
@@ -1210,7 +1251,8 @@ function queueSummary() {
     if (b.failed > 0) failedBatches.push(id);
     if (b.recoveryUnprotected) unprotectedBatches.push(id);
   }
-  return { active, queued, done, total, failedBatches, unprotectedBatches, unprotectedActive, batches: _batches.size };
+  return { active, queued, done, total, failedBatches, unprotectedBatches, unprotectedActive,
+    interruptedUnprotected: [..._interruptedUnprotected.values()].map(v => ({ ...v })), batches: _batches.size };
 }
 
 /**
@@ -1358,7 +1400,7 @@ function classifyForVerification(destPath) {
 }
 
 module.exports = {
-  setRecoveryFailureHandler,
+  setRecoveryFailureHandler, loadInterruptedUnprotected, dismissInterruptedUnprotected, _unprotectedMarkerSettled,
   applyBatch, retryFailed, getBatchStatus, hasActiveBatch, isDestinationPending, queueSummary, shutdown, readFileTags, readGroupedTags, readGroupedTagsBatch, READ_BATCH_MAX, resumeFrozenFile,
   classifyForVerification, compareReadback: _compareReadback, buildEvidence: _buildEvidence,
   RAW_EXTENSIONS, VIDEO_EXTENSIONS,

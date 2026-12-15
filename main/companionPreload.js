@@ -53,6 +53,8 @@ contextBridge.exposeInMainWorld('companion', {
   importCancel:    (sourceId) => ipcRenderer.invoke('companion:importCancel', { sourceId }),
   // The bottom metadata status bar → the existing Metadata Management (opens AutoIngest).
   openMetadataManagement: () => ipcRenderer.invoke('companion:openMetadataManagement'),
+  // An earlier session's metadata batch interrupted without its recovery record: dismissed after checking it.
+  dismissRecoveryNotice: (batchId) => ipcRenderer.invoke('companion:dismissRecoveryNotice', { batchId }),
   /** @param {(snapshot: object) => void} cb @returns {() => void} unsubscribe */
   onSnapshot: (cb) => {
     const listener = (_e, snapshot) => cb(snapshot);

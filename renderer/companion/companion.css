@@ -667,6 +667,11 @@ select:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px
 .bg-list li { padding: 3px var(--space-3); border-left: 2px solid var(--border); margin: 2px 0; line-height: 1.4; }
 .bg-list li[data-state="pending"] { border-left-color: var(--accent); }
 .bg-list li[data-state="completed"], .bg-list li[data-state="ejected"] { border-left-color: var(--success); }
+.bg-list li[data-state="attention"] { border-left-color: var(--warning); color: var(--text); }
+.bg-dismiss { margin-left: var(--space-1); padding: 1px 8px; font: inherit; font-size: 11px; color: inherit; background: transparent; border: 1px solid color-mix(in srgb, var(--warning) 55%, var(--border)); border-radius: 6px; cursor: pointer; }
+.bg-dismiss:hover { background: var(--surface-hover); }
+.bg-dismiss:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.bg-dismiss:disabled { opacity: 0.5; cursor: default; }
 .bg-list li[data-state="completed-with-errors"], .bg-list li[data-state="partial"], .bg-list li[data-state="failed"] { border-left-color: var(--warning); }
 .ip-released { margin: 4px 0 0; font-size: 11.5px; color: var(--success); line-height: 1.4; }
 

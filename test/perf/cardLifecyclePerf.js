@@ -309,7 +309,8 @@ const SCENARIOS = {
             await sleep(1500);
             result.gate = { ...(result.gate || {}), barAfterMetadata: await withPopup(app, (page) => page.textContent('#bg-text')),
               summary: await mainRequire(app, './exifService', 'const q = m.queueSummary(); return { unprotected: q.unprotectedBatches.length, unprotectedActive: q.unprotectedActive, failed: q.failedBatches.length };'),
-              dialogs: await mainRequire(app, 'electron', 'return global.__aiDialogs;') };
+              dialogs: await mainRequire(app, 'electron', 'return global.__aiDialogs;'),
+              markersLeft: await mainRequire(app, './metadataQueueStore', 'return m.listUnprotected().then(l => l.length);') };
           }
         } else {
           for (const c of cards) { await waitFor(async () => { const o = await opOf(c.spec.label); return o && o.state !== 'pending'; }, 1800000, 200); await mark(`${c.spec.label} metadata finished after cleanup`, 'idle'); }

@@ -76,6 +76,7 @@ const IPC_HANDLE_CHANNELS = [
   'companion:divideReview', 'companion:divideImport', 'companion:importDecision',
   'companion:ejectCard', 'companion:cleanupReview', 'companion:cleanupRun', 'companion:cleanupClose', 'companion:cleanupCheckAgain', 'companion:cancelQueued',
   'companion:importPause', 'companion:importResume', 'companion:importCancel', 'companion:openMetadataManagement',
+  'companion:dismissRecoveryNotice',
 ];
 
 const ASSETS_DIR = path.join(__dirname, '..', 'assets');
@@ -91,6 +92,7 @@ let _openApp = null;
 let _openMetadata = null;
 /** exifService.queueSummary (the one metadata queue) and the failed batches the operator has looked at. */
 let _metadataSummary = null;
+let _dismissRecovery = null;     // exifService.dismissInterruptedUnprotected
 const _metaAcked = new Set();
 let _metaPoll = null;
 const META_POLL_MS = 1500;
@@ -103,11 +105,14 @@ const META_POLL_MS = 1500;
 function _attentionIds(q) {
   return new Set([...(q.failedBatches || []), ...(q.unprotectedBatches || [])]);
 }
+// Batches of an earlier session interrupted without a recovery record are never acknowledged by opening
+// Metadata Management: they stay until the operator dismisses each one after checking it (Metadata Audit).
 function _viewOf(q, acked) {
   if (!q) return null;
-  const attention = [..._attentionIds(q)].filter(id => !acked.has(id)).length;
+  const interrupted = Array.isArray(q.interruptedUnprotected) ? q.interruptedUnprotected.map(v => ({ ...v })) : [];
+  const attention = [..._attentionIds(q)].filter(id => !acked.has(id)).length + interrupted.length;
   return { active: q.active || 0, queued: q.queued || 0, done: q.done || 0, total: q.total || 0, attention,
-    unprotected: q.unprotectedActive || 0, ran: (q.batches || 0) > 0 };
+    unprotected: q.unprotectedActive || 0, interrupted, ran: (q.batches || 0) > 0 || interrupted.length > 0 };
 }
 function _acknowledge(q, acked) {
   if (q) for (const id of _attentionIds(q)) acked.add(id);
@@ -461,6 +466,16 @@ function _registerIpc() {
     if (_openMetadata) { try { _openMetadata(); } catch { /* the app opens; the operator navigates */ } }
     else if (_openApp) _openApp();
     return { ok: true };
+  });
+  // An earlier session's batch interrupted without a recovery record: dismissed only by this explicit action.
+  ipcMain.handle('companion:dismissRecoveryNotice', async (event, payload) => {
+    if (!_isFromPopup(event) || !_dismissRecovery) return { ok: false, reason: 'invalid' };
+    const batchId = payload && typeof payload.batchId === 'string' ? payload.batchId : null;
+    if (!batchId) return { ok: false, reason: 'invalid' };
+    let ok = false;
+    try { ok = await _dismissRecovery(batchId); } catch (err) { _log(`[companion] recovery notice not dismissed (${err.code || 'error'})`); }
+    _pushSnapshot();
+    return { ok };
   });
   ipcMain.handle('companion:cancelQueued', (event, payload) => {
     if (!_isFromPopup(event) || !_imports) return { ok: false, reason: 'invalid' };
@@ -1005,7 +1020,7 @@ function _contextMenu() {
  *        ensureLocalMirror, updateEventJson, checkLocks, clearSelfStaleLock, appendSyncJob, activeUser,
  *        resolveEvent, persistLastEvent, lastEvent
  */
-function init({ monitor, openApp, openMetadata = null, metadataSummary = null, log, isImported = () => false, listPhotographers = () => [], scanEvents = null, registryForSuggestions = null, onRegistryChange = null, archiveStatus = null, journalDir = null, importDeps = null, sourceIo = null, ejector = null, cleanup = null }) {
+function init({ monitor, openApp, openMetadata = null, metadataSummary = null, dismissRecoveryNotice = null, log, isImported = () => false, listPhotographers = () => [], scanEvents = null, registryForSuggestions = null, onRegistryChange = null, archiveStatus = null, journalDir = null, importDeps = null, sourceIo = null, ejector = null, cleanup = null }) {
   if (_tray) return;
   _monitor = monitor;
   _sourceIo = sourceIo;
@@ -1019,6 +1034,7 @@ function init({ monitor, openApp, openMetadata = null, metadataSummary = null, l
   _openApp = openApp;
   _openMetadata = openMetadata;
   _metadataSummary = metadataSummary;
+  _dismissRecovery = typeof dismissRecoveryNotice === 'function' ? dismissRecoveryNotice : null;
   // The bar follows the queue while metadata is written, even when no menu-bar import reports progress.
   if (_metadataSummary && !_metaPoll) {
     let last = '';
@@ -1204,7 +1220,7 @@ function shutdown() {
   _ejectNotices = [];
   _sourceIo = null; _ejector = null; _cleanup = null;
   if (_metaPoll) { clearInterval(_metaPoll); _metaPoll = null; }
-  _metadataSummary = null; _metaAcked.clear();
+  _metadataSummary = null; _dismissRecovery = null; _metaAcked.clear();
   _reviewStarting = false;
   if (_monitor) { _monitor.release(MONITOR_CONSUMER); _monitor = null; }
   _unregisterIpc();

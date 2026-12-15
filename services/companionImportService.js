@@ -683,6 +683,8 @@ function createCompanionImportService(deps0) {
       out.push({
         id: op.id, sourceLabel: op.sourceLabel, state: op.state, stage: op.stage, finishedAt: op.finishedAt,
         metadata: { done, total, failed, writing },
+        // Metadata completion and crash-recovery protection are separate facts: shown separately.
+        recoveryUnprotected: op.events.some(e => e.metadata && e.metadata.recovery === 'unprotected'),
         events: op.events.map(e => ({ eventId: e.eventId, photographer: e.photographer, status: e.status, metadata: e.metadata ? e.metadata.state : null })),
       });
     }

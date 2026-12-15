@@ -266,7 +266,45 @@ async function pruneCompactedBatches(retentionMs = COMPACTED_RETENTION_MS) {
   return { scanned, deleted, failed };
 }
 
+// A batch whose manifest could not be saved has no crash recovery. A small marker per such batch is kept
+// until the batch finishes, so a quit or crash mid-batch is still reported at the next launch.
+const BATCH_ID_SHAPE = /^[A-Za-z0-9._-]{1,128}$/;
+function unprotectedDir() {
+  return path.join(queueDir(), 'unprotected');
+}
+function _markerPath(batchId) {
+  if (!BATCH_ID_SHAPE.test(String(batchId)) || batchId === '.' || batchId === '..') throw Object.assign(new Error('invalid batch id'), { code: 'EINVAL' });
+  return path.join(unprotectedDir(), `${batchId}.json`);
+}
+/** @param {string} batchId @param {{ total?: number, eventId?: string|null, at?: string }} info */
+async function markUnprotected(batchId, info = {}) {
+  const dest = _markerPath(batchId);
+  await _ensureDir(unprotectedDir());
+  const tmp = dest + '.tmp';
+  await fsp.writeFile(tmp, JSON.stringify({ batchId, total: info.total || 0, eventId: info.eventId || null, at: info.at || new Date().toISOString() }), 'utf8');
+  await fsp.rename(tmp, dest);
+}
+async function clearUnprotected(batchId) {
+  await fsp.rm(_markerPath(batchId), { force: true });
+}
+/** @returns {Promise<Array<{ batchId: string, total: number, eventId: string|null, at: string }>>} */
+async function listUnprotected() {
+  let names;
+  try { names = await fsp.readdir(unprotectedDir()); } catch { return []; }
+  const out = [];
+  for (const n of names.filter(x => x.endsWith('.json')).sort()) {
+    try {
+      const m = JSON.parse(await fsp.readFile(path.join(unprotectedDir(), n), 'utf8'));
+      if (m && BATCH_ID_SHAPE.test(String(m.batchId)) && `${m.batchId}.json` === n) out.push(m);
+    } catch { /* unreadable marker: reported as an unknown batch below */ out.push({ batchId: n.slice(0, -5), total: 0, eventId: null, at: null }); }
+  }
+  return out;
+}
+
 module.exports = {
+  markUnprotected,
+  clearUnprotected,
+  listUnprotected,
   queueDir,
   readRootIdentity,
   writeManifestOnce,

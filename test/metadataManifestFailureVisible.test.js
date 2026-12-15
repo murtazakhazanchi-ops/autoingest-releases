@@ -70,6 +70,34 @@ function run(batchId, list) {
     const q = exifService.queueSummary();
     assert.ok(q.unprotectedBatches.includes(id), 'finished unprotected batch still reported');
     assert.equal(q.unprotectedActive, 0, 'no longer writing');
+    // Durable marker: written when the record fails, removed once the batch has finished.
+    await exifService._unprotectedMarkerSettled(id);
+    assert.deepEqual((await queueStore.listUnprotected()).map(m => m.batchId), [], 'marker removed after the batch finished');
+  });
+
+  await t('an unprotected batch interrupted by a quit/crash is reported at the next launch until explicitly dismissed', async () => {
+    alerts.length = 0;
+    queueStore.writeManifestOnce = orig;
+    // what a crash leaves behind: the marker of a batch that never finished
+    await queueStore.markUnprotected('crashed-1', { total: 40, eventId: '1448-02-10 Waaz', at: '2026-12-15T10:00:00Z' });
+    const found = await exifService.loadInterruptedUnprotected();
+    assert.equal(found, 1);
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].interrupted, true);
+    assert.equal(alerts[0].count, 1);
+    let q = exifService.queueSummary();
+    assert.deepEqual(q.interruptedUnprotected, [{ batchId: 'crashed-1', eventId: '1448-02-10 Waaz', total: 40 }]);
+    // a later successful batch does not clear it
+    await run(`after-${Date.now()}`, await files(path.join(root, 'd'), 1));
+    assert.equal(exifService.queueSummary().interruptedUnprotected.length, 1, 'still reported after another batch succeeded');
+    // loading twice never duplicates
+    await exifService.loadInterruptedUnprotected();
+    assert.equal(exifService.queueSummary().interruptedUnprotected.length, 1);
+    assert.equal(await exifService.dismissInterruptedUnprotected('crashed-1'), true);
+    q = exifService.queueSummary();
+    assert.equal(q.interruptedUnprotected.length, 0);
+    assert.deepEqual(await queueStore.listUnprotected(), [], 'dismissal removes the marker');
+    assert.equal(await exifService.dismissInterruptedUnprotected('../../etc'), false, 'unknown ids are refused');
   });
 
   await t('one transient failure is retried silently and the manifest lands', async () => {
