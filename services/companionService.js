@@ -99,13 +99,24 @@ const META_POLL_MS = 1500;
  * Compact metadata status for the bottom bar. A failed batch keeps the bar at "Requires Attention" until the
  * operator opens Metadata Management — a later successful batch never replaces it.
  */
+/** Batches the status bar keeps as "Requires Attention": failed ones and those whose recovery record was not saved. */
+function _attentionIds(q) {
+  return new Set([...(q.failedBatches || []), ...(q.unprotectedBatches || [])]);
+}
+function _viewOf(q, acked) {
+  if (!q) return null;
+  const attention = [..._attentionIds(q)].filter(id => !acked.has(id)).length;
+  return { active: q.active || 0, queued: q.queued || 0, done: q.done || 0, total: q.total || 0, attention,
+    unprotected: q.unprotectedActive || 0, ran: (q.batches || 0) > 0 };
+}
+function _acknowledge(q, acked) {
+  if (q) for (const id of _attentionIds(q)) acked.add(id);
+}
 function _metadataView() {
   if (!_metadataSummary) return null;
   let q;
   try { q = _metadataSummary(); } catch { return null; }
-  if (!q) return null;
-  const attention = (q.failedBatches || []).filter(id => !_metaAcked.has(id)).length;
-  return { active: q.active || 0, queued: q.queued || 0, done: q.done || 0, total: q.total || 0, attention, ran: (q.batches || 0) > 0 };
+  return _viewOf(q, _metaAcked);
 }
 /** EQI-1.2: the photographer list and the already-open identity registry (never opened here). */
 let _listPhotographers = () => [];
@@ -446,7 +457,7 @@ function _registerIpc() {
   ipcMain.handle('companion:openMetadataManagement', (event) => {
     if (!_isFromPopup(event)) return { ok: false, reason: 'invalid' };
     hidePopup();
-    try { for (const id of ((_metadataSummary && _metadataSummary().failedBatches) || [])) _metaAcked.add(id); } catch { /* none */ }
+    try { _acknowledge(_metadataSummary && _metadataSummary(), _metaAcked); } catch { /* none */ }
     if (_openMetadata) { try { _openMetadata(); } catch { /* the app opens; the operator navigates */ } }
     else if (_openApp) _openApp();
     return { ok: true };
@@ -1229,4 +1240,5 @@ function isImportRunning() { return !!(_imports && _imports.isRunning()); }
  *  their transaction hooks; this stays as a stable observation point and does nothing itself. */
 function notifyImportProgress(progress) { void progress; }
 
-module.exports = { init, shutdown, showPopup, hidePopup, togglePopup, getDiagnostics, findAssessedRecords, isImportRunning, notifyImportProgress };
+module.exports = { init, shutdown, showPopup, hidePopup, togglePopup, getDiagnostics, findAssessedRecords, isImportRunning, notifyImportProgress,
+  _test: { metadataView: _viewOf, acknowledge: _acknowledge } };

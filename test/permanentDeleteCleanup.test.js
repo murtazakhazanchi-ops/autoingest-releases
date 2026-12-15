@@ -355,5 +355,29 @@ const journals = async (env) => {
     assert.match(r.blockers[0], /inside the archive/);
   });
 
+  await t('RC.16 safety gate: without durable import evidence (never recorded, or lost) nothing is eligible and Delete Permanently deletes nothing', async () => {
+    // never recorded: the copies exist in the archive, but the import's evidence write failed
+    const env = await setup();
+    const srcs = await cardOf(env, 2);
+    for (const src of srcs) { const d = destOf(env, src); await fsp.mkdir(path.dirname(d), { recursive: true }); await fsp.copyFile(src, d); }
+    const svc = service(env);
+    const rv = await svc.review(env.card, { separateMethods: true });
+    assert.equal((rv.counts || {}).eligibleFiles || 0, 0, 'nothing eligible without evidence');
+    const r = rv.reviewId ? await svc.run(rv.reviewId, { method: 'delete', confirmDelete: true }) : { ok: false };
+    assert.ok(!r.summary || !r.summary.deleted, 'nothing deleted');
+    assert.ok(srcs.every(p => fs.existsSync(p)), 'every source file stays');
+    // lost: evidence was recorded, then removed before cleanup
+    const env2 = await setup();
+    const srcs2 = await cardOf(env2, 2);
+    await importFiles(env2, srcs2);
+    await fsp.rm(evidence.evidenceDir(env2.userData), { recursive: true, force: true });
+    const svc2 = service(env2);
+    const rv2 = await svc2.review(env2.card, { separateMethods: true });
+    assert.equal((rv2.counts || {}).eligibleFiles || 0, 0, 'nothing eligible once the evidence is gone');
+    const r2 = rv2.reviewId ? await svc2.run(rv2.reviewId, { method: 'delete', confirmDelete: true }) : { ok: false };
+    assert.ok(!r2.summary || !r2.summary.deleted, 'nothing deleted');
+    assert.ok(srcs2.every(p => fs.existsSync(p)), 'every source file stays');
+  });
+
   console.log(`permanentDeleteCleanup: ${passed} passed`);
 })();

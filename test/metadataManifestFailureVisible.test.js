@@ -66,6 +66,10 @@ function run(batchId, list) {
     const done = events.find(e => e.event === 'batch_complete');
     assert.equal(done.recoveryUnprotected, true);
     assert.equal(done.done, 3, 'metadata writing proceeds');
+    // Persistent: the queue summary (the companion's metadata status bar) keeps naming this batch after it finishes.
+    const q = exifService.queueSummary();
+    assert.ok(q.unprotectedBatches.includes(id), 'finished unprotected batch still reported');
+    assert.equal(q.unprotectedActive, 0, 'no longer writing');
   });
 
   await t('one transient failure is retried silently and the manifest lands', async () => {
@@ -87,6 +91,7 @@ function run(batchId, list) {
     const events = await run(`ok-${Date.now()}`, await files(path.join(root, 'c'), 2));
     assert.equal(alerts.length, 0);
     assert.ok(!events.some(e => e.event === 'recovery_unprotected'));
+    assert.equal(exifService.queueSummary().unprotectedBatches.filter(b => !b.startsWith('fail-')).length, 0, 'healthy and retried batches are never reported');
   });
 
   queueStore.writeManifestOnce = orig;

@@ -607,8 +607,9 @@
     // (a later successful batch never clears it). Each job's own outcome stays listed in the details.
     const attention = m ? m.attention > 0 : failedOps.length > 0;
     if (m && m.active > 0) {
-      const extra = [m.queued ? `${plural(m.queued, 'batch', 'batches')} queued` : '', attention ? 'Requires Attention' : ''].filter(Boolean);
-      return { text: `Metadata: Writing — ${m.done.toLocaleString()}/${m.total.toLocaleString()}${extra.length ? ` · ${extra.join(' · ')}` : ''}`, state: attention ? 'attention' : 'writing' };
+      // A batch writing without its crash-recovery record: say so until it finishes (it then stays Requires Attention).
+      const extra = [m.queued ? `${plural(m.queued, 'batch', 'batches')} queued` : '', m.unprotected ? 'recovery record not saved — keep AutoIngest open' : '', attention ? 'Requires Attention' : ''].filter(Boolean);
+      return { text: `Metadata: Writing — ${m.done.toLocaleString()}/${m.total.toLocaleString()}${extra.length ? ` · ${extra.join(' · ')}` : ''}`, state: attention || m.unprotected ? 'attention' : 'writing' };
     }
     if (m && m.queued > 0) return { text: `Metadata: ${plural(m.queued, 'batch', 'batches')} queued${attention ? ' · Requires Attention' : ''}`, state: attention ? 'attention' : 'queued' };
     if (pendingOps.length) return { text: 'Metadata: Finishing…', state: 'writing' };

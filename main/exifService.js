@@ -1188,11 +1188,15 @@ function isDestinationPending(dest) {
 /**
  * Aggregate state of the ONE metadata queue (every batch this session: main window, menu bar, Sort Dump),
  * for the companion's compact status bar. Counts only — never paths or names.
- * @returns {{ active: number, queued: number, done: number, total: number, failedBatches: string[], batches: number }}
+ * unprotectedBatches: batches whose crash-recovery record could not be saved (kept after they finish);
+ * unprotectedActive: how many of those are still being written.
+ * @returns {{ active: number, queued: number, done: number, total: number, failedBatches: string[],
+ *   unprotectedBatches: string[], unprotectedActive: number, batches: number }}
  */
 function queueSummary() {
-  let active = 0, queued = 0, done = 0, total = 0;
+  let active = 0, queued = 0, done = 0, total = 0, unprotectedActive = 0;
   const failedBatches = [];
+  const unprotectedBatches = [];
   for (const [id, b] of _batches) {
     if (!b) continue;
     const handled = b.done + b.skipped + b.failed;
@@ -1201,10 +1205,12 @@ function queueSummary() {
       if (started) active++; else queued++;
       done += handled;
       total += b.total;
+      if (b.recoveryUnprotected) unprotectedActive++;
     }
     if (b.failed > 0) failedBatches.push(id);
+    if (b.recoveryUnprotected) unprotectedBatches.push(id);
   }
-  return { active, queued, done, total, failedBatches, batches: _batches.size };
+  return { active, queued, done, total, failedBatches, unprotectedBatches, unprotectedActive, batches: _batches.size };
 }
 
 /**
