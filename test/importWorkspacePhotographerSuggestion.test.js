@@ -146,6 +146,32 @@ t('companionService: no card assessment running / no source → state "none" (fi
   assert.equal(cs.photographerSuggestionForSource(42).state, 'none');
 });
 
+// ── parallel cards: each Import Workspace source gets ITS card's suggestion (the real routing function, run with a
+// stubbed card monitor and assessor — two attached cards, one named as a prefix of the other) ──
+t('companionService: parallel cards keep separate identities — each source resolves to its own card and assessment', () => {
+  const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'services', 'companionService.js'), 'utf8');
+  const i = src.indexOf('function photographerSuggestionForSource(');
+  const body = src.slice(i, src.indexOf('\n}\n', i) + 2);
+  const cards = [{ sourceId: 'A', mountpoint: '/Volumes/CARD' }, { sourceId: 'B', mountpoint: '/Volumes/CARD 2' }, { sourceId: 'C', mountpoint: '/Volumes/CARD3' }];
+  const jobs = {
+    A: { state: 'complete', cameras: { groups: [{}], unknown: 0, conflicts: 0 }, who: 'Testalpha Bhai' },
+    B: { state: 'complete', cameras: { groups: [{}], unknown: 0, conflicts: 0 }, who: 'Testbeta Bhai' },
+    C: { state: 'running', done: 3, total: 9 },
+  };
+  const view = (s, cams) => ({ state: 'ready', status: s.status, preselect: cams && cams.groups.length === 1 ? s.who : null });
+  const fn = new Function('_assessor', '_monitor', '_photographerSuggestion', 'require',
+    `${body}; return photographerSuggestionForSource;`)(
+    { get: (id) => jobs[id] }, { getLatest: () => ({ cards }) },
+    (job) => ({ status: 'confirmed', who: job.who }),
+    (m) => (m === './companionPhotographerSuggestion' ? { importWorkspaceView: view } : require(m)));
+  assert.equal(fn('/Volumes/CARD').preselect, 'Testalpha Bhai');
+  assert.equal(fn('/Volumes/CARD/DCIM/100CANON').preselect, 'Testalpha Bhai', 'a folder inside the card resolves to that card');
+  assert.equal(fn('/Volumes/CARD 2/DCIM').preselect, 'Testbeta Bhai', '"CARD 2" is never mistaken for "CARD" (name prefix)');
+  assert.equal(fn('/Volumes/CARD3').state, 'assessing', 'a card still being assessed reports progress, no name');
+  assert.deepEqual(fn('/Volumes/CARD3').progress, { done: 3, total: 9 });
+  assert.equal(fn('/Volumes/CARDX').state, 'none', 'an unattached path is not a card');
+});
+
 // ── renderer wiring (static): never overrides an operator choice, no auto-create ──
 t('renderer: suggestion fills only an untouched, empty field and never calls Add New', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8');
