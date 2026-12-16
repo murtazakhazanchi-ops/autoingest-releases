@@ -56,13 +56,65 @@ async function fingerprint(p) {
   } finally { await fh.close(); }
 }
 
+/** Files above this size are not hashed during the import (large videos): cleanup verifies them as before. */
+const IMPORT_HASH_MAX_BYTES = 512 * 1024 * 1024;
+
+/**
+ * RC.16 correction — the source file's full SHA-256, taken during the import straight after its copy (the bytes
+ * were just read, so this normally reads from memory, not from the card again), together with the same-pass
+ * first/last-64 KB fingerprint and the file's identity before and after the read. A file that changed while it was
+ * read gives null (no import hash; cleanup then verifies it in full). Never throws.
+ * @returns {Promise<{ sha256: string, fp: string, size: number, mtimeMs: number }|null>}
+ */
+async function hashForEvidence(p) {
+  let fh;
+  try {
+    fh = await fsp.open(p, 'r');
+    const before = await fh.stat();
+    if (!before.isFile() || before.size > IMPORT_HASH_MAX_BYTES) return null;
+    const size = before.size;
+    const crypto = require('crypto');
+    const full = crypto.createHash('sha256');
+    const fpHash = crypto.createHash('sha256').update(String(size));
+    const CHUNK = 1024 * 1024;
+    const buf = Buffer.allocUnsafe(CHUNK);
+    const head = Buffer.alloc(Math.min(FP_SPAN, size));
+    const tailLen = size > FP_SPAN ? Math.min(FP_SPAN, size - FP_SPAN) : 0;
+    const tail = Buffer.alloc(tailLen);
+    let pos = 0;
+    while (pos < size) {
+      const { bytesRead } = await fh.read(buf, 0, Math.min(CHUNK, size - pos), pos);
+      if (!bytesRead) return null;   // shorter than its size: changing under the read
+      const chunk = buf.subarray(0, bytesRead);
+      full.update(chunk);
+      // fingerprint: the first FP_SPAN and the last tailLen bytes, exactly as fingerprint() reads them
+      if (pos < head.length) chunk.copy(head, pos, 0, Math.min(bytesRead, head.length - pos));
+      const tailStart = size - tailLen;
+      if (tailLen && pos + bytesRead > tailStart) {
+        const from = Math.max(0, tailStart - pos);
+        chunk.copy(tail, pos + from - tailStart, from, bytesRead);
+      }
+      pos += bytesRead;
+    }
+    const after = await fh.stat();
+    if (after.size !== size || Math.round(after.mtimeMs) !== Math.round(before.mtimeMs)) return null;
+    fpHash.update(head);
+    if (tailLen) fpHash.update(tail);
+    return { sha256: full.digest('hex'), fp: fpHash.digest('hex'), size, mtimeMs: Math.round(after.mtimeMs) };
+  } catch {
+    return null;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
 /**
  * Records the verified copies of one committed import batch. Never throws (cleanup simply has no
  * evidence for a batch whose record could not be written — the files stay on the source).
  * @param {string} userData
  * @param {{ batchId: string, importMode: string|null, eventPath: string|null, destination: string|null,
  *           sourceRoot: string|null, sourceLabel: string|null, sourceType: string|null,
- *           files: Array<{ src: string, dest: string, size: number }> }} batch
+ *           files: Array<{ src: string, dest: string, size: number, srcHash?: object }> }} batch
  * @returns {Promise<{ ok: boolean, recorded: number, reason?: string }>}
  */
 async function recordBatch(userData, batch) {
@@ -79,7 +131,11 @@ async function recordBatch(userData, batch) {
       // The archive copy's identity when the import committed (RC.15.1) — background pre-verification hashes it later.
       let destId = null;
       try { destId = await _statIdentity(f.dest); } catch { /* not readable now: verified in full at cleanup */ }
-      files.push({ src: path.resolve(f.src), dest: path.resolve(f.dest), size: srcId.size, src_id: srcId, src_fp: fp, ...(destId ? { dest_id: destId } : {}) });
+      // RC.16 correction: the source's import-time SHA-256 (f.srcHash, hashForEvidence) is kept ONLY when the file
+      // is still exactly what was hashed: same size, same modification time, same first/last-64 KB fingerprint.
+      const h = f.srcHash;
+      const srcSha = h && typeof h.sha256 === 'string' && h.fp === fp && h.size === srcId.size && h.mtimeMs === srcId.mtimeMs ? h.sha256 : null;
+      files.push({ src: path.resolve(f.src), dest: path.resolve(f.dest), size: srcId.size, src_id: srcId, src_fp: fp, ...(srcSha ? { src_sha256: srcSha } : {}), ...(destId ? { dest_id: destId } : {}) });
     }
     if (!files.length) return { ok: false, recorded: 0, reason: 'no source file still identical' };
     const doc = {
@@ -170,4 +226,4 @@ async function prune(userData, now = Date.now()) {
   return removed;
 }
 
-module.exports = { recordBatch, forSource, prune, fingerprint, markArchiveVerified, statIdentity: _statIdentity, evidenceDir, SCHEMA, VERSION };
+module.exports = { recordBatch, forSource, prune, fingerprint, hashForEvidence, IMPORT_HASH_MAX_BYTES, markArchiveVerified, statIdentity: _statIdentity, evidenceDir, SCHEMA, VERSION };

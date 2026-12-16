@@ -2,7 +2,6 @@
 
 const path   = require('path');
 const fsp    = require('fs').promises;
-const exifr  = require('exifr');
 const { log } = require('../services/logger');
 const config = require('../config/app.config');
 // Security hardening (post-Stage-4) — the SAME Windows/UNC-safe containment check already
@@ -77,95 +76,19 @@ const RAW_EXTS    = new Set(config.RAW_EXTENSIONS);
 const PHOTO_EXTS  = new Set(config.PHOTO_EXTENSIONS);
 const VIDEO_EXTS  = new Set(config.VIDEO_EXTENSIONS);
 
-// ── Original capture date (EXIF) ────────────────────────────────────────────
-// Import's own file listing (main/fileBrowser.js) only ever records
-// stat.mtime, and fs.copyFile() during import does not preserve source mtime
-// across a cross-volume copy (SD card → archive) — so filesystem mtime is not
-// a reliable proxy for capture time. The original capture date is baked into
-// the file's own bytes (EXIF) and survives any copy/move, so QMZ reads it
-// directly instead. Filesystem mtime is used ONLY as a last-resort fallback
-// when no embedded capture date can be read at all.
-//
-// Two readers, chosen by file type:
-//   - photo (JPEG/PNG/TIFF/…): exifr, in-process, fast tag-only parse.
-//   - raw   (CR2/CR3/ARW/…):   ExifTool, via main/exifService.js's existing
-//     readFileTags() — reuses that module's already-running, singleton
-//     ExifTool process pool (no second pool spawned). QMZ deliberately does
-//     NOT use exifr for RAW: services/thumbnailer.js already established that
-//     exifr can leak file descriptors on malformed/exotic RAW formats, and
-//     that restriction is mirrored here rather than relaxed. ExifTool runs as
-//     a persistent external process, so it carries none of that fd-leak risk.
-//   - video: not attempted here (no existing video capture-date extraction in
-//     this project) — falls back to mtime, same as before.
-//
-// Both readers share one timeout-guarded, cached entry point (readCaptureDate)
-// below. Never writes anything — read-only, exactly like readFileTags itself.
-const EXIF_DATE_TIMEOUT_MS     = 500; // exifr — fast in-process parse
-const RAW_EXIF_TIMEOUT_MS      = 800; // ExifTool — persistent process + possible NAS round-trip
-// Bug 2 perf fix: listMediaFiles() used to read each RAW file's capture date
-// one at a time (`for (...) await readCaptureDate(...)`), serializing every
-// ExifTool round-trip — measured at 100-400ms+ each even against tiny
-// placeholder files, so a single ~1200-RAW photographer folder over SMB
-// stalled the entire QMZ workspace open for minutes. Bounded to match
-// main/exifService.js's own ExifTool pool size (`maxProcs: 4`) so this
-// actually exploits the pool's real parallel capacity instead of leaving
-// most of it idle, without over-saturating a pool shared with other
-// in-flight metadata work (import, repair).
+// ── Original capture date ───────────────────────────────────────────────────
+// RC.16 correction: QMZ reads the original capture time through the SAME resolver as the Import Workspace and
+// Sort Dump (services/captureTimeResolver.js — EXIF SubSecDateTimeOriginal / DateTimeOriginal first, then
+// CreateDate, XMP and IPTC; video by captureDateEvidence's rules; batched ExifTool reads through the shared pool).
+// It used to have its own reader with an 800 ms per-RAW timeout on that shared pool: a read that waited behind
+// background metadata writes timed out, the file silently kept its archive copy's filesystem modification time
+// as "capture time" (the time it was copied, not taken), and that miss was cached for the session — one RAW of a
+// burst then sorted far from its neighbours. Filesystem times are never used as capture time now: a file whose
+// capture time is not read yet, or cannot be read, is shown and sorted as such (see renderer _qmzSortGroup).
+// Never writes anything.
+const CAPTURE_TIME_CHUNK = 500;
+// Bounded classification/stat concurrency of listMediaFiles (unchanged).
 const CAPTURE_DATE_CONCURRENCY = 4;
-// Cache avoids re-reading EXIF on every _qmzRefresh() rescan for files that
-// haven't changed. Keyed like the thumbnail cache (path+size+mtime) so a
-// moved/renamed file (new path after sequence assignment) or a genuinely
-// changed file gets a fresh read. Values are tiny ISO strings — an unbounded
-// Map is negligible memory even for large archives.
-const _exifDateCache = new Map();
-
-async function _readPhotoCaptureDate(filePath) {
-  try {
-    const exifPromise    = exifr.parse(filePath, { pick: ['DateTimeOriginal', 'CreateDate'] });
-    const timeoutPromise = new Promise(resolve => setTimeout(() => resolve(null), EXIF_DATE_TIMEOUT_MS));
-    const tags = await Promise.race([exifPromise, timeoutPromise]);
-    const date = tags?.DateTimeOriginal || tags?.CreateDate;
-    return (date instanceof Date && !isNaN(date)) ? date.toISOString() : null;
-  } catch {
-    return null; // malformed/unreadable EXIF — caller falls back to mtime
-  }
-}
-
-async function _readRawCaptureDate(filePath) {
-  try {
-    // Lazy require — keeps exifService's ExifTool pool from spawning until a
-    // RAW file actually needs a date read, and avoids a load-order dependency
-    // between the two main-process modules.
-    const { readFileTags } = require('./exifService');
-    const readPromise     = readFileTags(filePath);
-    const timeoutPromise  = new Promise(resolve => setTimeout(() => resolve(null), RAW_EXIF_TIMEOUT_MS));
-    const tags = await Promise.race([readPromise, timeoutPromise]);
-    if (!tags) return null;
-    // Prefer SubSecDateTimeOriginal (sub-second precision) when the camera
-    // wrote it; otherwise DateTimeOriginal; CreateDate as a last EXIF resort.
-    const raw = tags.SubSecDateTimeOriginal || tags.DateTimeOriginal || tags.CreateDate;
-    if (!raw) return null;
-    // exiftool-vendored returns ExifDateTime objects (with their own
-    // .toISOString()) for recognized date tags, but falls back to a plain
-    // string for tags it couldn't fully parse — handle both.
-    if (typeof raw.toISOString === 'function') return raw.toISOString() || null;
-    const parsed = new Date(raw);
-    return isNaN(parsed) ? null : parsed.toISOString();
-  } catch {
-    return null; // malformed/unreadable EXIF, or ExifTool pool error — caller falls back to mtime
-  }
-}
-
-async function readCaptureDate(filePath, size, mtimeMs, type) {
-  const cacheKey = `${filePath}|${size}|${mtimeMs}`;
-  if (_exifDateCache.has(cacheKey)) return _exifDateCache.get(cacheKey);
-  let result = null;
-  if (type === 'raw') result = await _readRawCaptureDate(filePath);
-  else if (type === 'photo') result = await _readPhotoCaptureDate(filePath);
-  // video: no reader yet — result stays null, caller falls back to mtime.
-  _exifDateCache.set(cacheKey, result);
-  return result;
-}
 
 // Mirrors main/fileBrowser.js's mediaType() — RAW checked before photo (RAW_EXTS ⊂ PHOTO_EXTS).
 // Duplicated locally rather than imported to keep qmzService decoupled from fileBrowser.
@@ -524,14 +447,12 @@ async function listMediaFiles(dir) {
         size       = stat.size;
         modifiedAt = stat.mtime.toISOString();
       } catch {}
-      const needsCaptureDate = type === 'photo' || type === 'raw';
       return {
         name: e.name, path: p, size, type, modifiedAt,
-        // Provisional — filesystem mtime, not the camera's own capture
-        // timestamp. Corrected in place by resolveCaptureDates() once the
-        // real EXIF/embedded date is read, without blocking initial render.
-        capturedAt: modifiedAt,
-        capturedAtPending: needsCaptureDate,
+        // Original capture time: not read yet. resolveCaptureDates() supplies it (the renderer asks in the
+        // background right after this fast scan renders). Never the filesystem modification time.
+        capture: null,
+        capturedAtPending: type === 'photo' || type === 'raw' || type === 'video',
       };
     });
     const files = results.filter(Boolean);
@@ -549,34 +470,24 @@ async function listMediaFiles(dir) {
 }
 
 /**
- * Resolves authoritative EXIF/embedded capture dates for a batch of files
- * already discovered by scanRoot() (i.e. carrying capturedAtPending:true).
- * Explicitly separate from listMediaFiles() so the initial scan never blocks
- * on it — see that function's header comment for the full rationale.
- *
- * Reuses the SAME bounded-concurrency mechanism and cache (_exifDateCache,
- * keyed path|size|mtimeMs) as before, so results are identical to what the
- * old synchronous path would have produced — this only changes WHEN the
- * work happens, not what it computes.
+ * Original capture times for files scanRoot() discovered (capturedAtPending:true), through the shared
+ * services/captureTimeResolver.js (cached per path|size|mtime; batched ExifTool reads). Separate from
+ * listMediaFiles() so the initial scan never blocks on it.
  *
  * @param {Array<{path:string, size:number, modifiedAt:string, type:string}>} files
- * @returns {Promise<{ [path]: string|null }>} capturedAt per input path
- *   (only for photo/raw entries — non-applicable entries are simply absent
- *   from the result, callers should leave their existing capturedAt as-is).
+ * @returns {Promise<{ [path]: object }>} path → { status: 'dated', local, offset, source, confidence, conflict? }
+ *   | { status: 'uncertain', reason, candidates } | { status: 'unavailable', reason }
  */
 async function resolveCaptureDates(files) {
   const _t0 = Date.now();
-  const candidates = (files || []).filter(f => f && f.path && (f.type === 'photo' || f.type === 'raw'));
+  const candidates = (files || []).filter(f => f && typeof f.path === 'string' && (f.type === 'photo' || f.type === 'raw' || f.type === 'video'))
+    .map(f => ({ path: f.path, type: f.type, size: Number(f.size) || 0, modifiedAt: typeof f.modifiedAt === 'string' ? f.modifiedAt : '' }));
+  const { readCaptureTimes } = require('../services/captureTimeResolver');
   const result = {};
-  await _mapWithConcurrency(candidates, CAPTURE_DATE_CONCURRENCY, async (f) => {
-    try {
-      const mtimeMs = f.modifiedAt ? new Date(f.modifiedAt).getTime() : null;
-      result[f.path] = await readCaptureDate(f.path, f.size, mtimeMs, f.type);
-    } catch {
-      result[f.path] = null;
-    }
-  });
-  log(`[qmz-perf] resolveCaptureDates count=${candidates.length} totalMs=${Date.now() - _t0} concurrency=${CAPTURE_DATE_CONCURRENCY}`);
+  for (let i = 0; i < candidates.length; i += CAPTURE_TIME_CHUNK) {
+    Object.assign(result, await readCaptureTimes(candidates.slice(i, i + CAPTURE_TIME_CHUNK)));
+  }
+  log(`[qmz-perf] resolveCaptureDates count=${candidates.length} totalMs=${Date.now() - _t0}`);
   return result;
 }
 

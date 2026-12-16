@@ -42,11 +42,7 @@ async function writeWithMtime(p, content, date) {
   const qmzRoot = await mkTmp('ai-chrono-qmz-root-');
   log('userDataDir =', userDataDir, 'archiveRoot =', archiveRoot, 'srcRoot =', srcRoot, 'qmzRoot =', qmzRoot);
 
-  const electronApp = await electron.launch({
-    args: [PROJECT_ROOT, `--user-data-dir=${userDataDir}`, '--no-sandbox'],
-    cwd: PROJECT_ROOT,
-    timeout: 60000,
-  });
+  const electronApp = await require('./support/devOrPackagedLaunch').launchApp(electron, { projectRoot: PROJECT_ROOT, userDataDir });
   electronApp.process().stdout.on('data', (d) => process.stdout.write('[main-stdout] ' + d));
   electronApp.process().stderr.on('data', (d) => process.stdout.write('[main-stderr] ' + d));
 
@@ -90,59 +86,38 @@ async function writeWithMtime(p, content, date) {
   // handling in isolation from file-system/EXIF timing variance.
   log('=== Comparator edge cases (real sortGroup/_qmzSortGroup functions) ===');
 
-  const epochCases = await ev(() => ({
-    valid:   _validTimeOrEpoch('2026-01-02T03:04:05.000Z'),
-    missing: _validTimeOrEpoch(null),
-    empty:   _validTimeOrEpoch(''),
-    invalid: _validTimeOrEpoch('not-a-real-date'),
-  }));
-  check(epochCases.valid === new Date('2026-01-02T03:04:05.000Z').getTime(), `1. _validTimeOrEpoch resolves a real ISO date correctly (got ${epochCases.valid})`);
-  check(epochCases.missing === 0, `2. _validTimeOrEpoch falls back to epoch (0) for a missing date (got ${epochCases.missing})`);
-  check(epochCases.empty === 0, `3. _validTimeOrEpoch falls back to epoch (0) for an empty string (got ${epochCases.empty})`);
-  check(epochCases.invalid === 0, `4. _validTimeOrEpoch falls back to epoch (0) for a malformed date string — never NaN (got ${epochCases.invalid})`);
-
-  const importSortResult = await ev(() => {
+  // RC.16 correction (this part updated): Import, Sort Dump and Sort QMZ Photos share ONE comparator
+  // (CaptureTime.compare): capture wall clock (subseconds kept) → natural name → path; files without a final
+  // capture time follow the chronology (still reading, then no usable date). A filesystem time is never a key.
+  const CASES = [
+    { name: 'EqualB.cr2', path: '/q/EqualB.cr2', capture: { status: 'dated', local: '2026-01-01T10:00:00.000' } },
+    { name: 'EqualA.cr2', path: '/q/EqualA.cr2', capture: { status: 'dated', local: '2026-01-01T10:00:00.000' } },
+    { name: 'Missing.cr2', path: '/q/Missing.cr2', capture: { status: 'unavailable', reason: 'no-capture-metadata' } },
+    { name: 'Invalid.cr2', path: '/q/Invalid.cr2', capture: { status: 'unavailable', reason: 'invalid-date' } },
+    { name: 'Pending.cr2', path: '/q/Pending.cr2', capture: null, modifiedAt: '1999-01-01T00:00:00.000Z' },
+    { name: 'Newest.cr2', path: '/q/Newest.cr2', capture: { status: 'dated', local: '2026-02-01T00:00:00.000' } },
+    { name: 'Oldest.cr2', path: '/q/Oldest.cr2', capture: { status: 'dated', local: '2025-12-01T00:00:00.000' } },
+    { name: 'Sub2.cr2', path: '/q/Sub2.cr2', capture: { status: 'dated', local: '2026-01-01T10:00:00.900' } },
+  ];
+  const expectedOrder = ['Oldest.cr2', 'EqualA.cr2', 'EqualB.cr2', 'Sub2.cr2', 'Newest.cr2', 'Pending.cr2', 'Invalid.cr2', 'Missing.cr2'];
+  const importSortResult = await ev((files) => {
     const prevKey = sortKey, prevDir = sortDir;
     sortKey = 'date'; sortDir = 'asc';
-    const files = [
-      { name: 'EqualB.jpg', modifiedAt: '2026-01-01T10:00:00.000Z' },
-      { name: 'EqualA.jpg', modifiedAt: '2026-01-01T10:00:00.000Z' }, // exact tie with EqualB — name must break it
-      { name: 'Missing.jpg', modifiedAt: null },                      // no timestamp at all
-      { name: 'Invalid.jpg', modifiedAt: 'garbage-not-a-date' },      // malformed timestamp
-      { name: 'Newest.jpg', modifiedAt: '2026-02-01T00:00:00.000Z' },
-      { name: 'Oldest.jpg', modifiedAt: '2025-12-01T00:00:00.000Z' },
-    ];
     const order = sortGroup(files).map(f => f.name);
-    sortKey = prevKey; sortDir = prevDir; // restore app state exactly as found
+    sortKey = prevKey; sortDir = prevDir;
     return order;
-  });
-  log('[debug] import sortGroup edge-case order:', JSON.stringify(importSortResult));
-  // Oldest.jpg (2025-12) sorts first; Missing.jpg/Invalid.jpg both fall back to epoch 0,
-  // so they sort before everything with a real date, ordered between themselves by name
-  // (Invalid < Missing alphabetically); EqualA/EqualB tie at the same real timestamp, so
-  // name breaks the tie (EqualA < EqualB); Newest.jpg (2026-02) sorts last.
-  const expectedImportOrder = ['Invalid.jpg', 'Missing.jpg', 'Oldest.jpg', 'EqualA.jpg', 'EqualB.jpg', 'Newest.jpg'];
-  check(JSON.stringify(importSortResult) === JSON.stringify(expectedImportOrder),
-    `5. sortGroup (Import) handles missing/invalid/tied timestamps deterministically — got ${JSON.stringify(importSortResult)}, expected ${JSON.stringify(expectedImportOrder)}`);
-
-  const qmzSortResult = await ev(() => {
+  }, CASES);
+  check(JSON.stringify(importSortResult) === JSON.stringify(expectedOrder),
+    `5. sortGroup (Import) — capture chronology, ties by name, undated after it (pending first), never a filesystem time — got ${JSON.stringify(importSortResult)}`);
+  const qmzSortResult = await ev((files) => {
     const prevKey = _qmzSortKey, prevDir = _qmzSortDir;
     _qmzSortKey = 'date'; _qmzSortDir = 'asc';
-    const files = [
-      { name: 'EqualB.cr2', capturedAt: '2026-01-01T10:00:00.000Z' },
-      { name: 'EqualA.cr2', capturedAt: '2026-01-01T10:00:00.000Z' },
-      { name: 'Missing.cr2', capturedAt: null },
-      { name: 'Invalid.cr2', capturedAt: 'garbage-not-a-date' },
-      { name: 'Newest.cr2', capturedAt: '2026-02-01T00:00:00.000Z' },
-      { name: 'Oldest.cr2', capturedAt: '2025-12-01T00:00:00.000Z' },
-    ];
     const order = _qmzSortGroup(files).map(f => f.name);
     _qmzSortKey = prevKey; _qmzSortDir = prevDir;
     return order;
-  });
-  const expectedQmzOrder = ['Invalid.cr2', 'Missing.cr2', 'Oldest.cr2', 'EqualA.cr2', 'EqualB.cr2', 'Newest.cr2'];
-  check(JSON.stringify(qmzSortResult) === JSON.stringify(expectedQmzOrder),
-    `6. _qmzSortGroup (QMZ) handles missing/invalid/tied timestamps identically — got ${JSON.stringify(qmzSortResult)}, expected ${JSON.stringify(expectedQmzOrder)}`);
+  }, CASES);
+  check(JSON.stringify(qmzSortResult) === JSON.stringify(expectedOrder),
+    `6. _qmzSortGroup (QMZ) orders exactly like the Import Workspace — got ${JSON.stringify(qmzSortResult)}`);
 
   // ═══════════════ Part 2: Import workspace — real files, real mtimes ═══════════════
   log('=== Import workspace: real files, out-of-filename-order mtimes ===');
@@ -230,26 +205,48 @@ async function writeWithMtime(p, content, date) {
   check(JSON.stringify(tieOrder) === JSON.stringify(['Alpha.jpg', 'Zeta.jpg']),
     `10. two files with an identical real mtime break the tie deterministically by name — got ${JSON.stringify(tieOrder)}`);
 
-  // ═══════════════ Part 4: QMZ workspace — real files in _Unsequenced ═══════════════
-  log('=== QMZ workspace: real files, out-of-filename-order mtimes ===');
+  // ═══════════════ Part 4: QMZ workspace — real EXIF capture times ═══════════════
+  // RC.16 correction: filename order ≠ capture order ≠ filesystem order, on ExifTool-tagged RAW files; the grid
+  // must follow the EXIF capture time (the separated-frame case: one frame of a burst with a much later mtime).
+  log('=== QMZ workspace: real EXIF capture times, out of filename and mtime order ===');
+  const { createFixtureMaker } = require('./support/captureFixtures');
+  const fx = await createFixtureMaker(qmzRoot);
   const pg = 'Jane Doe';
-  for (const f of fixture) {
-    const [h, m, s] = f.hhmmss;
-    const d = new Date(base);
-    d.setUTCHours(h, m, s, 0);
-    await writeWithMtime(path.join(qmzRoot, '_Unsequenced', pg, f.name.replace('.JPG', '.CR2')), `fake-bytes-${f.name}`, d);
-  }
+  const qfix = [
+    { name: 'IMG_9001.CR2', dto: '2026:03:15 10:45:32', mtime: '2026-03-01T00:00:00Z' },
+    { name: 'IMG_1002.CR2', dto: '2026:03:15 09:15:10', mtime: '2026-03-20T00:00:00Z' },
+    { name: 'IMG_5003.CR2', dto: '2026:03:15 10:30:18', mtime: '2026-03-02T00:00:00Z' },
+    { name: 'IMG_3004.CR2', dto: '2026:03:15 09:42:25', mtime: '2026-03-25T23:00:00Z' },
+    { name: 'IMG_3005.CR2', dto: '2026:03:15 09:42:25', subsec: '50', mtime: '2026-03-03T00:00:00Z' },
+  ];
+  for (const f of qfix) await fx.make(path.join(qmzRoot, '_Unsequenced', pg, f.name), { dto: f.dto, subsec: f.subsec, mtime: new Date(f.mtime) });
+  await fx.end();
+  const expectedQmzChronoOrder = ['IMG_1002.CR2', 'IMG_3004.CR2', 'IMG_3005.CR2', 'IMG_5003.CR2', 'IMG_9001.CR2'];
   await ev((r) => window.openQMZManager(r, {
     component: { location: 'Hall A', city: 'ChronoCity', country: 'India' },
     isMulti: false, eventTitle: 'Chrono QMZ Event', hijriDate: '1448-02-10', eventJsonPath: null, componentTitle: null,
   }), qmzRoot);
   await window.waitForTimeout(600);
   await window.click(`.qmz-pg-row[data-pg="${pg}"]`);
-  await window.waitForTimeout(400);
+  await window.waitForFunction(() => [...document.querySelectorAll('#qmzFileGrid .file-date')].length === 5
+    && [...document.querySelectorAll('#qmzFileGrid .file-date')].every(el => !el.classList.contains('capture-pending')), null, { timeout: 30000 });
   const qmzOrder = await visibleOrder('#qmzFileGrid .file-tile[data-path]');
-  const expectedQmzChronoOrder = expectedChronoOrder.map(n => n.replace('.JPG', '.CR2'));
   check(JSON.stringify(qmzOrder) === JSON.stringify(expectedQmzChronoOrder),
-    `11. QMZ _Unsequenced displays real out-of-filename-order files in ascending chronological order — got ${JSON.stringify(qmzOrder)}`);
+    `11. QMZ displays real RAW files in EXIF capture order (not filename, not mtime) — got ${JSON.stringify(qmzOrder)}`);
+  const labels = await window.evaluate(() => [...document.querySelectorAll('#qmzFileGrid .file-date')].map(el => el.textContent));
+  check(labels.every(t => /15 Mar 2026/.test(t)), `11b. every tile shows its capture date, not a filesystem date (${JSON.stringify(labels)})`);
+  // Name sort, then Date again: exact chronology restored (rapid toggling)
+  for (let i = 0; i < 3; i++) { await window.click('[data-qmz-sort="name"]'); await window.click('[data-qmz-sort="date"]'); }
+  const dirNow = await ev(() => _qmzSortDir);
+  if (dirNow !== 'asc') await window.click('[data-qmz-sort="date"]');
+  const qmzOrder2 = await visibleOrder('#qmzFileGrid .file-tile[data-path]');
+  check(JSON.stringify(qmzOrder2) === JSON.stringify(expectedQmzChronoOrder), `12. after toggling Date/Name repeatedly the chronology is unchanged — got ${JSON.stringify(qmzOrder2)}`);
+  // A rescan (what every move triggers) keeps the order without falling back to "reading"
+  await ev(() => _qmzRefresh());
+  await window.waitForTimeout(400);
+  const qmzOrder3 = await visibleOrder('#qmzFileGrid .file-tile[data-path]');
+  const pendingAfter = await window.evaluate(() => document.querySelectorAll('#qmzFileGrid .file-date.capture-pending').length);
+  check(JSON.stringify(qmzOrder3) === JSON.stringify(expectedQmzChronoOrder) && pendingAfter === 0, `13. a rescan keeps the chronology and the known capture times (pending=${pendingAfter})`);
 
   log(failures === 0 ? 'ALL CHECKS PASSED' : `${failures} CHECK(S) FAILED`);
   await electronApp.close();

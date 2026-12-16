@@ -9136,56 +9136,71 @@ async function _qmzRefresh() {
 
   // Bug 2 perf fix, round 2: real EXIF capture dates are resolved in the
   // background, AFTER the workspace above has already rendered with each
-  // file's filesystem modifiedAt as a provisional capturedAt (see
+  // file without a capture time yet (capture: null — never its filesystem time; see
   // qmzService.js's listMediaFiles()) — never awaited here, so a
   // several-hundred/thousand-file photographer folder over SMB no longer
   // blocks the operator from seeing and using the workspace. Fire-and-forget
   // is intentional; _qmzEnrichCaptureDatesInBackground() re-renders in place
-  // once real dates arrive (capturedAt isn't part of the compact command-layer
+  // once real dates arrive (the capture time isn't part of the compact command-layer
   // state schema, so that later correction doesn't need its own notify).
   _qmzEnrichCaptureDatesInBackground();
   _notifyCommandLayer(); // covers both the qmz context transition on open and every sequence-data change
 }
 
-// Resolves real EXIF capture dates for every file the just-completed scan
-// marked capturedAtPending, then corrects them in place and re-renders —
-// without blocking selection, thumbnails, or sequence assignment, which
-// never depended on capturedAt (moves/assigns operate on file paths only).
-// Captures its own target (_qmzData/_qmzRoot) at call time and discards the
-// result if either changed by the time it resolves (QMZ closed, switched to
-// a different event, or a newer scan already replaced this data) — never
-// mutates or re-renders stale state.
+// Original capture times (main: services/captureTimeResolver.js via qmz:resolveCaptureDates — the same resolver
+// as the Import Workspace) for every file the just-completed scan marked capturedAtPending, applied in place and
+// re-rendered, without blocking selection, thumbnails or sequence assignment (none depend on the capture time).
+// Discarded if QMZ moved on (closed, another event, a newer scan). A rescan (after every move) reuses the times
+// already read for the same file (path + size + modification time, i.e. the resolver's own cache identity), so
+// the grid does not fall back to "reading" and re-order. A file the read could not answer stays "unavailable"
+// for this scan and is asked again on the next one (main does not remember failed reads).
+const _qmzCaptureMemo = new Map();   // path|size|modifiedAt → capture result (answers from the file's metadata only)
+const _QMZ_CAPTURE_MEMO_MAX = 50000;
+const _qmzCaptureKey = (f) => `${f.path}|${f.size}|${f.modifiedAt || ''}`;
+function _qmzAllScanFiles(data) {
+  const out = [];
+  for (const pg of Object.values(data.unsequenced || {})) out.push(...(pg.files || []));
+  for (const seq of data.sequences || []) for (const pg of Object.values(seq.photographers || {})) out.push(...(pg.files || []));
+  for (const pg of Object.values((data.enroute && data.enroute.photographers) || {})) out.push(...(pg.files || []));
+  return out;
+}
 function _qmzEnrichCaptureDatesInBackground() {
   if (!_qmzData) return;
   const targetData = _qmzData;
   const targetRoot = _qmzRoot;
 
   const pending = [];
-  for (const pg of Object.values(targetData.unsequenced)) {
-    for (const f of pg.files) if (f.capturedAtPending) pending.push(f);
+  let reused = 0;
+  for (const f of _qmzAllScanFiles(targetData)) {
+    if (!f.capturedAtPending) continue;
+    const known = _qmzCaptureMemo.get(_qmzCaptureKey(f));
+    if (known) { f.capture = known; f.capturedAtPending = false; reused++; continue; }
+    pending.push(f);
   }
-  for (const seq of targetData.sequences) {
-    for (const pg of Object.values(seq.photographers)) {
-      for (const f of pg.files) if (f.capturedAtPending) pending.push(f);
-    }
-  }
+  // Same task as the scan's own render: no frame is painted in between, so known times never flash as "reading".
+  if (reused) { _renderQMZCenter(); _renderQMZRight(); }
   if (!pending.length) return;
 
   window.api.qmzResolveCaptureDates({
     files: pending.map(f => ({ path: f.path, size: f.size, modifiedAt: f.modifiedAt, type: f.type })),
   }).then(result => {
     if (_qmzData !== targetData || _qmzRoot !== targetRoot) return; // stale — QMZ moved on, discard silently
-    let changed = false;
     for (const f of pending) {
       f.capturedAtPending = false;
-      const resolved = result[f.path];
-      if (resolved) { f.capturedAt = resolved; changed = true; }
+      const resolved = result && result[f.path];
+      f.capture = resolved && typeof resolved === 'object' ? resolved : { status: 'unavailable', reason: 'unreadable' };
+      if (resolved && !(resolved.status === 'unavailable' && resolved.reason === 'unreadable')) {
+        if (_qmzCaptureMemo.size >= _QMZ_CAPTURE_MEMO_MAX) _qmzCaptureMemo.delete(_qmzCaptureMemo.keys().next().value);
+        _qmzCaptureMemo.set(_qmzCaptureKey(f), resolved);
+      }
     }
-    if (changed) {
-      _renderQMZCenter();
-      _renderQMZRight();
-    }
-  }).catch(() => { /* best-effort background enrichment — files remain fully usable with their provisional date */ });
+    _renderQMZCenter();
+    _renderQMZRight();
+  }).catch(() => {
+    if (_qmzData !== targetData || _qmzRoot !== targetRoot) return;
+    for (const f of pending) { f.capturedAtPending = false; f.capture = { status: 'unavailable', reason: 'unreadable' }; }
+    _renderQMZCenter();
+  });
 }
 
 function _renderQMZPhotographerList() {
@@ -9319,11 +9334,10 @@ function _qmzSortGroup(files) {
   copy.sort((a, b) => {
     let cmp = 0;
     if (_qmzSortKey === 'date') {
-      // _validTimeOrEpoch (defined alongside import's own sortGroup) guards against an
-      // invalid/malformed capturedAt producing NaN, which gives Array.sort unspecified
-      // behavior rather than a consistent placement; falls back to epoch (oldest).
-      cmp = _validTimeOrEpoch(a.capturedAt) - _validTimeOrEpoch(b.capturedAt);
-      if (cmp === 0) cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      // RC.16 correction: the same original-capture chronology as the Import Workspace (CaptureTime.compare —
+      // capture wall clock with subseconds, then natural name, then path; files whose capture time is still
+      // being read or is unavailable follow the chronology, never mixed into it). Never a filesystem time.
+      return CaptureTime.compare(a, b, _qmzSortDir);
     }
     else if (_qmzSortKey === 'size') cmp = (a.size ?? 0) - (b.size ?? 0);
     else                              cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
@@ -9358,7 +9372,7 @@ function _qmzBuildIconTilesHtml(files) {
               <span class="file-ext-badge ${badgeCls}">${extUp}</span>
               <span class="file-size">${formatSize(file.size)}</span>
             </div>
-            <div class="file-date">${formatDate(file.capturedAt)}</div>
+            ${(() => { const c = CaptureTime.cellHtml(file, escapeHtml); return `<div class="file-date${c.cls}" title="${c.title}">${c.text}</div>`; })()}
           </div>
         </div>
       </div>
@@ -9379,21 +9393,17 @@ function _qmzBuildListRowsHtml(files) {
       <td class="lt-name"><span class="file-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</span></td>
       <td class="lt-type"><span class="file-ext-badge ${badgeCls}">${extUp}</span></td>
       <td class="lt-size">${formatSize(file.size)}</td>
-      <td class="lt-date">${formatDate(file.capturedAt)}</td>
+      ${(() => { const c = CaptureTime.cellHtml(file, escapeHtml); return `<td class="lt-date${c.cls}" title="${c.title}">${c.text}</td>`; })()}
     </tr>`;
   }).join('');
 }
 
-// Mirrors import's pure groupByTime() (renderer.js) exactly, except it groups
-// by file.capturedAt instead of file.modifiedAt. Import's own files never set
-// capturedAt, so import's groupByTime() must stay untouched — this QMZ-local
-// copy is the safe way to use QMZ's original-capture-date field without ever
-// risking import's own timeline (which intentionally still groups by mtime).
+// Timeline groups for QMZ: one per capture hour (camera wall clock), as the Import Workspace timeline.
 function _qmzGroupByTime(files) {
+  // Capture wall clock (CaptureTime.groupKey); files without a capture time get their own labelled group.
   const groups = new Map();
   for (const file of files) {
-    const date = file.capturedAt ? new Date(file.capturedAt) : new Date(0);
-    const key  = date.toDateString() + '-' + date.getHours();
+    const key = CaptureTime.groupKey(file);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(file);
   }
@@ -9410,7 +9420,7 @@ function _qmzBuildTimelineHtml(groups) {
     const lastDash = key.lastIndexOf('-');
     const datePart = key.slice(0, lastDash);
     const hour     = parseInt(key.slice(lastDash + 1), 10);
-    const label    = `${datePart}  ·  ${String(hour).padStart(2, '0')}:00`;
+    const label    = CaptureTime.groupLabel(key) || `${datePart}  ·  ${String(hour).padStart(2, '0')}:00`;
     const tilesHtml = _qmzBuildIconTilesHtml(files);
     return `<div class="timeline-group">
       <div class="timeline-header">
@@ -9556,8 +9566,7 @@ function _renderQMZCenter() {
   }
 
   if (_qmzViewMode === 'timeline') {
-    // _qmzGroupByTime groups by capturedAt (EXIF-preferred) — import's own
-    // groupByTime() groups by modifiedAt and must stay untouched.
+    // _qmzGroupByTime groups by the original capture hour (CaptureTime.groupKey).
     el.innerHTML = _qmzBuildTimelineHtml(_qmzGroupByTime(_qmzSortGroup(files)));
   } else {
     const sections = [
@@ -13623,6 +13632,71 @@ function _showDirectArchiveBusyDialog(blocked, currentDeviceName) {
   });
 }
 
+// RC.16 correction (Part E) — camera-based photographer suggestion in the Import Workspace. Main asks the menu-bar
+// companion's own card assessment and suggestion rules (companionService.photographerSuggestionForSource): the same
+// registry identities and names as Event Dump, no second matcher, no extra scan of the card. Never replaces a
+// photographer the operator chose. Fills the field only for a CONFIRMED camera association when every photo on the
+// card comes from that one identified camera — shown as a suggestion to check, and the operator confirms it by
+// importing (or changes it). Observed / several / unknown cameras are only shown, never filled in.
+function _attachPhotographerSuggestion(dd, container, apply) {
+  const src = activeSource && typeof activeSource.path === 'string' ? activeSource.path : null;
+  if (!dd || !container || !src || !window.api.photographerSuggestForSource) return;
+  const hint = document.createElement('div');
+  hint.className = 'pg-suggest-hint';
+  hint.setAttribute('role', 'status');
+  hint.setAttribute('aria-live', 'polite');
+  hint.hidden = true;
+  container.appendChild(hint);
+  let touched = false;
+  const userOnSelect = dd.onSelect;
+  dd.onSelect = (v) => { touched = true; userOnSelect(v); };
+  const use = (name) => { dd.setValue(dd._slug(name), name); touched = true; apply(name); };
+  const btn = (name) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'pg-suggest-use'; b.textContent = `Use ${name}`; b.addEventListener('click', () => use(name)); return b; };
+  const say = (cls, text, names = []) => {
+    hint.hidden = false; hint.className = `pg-suggest-hint ${cls}`; hint.textContent = text;
+    if (names.length) { const row = document.createElement('div'); row.className = 'pg-suggest-actions'; names.forEach(n => row.appendChild(btn(n))); hint.appendChild(row); }
+  };
+  const started = Date.now();
+  const tick = async () => {
+    if (!hint.isConnected) return;   // the modal closed or reopened
+    let r = null;
+    try { r = await window.api.photographerSuggestForSource(src); } catch { r = null; }
+    if (!hint.isConnected || !r) return;
+    if (r.state === 'none') { hint.hidden = true; return; }
+    if (r.state === 'assessing') {
+      say('pg-suggest-reading', 'Reading camera details from the card to suggest the photographer…');
+      if (Date.now() - started < 180000) setTimeout(tick, 1000);
+      return;
+    }
+    const names = (r.candidates || []).map(c => c.name);
+    const current = dd.getValue() && dd.getValue().label;
+    if (r.preselect) {
+      if (!touched && !current) { dd.setValue(dd._slug(r.preselect), r.preselect); apply(r.preselect); }
+      const chosenOther = current && current !== r.preselect;
+      say('pg-suggest-confirmed', chosenOther
+        ? `This card's camera is registered for ${r.preselect}. You chose ${current}.`
+        : `Suggested from this card's registered camera: ${r.preselect}. Check it before importing.`, chosenOther ? [r.preselect] : []);
+      return;
+    }
+    const other = r.cameras > 1 || r.unidentified > 0;
+    const allPhotos = ' The photographer you choose is applied to every photo in this import.';
+    if (r.status === 'confirmed' || r.status === 'observed') {
+      const why = r.status === 'confirmed' ? 'is registered for' : 'was seen with (not confirmed)';
+      say('pg-suggest-partial', `This card's camera ${why} ${names[0]}${other ? `, but the card also has photos from ${r.cameras > 1 ? 'another camera' : 'an unidentified camera'}` : ''}. Choose the photographer.${other ? allPhotos : ''}`, names.slice(0, 1));
+      return;
+    }
+    if (r.status === 'multiple') {
+      say('pg-suggest-multiple', `Several photographers match this card's cameras: ${names.join(', ')}. Choose the photographer.${allPhotos}`, names);
+      return;
+    }
+    const REASONS = { 'registry-not-open': 'The Photographer Registry is not open yet', 'registry-unavailable': 'The Photographer Registry is unavailable',
+      'body-matching-unavailable': 'Camera matching is unavailable on this computer', 'camera-conflict': 'This card\'s camera evidence conflicts',
+      'model-only': 'Only the camera model is known (not which camera)', 'photographer-not-in-list': 'The registered photographer is not in the photographer list' };
+    say('pg-suggest-unknown', `${REASONS[r.reason] || 'No registered photographer for this card\'s camera'} — choose the photographer.`);
+  };
+  tick();
+}
+
 async function showEventImportConfirmModal(groups, eventData) {
   // Fetch archive status before opening so import method UI has current config.
   let archiveStatus = {};
@@ -13658,6 +13732,11 @@ async function showEventImportConfirmModal(groups, eventData) {
         _updateTree(label?.trim() || null);
         _applyImportModeUI(_eiSelectedImportMode, label?.trim() || null);
       },
+    });
+    _attachPhotographerSuggestion(_eiPhotographerDD, container, (name) => {
+      importBtn.disabled = false;
+      _updateTree(name);
+      _applyImportModeUI(_eiSelectedImportMode, name);
     });
 
     // Group → sub-event mapping table (multi-component events only)
@@ -13862,6 +13941,7 @@ function showQuickImportConfirmModal(fileCount, destPath) {
       placeholder: 'Search photographer…',
       onSelect:    (v) => { importBtn.disabled = !(v?.label?.trim()); },
     });
+    _attachPhotographerSuggestion(_qiPhotographerDD, container, () => { importBtn.disabled = false; });
 
     overlay.classList.add('visible');
 

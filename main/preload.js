@@ -455,6 +455,7 @@ contextBridge.exposeInMainWorld('api', {
   sourceCleanupReview:         (args) => ipcRenderer.invoke('sourceCleanup:review', args),
   sourceCleanupRun:            (args) => ipcRenderer.invoke('sourceCleanup:run', args),
   sourceCleanupHistory:        () => ipcRenderer.invoke('sourceCleanup:history'),
+  photographerSuggestForSource: (sourceRoot) => ipcRenderer.invoke('photographer:suggestForSource', { sourceRoot }),
   onSourceCleanupProgress:     (cb) => _register('sourceCleanup:progress', (_e, p) => cb(p)),
 
   // ── Team Live (advisory only — never writes authoritative files) ──

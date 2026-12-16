@@ -134,6 +134,9 @@ function viewFromGrouped(grouped) {
   return view;
 }
 
+/** A failed read (no answer from the file's metadata) — never cached. */
+const _isTransient = (r) => !!r && r.status === 'unavailable' && r.reason === 'unreadable';
+
 let _exifr = null;
 let _exifService = null;
 function _deps() {
@@ -168,6 +171,9 @@ async function readCaptureTime(file) {
   } catch {
     result = { status: 'unavailable', reason: 'unreadable' };
   }
+  // A read that failed (pool busy or timed out, file briefly unreadable) is NOT remembered: the next request
+  // reads the file again. Only an answer from the file's own metadata is cached.
+  if (_isTransient(result)) return result;
   if (_cache.size >= CACHE_MAX) _cache.delete(_cache.keys().next().value);
   _cache.set(key, result);
   return result;
@@ -183,9 +189,10 @@ async function readCaptureTimes(files) {
   const keyOf = (f) => `${f.path}|${f.size}|${f.modifiedAt ? new Date(f.modifiedAt).getTime() : ''}`;
   const typeOf = (f) => (f.type === 'raw' || f.type === 'video' ? f.type : 'photo');
   const store = (f, result) => {
+    out[f.path] = result;
+    if (_isTransient(result)) return;
     if (_cache.size >= CACHE_MAX) _cache.delete(_cache.keys().next().value);
     _cache.set(keyOf(f), result);
-    out[f.path] = result;
   };
   // 1. cached, and photos exifr can date in-process
   const needEt = [];

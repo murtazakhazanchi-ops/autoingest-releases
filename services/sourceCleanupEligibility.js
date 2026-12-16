@@ -20,7 +20,9 @@
  * Source Cleanup does not (sourceCleanupService.js decides per method what pending metadata means).
  * RC.15.1: when the archive copy was hashed in the background after the import (sourceCleanupPreverify.js) and is
  * still exactly that file, only the card file is read and compared with that hash (io.full disables this — Delete
- * Permanently). recheck() is the fast revalidation Move to Trash uses right before each asset is moved.
+ * Permanently). RC.16 correction: when the import also recorded the card file's own SHA-256 (taken right after its
+ * copy), Move to Trash does not re-read the card at all — only the archive copy, and not even that when it was
+ * pre-verified with the same hash. recheck() is the fast revalidation Move to Trash uses right before each asset is moved.
  * Files are judged per ASSET (same folder + same base name: RAW + JPEG + XMP sidecar, or a video): an
  * asset is cleaned only when every one of its files on the source is eligible, so a RAW is never removed
  * while its JPEG or sidecar stays behind unverified.
@@ -112,7 +114,37 @@ async function assess({ sourceRoot, files, evidence, io, onProgress }) {
     // the identity it had when it was hashed (and has it again after the card file was read). Not for io.full
     // (Delete Permanently re-reads both sides), and anything that does not match falls through to the full check.
     const pv = ev.dest_verified;
-    if (!io.full && pv && pv.sha256 && pv.id && path.resolve(canon.path) === path.resolve(ev.dest) && _same(dst, pv.id)) {
+    // RC.16 correction — the card file's own SHA-256 was taken during the import (sourceCleanupEvidence
+    // .hashForEvidence, kept only while the file is exactly what was hashed), and the card file is unchanged since
+    // (size, modification time and first/last-64 KB fingerprint, checked above). So the card is NOT read again:
+    //   (a) the archive copy was pre-verified in the background with that same hash and is still exactly that file
+    //       (path, inode, size, modification time — before and after) → no full read at all;
+    //   (b) otherwise its archive copy alone is hashed (a stable read) and compared with the import hash.
+    // Anything else (a copy rewritten by metadata, a mismatch) falls through to the full check below. Never for
+    // io.full (Delete Permanently re-reads both sides).
+    const srcSha = !io.full && typeof ev.src_sha256 === 'string' ? ev.src_sha256 : null;
+    if (srcSha && path.resolve(canon.path) === path.resolve(ev.dest)) {
+      try {
+        if (pv && pv.sha256 === srcSha && pv.id && _same(dst, pv.id)) {
+          const again = await io.stat(canon.path);
+          if (_same(again, pv.id)) {
+            r.eligible = true; r.verified = 'sha256'; r.via = 'import-hash+archive-preverified'; r.hash = srcSha;
+            r.destId = { ino: again.ino, size: again.size, mtimeMs: again.mtimeMs };
+            return r;
+          }
+        } else if (dst.size === ev.size && !(pv && pv.sha256 && pv.id && _same(dst, pv.id))) {
+          // (an archive copy pre-verified with a DIFFERENT hash is already known to differ: not read again here)
+          const b = await io.sha256(canon.path);
+          const again = await io.stat(canon.path);
+          if (b === srcSha && _same(dst, again)) {
+            r.eligible = true; r.verified = 'sha256'; r.via = 'import-hash'; r.hash = srcSha;
+            r.destId = { ino: again.ino, size: again.size, mtimeMs: again.mtimeMs };
+            return r;
+          }
+        }
+      } catch { /* fall through to the full check */ }
+    }
+    if (!srcSha && !io.full && pv && pv.sha256 && pv.id && path.resolve(canon.path) === path.resolve(ev.dest) && _same(dst, pv.id)) {
       try {
         const a = await io.sha256(real);
         const again = await io.stat(canon.path);
@@ -128,7 +160,10 @@ async function assess({ sourceRoot, files, evidence, io, onProgress }) {
       try {
         before = await io.stat(canon.path);
         if (before.size === st.size) {
-          const [a, b] = await Promise.all([io.sha256(real), io.sha256(canon.path)]);
+          // With the import hash (Move to Trash, card unchanged) the card is not hashed again, and an archive copy
+          // pre-verified as this very file (same identity) is not either: the known digests are compared.
+          const knownB = !io.full && pv && pv.sha256 && pv.id && path.resolve(canon.path) === path.resolve(ev.dest) && _same(before, pv.id) ? pv.sha256 : null;
+          const [a, b] = await Promise.all([srcSha || io.sha256(real), knownB || io.sha256(canon.path)]);
           if (a && a === b) verdict = { verified: 'sha256', hash: a };
         }
         if (!verdict && !SIDECAR_EXTS.has(ext)) {

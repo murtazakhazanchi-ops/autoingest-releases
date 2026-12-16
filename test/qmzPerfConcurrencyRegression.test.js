@@ -53,7 +53,11 @@
 //      in the meantime (QMZ closed, switched events, or a newer scan
 //      already ran).
 //
-// TEST 1 — fast scan correctness: capturedAt=modifiedAt initially,
+// RC.16 correction (this file updated): QMZ now resolves capture times through services/captureTimeResolver.js
+// (the Import Workspace's resolver, batched reads) and never offers the filesystem modification time as a
+// provisional capture time — TESTs 1, 2 and 4 assert that instead of the former per-file reader/mtime behaviour.
+//
+// TEST 1 — fast scan correctness: capture=null ("not read yet") initially,
 //          capturedAtPending=true for RAW files, zero ExifTool calls during
 //          scanRoot/initRoot even at Leicester scale (1200 files).
 // TEST 2 — resolveCaptureDates correctness: resolves real dates for a
@@ -113,7 +117,10 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
     const exifService = require(path.join(PROJECT_ROOT, 'main/exifService'));
     const origReadFileTags = exifService.readFileTags;
     let callCount = 0;
+    const origGrouped = exifService.readGroupedTags, origBatch = exifService.readGroupedTagsBatch;
     exifService.readFileTags = async () => { callCount++; return {}; };
+    exifService.readGroupedTags = async () => { callCount++; return {}; };
+    exifService.readGroupedTagsBatch = async () => { callCount++; return new Map(); };
 
     try {
       const qmzService = require(path.join(PROJECT_ROOT, 'main/qmzService'));
@@ -135,21 +142,25 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
       const files = scan.unsequenced['PC01-Burhanuddin Ghia'].files;
       for (const f of files) {
-        assert.equal(f.capturedAt, f.modifiedAt, 'capturedAt must start as the provisional modifiedAt value');
+        // RC.16 correction: no provisional filesystem time — "not read yet" until resolveCaptureDates runs.
+        assert.equal(f.capture, null, 'capture must start as "not read yet" (never the filesystem modification time)');
+        assert.equal(f.capturedAt, undefined, 'no provisional capturedAt (filesystem time) is offered');
         assert.equal(f.capturedAtPending, true, 'RAW files must be marked capturedAtPending until resolveCaptureDates runs');
       }
       console.log(`    (1200-file scan+init: ${elapsed}ms, 0 ExifTool calls)`);
     } finally {
       exifService.readFileTags = origReadFileTags;
+      exifService.readGroupedTags = origGrouped; exifService.readGroupedTagsBatch = origBatch;
     }
   });
 
   // ── TEST 2: resolveCaptureDates correctness ─────────────────────────────────
-  await t('TEST 2: resolveCaptureDates resolves real dates and matches what the old synchronous path would have produced', async () => {
+  // RC.16 correction: QMZ resolves through services/captureTimeResolver.js (the Import Workspace's resolver) — a
+  // batched grouped read; the capture time is the camera wall clock as written, with its source tag.
+  await t('TEST 2: resolveCaptureDates resolves the EXIF capture time through the shared resolver', async () => {
     const exifService = require(path.join(PROJECT_ROOT, 'main/exifService'));
-    const origReadFileTags = exifService.readFileTags;
-    const FAKE_DATE = '2026-03-15T10:00:00.000Z';
-    exifService.readFileTags = async () => ({ DateTimeOriginal: { toISOString: () => FAKE_DATE } });
+    const origBatch = exifService.readGroupedTagsBatch;
+    exifService.readGroupedTagsBatch = async (paths) => new Map(paths.map(p => [p, { 'ExifIFD:DateTimeOriginal': '2026:03:15 10:00:00', 'ExifIFD:SubSecTimeOriginal': '25' }]));
 
     try {
       const qmzService = require(path.join(PROJECT_ROOT, 'main/qmzService'));
@@ -164,10 +175,12 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
       const dates = await qmzService.resolveCaptureDates(files);
       for (const f of files) {
-        assert.equal(dates[f.path], FAKE_DATE, `resolveCaptureDates must resolve the real EXIF date for ${f.path}`);
+        assert.equal(dates[f.path] && dates[f.path].status, 'dated', `dated: ${f.path}`);
+        assert.equal(dates[f.path].local, '2026-03-15T10:00:00.250', `capture wall clock with subseconds for ${f.path}`);
+        assert.equal(dates[f.path].source, 'DateTimeOriginal');
       }
     } finally {
-      exifService.readFileTags = origReadFileTags;
+      exifService.readGroupedTagsBatch = origBatch;
     }
   });
 
@@ -191,23 +204,20 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
     assert.ok(fs.existsSync(path.join(qmzRoot, '_Unsequenced', 'Loose Photographer', 'L1.ARW')), 'adoption itself must still work correctly');
   });
 
-  // ── TEST 4: bounded concurrency holds for resolveCaptureDates at scale ─────
-  await t('TEST 4: resolveCaptureDates uses bounded concurrency (not sequential) and never exceeds CAPTURE_DATE_CONCURRENCY', async () => {
-    const src = fs.readFileSync(path.join(PROJECT_ROOT, 'main', 'qmzService.js'), 'utf8');
-    const concurrencyLimit = parseInt(/const CAPTURE_DATE_CONCURRENCY = (\d+);/.exec(src)[1], 10);
-
+  // ── TEST 4: batched reads at scale ──────────────────────────────────────────
+  // RC.16 correction: the shared resolver reads RAW capture tags in batches (one ExifTool task per ≤100 files,
+  // services/captureTimeResolver.js) instead of one task per file — far fewer round trips on SMB.
+  await t('TEST 4: resolveCaptureDates reads RAW files in batched ExifTool tasks (≤100 files each), never one task per file', async () => {
     const exifService = require(path.join(PROJECT_ROOT, 'main/exifService'));
-    const origReadFileTags = exifService.readFileTags;
+    const origBatch = exifService.readGroupedTagsBatch, origOne = exifService.readGroupedTags;
     const SIMULATED_DELAY_MS = 15;
-    let inFlight = 0, maxInFlight = 0, callCount = 0;
-    exifService.readFileTags = async () => {
-      inFlight++;
-      if (inFlight > maxInFlight) maxInFlight = inFlight;
-      callCount++;
+    let batchCalls = 0, maxBatch = 0, singleCalls = 0;
+    exifService.readGroupedTagsBatch = async (paths) => {
+      batchCalls++; maxBatch = Math.max(maxBatch, paths.length);
       await sleep(SIMULATED_DELAY_MS);
-      inFlight--;
-      return {};
+      return new Map(paths.map(p => [p, { 'ExifIFD:DateTimeOriginal': '2026:03:15 10:00:00' }]));
     };
+    exifService.readGroupedTags = async () => { singleCalls++; return {}; };
 
     try {
       const qmzService = require(path.join(PROJECT_ROOT, 'main/qmzService'));
@@ -225,15 +235,13 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
       const elapsed = Date.now() - t0;
 
       assert.equal(Object.keys(dates).length, N, 'all files must be resolved');
-      assert.equal(callCount, N, 'exactly one ExifTool call per file');
-      assert.ok(maxInFlight <= concurrencyLimit, `maxInFlight=${maxInFlight} must never exceed CAPTURE_DATE_CONCURRENCY=${concurrencyLimit}`);
-      assert.ok(maxInFlight >= 2, `expected genuine concurrency to occur, got maxInFlight=${maxInFlight}`);
-      const sequentialEstimate = N * SIMULATED_DELAY_MS;
-      assert.ok(elapsed < sequentialEstimate / 2,
-        `expected concurrent execution well under half the sequential estimate (${sequentialEstimate}ms), took ${elapsed}ms`);
-      console.log(`    (${N}-file resolveCaptureDates: ${elapsed}ms vs ${sequentialEstimate}ms sequential estimate, maxInFlight=${maxInFlight})`);
+      assert.ok(Object.values(dates).every(d => d.status === 'dated'), 'all dated');
+      assert.equal(batchCalls, Math.ceil(N / 100), `one batched task per 100 files (got ${batchCalls})`);
+      assert.ok(maxBatch <= 100, `a batch never exceeds 100 files (got ${maxBatch})`);
+      assert.equal(singleCalls, 0, 'no per-file ExifTool task when the batch answered');
+      console.log(`    (${N}-file resolveCaptureDates: ${elapsed}ms, ${batchCalls} batched tasks)`);
     } finally {
-      exifService.readFileTags = origReadFileTags;
+      exifService.readGroupedTagsBatch = origBatch; exifService.readGroupedTags = origOne;
     }
   });
 

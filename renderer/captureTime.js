@@ -90,20 +90,44 @@ const CaptureTime = (() => {
     return null;
   }
 
+  /** 0 dated · 1 still being read · 2 read, but no usable capture date (uncertain / unavailable). */
+  function _rank(file) {
+    const c = file && file.capture;
+    if (!c) return 1;
+    return c.status === 'dated' && sortMs(file) != null ? 0 : 2;
+  }
+
+  /** Natural file-name order ("IMG_9" before "IMG_10"), then the full path — deterministic for equal names. */
+  function _natural(a, b) {
+    const n = String(a.name || '').localeCompare(String(b.name || ''), undefined, { numeric: true, sensitivity: 'base' });
+    if (n) return n;
+    const pa = String(a.path || ''), pb = String(b.path || '');
+    return pa < pb ? -1 : pa > pb ? 1 : 0;
+  }
+
   /**
-   * Date comparator: dated files by capture time; files without one after them (pending ones by their
-   * provisional filesystem time, which is never displayed), then by name. `dir` is 'asc' | 'desc'.
+   * Date comparator (Import Workspace, Sort Dump and Sort QMZ Photos): dated files by their capture wall clock
+   * (subseconds kept); equal times by natural name, then path. Files without a final capture time never mix
+   * into that chronology: in either direction they follow it — first those still being read, then those whose
+   * metadata gives no usable capture date — each by natural name. A filesystem time is never a sort key.
+   * `dir` is 'asc' | 'desc' (it reverses the chronology and its ties, never the placement of undated files).
    */
   function compare(a, b, dir) {
-    const ta = sortMs(a), tb = sortMs(b);
-    if (ta != null && tb != null && ta !== tb) return dir === 'asc' ? ta - tb : tb - ta;
-    if ((ta == null) !== (tb == null)) return ta == null ? 1 : -1;
-    if (ta == null && !a.capture && !b.capture) {
-      const ma = Date.parse(a.modifiedAt) || 0, mb = Date.parse(b.modifiedAt) || 0;
-      if (ma !== mb) return dir === 'asc' ? ma - mb : mb - ma;
+    const ra = _rank(a), rb = _rank(b);
+    if (ra !== rb) return ra - rb;
+    if (ra === 0) {
+      const d = sortMs(a) - sortMs(b) || _natural(a, b);
+      return dir === 'desc' ? -d : d;
     }
-    const n = String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' });
-    return dir === 'asc' ? n : -n;
+    return _natural(a, b);
+  }
+
+  /** The effective sort key of one file (diagnostics: why it sits where it does). */
+  function sortKey(file) {
+    const c = file && file.capture;
+    return { rank: _rank(file), group: ['dated', 'reading', 'no-capture-date'][_rank(file)], ms: sortMs(file),
+      local: c && c.status === 'dated' ? c.local : null, offset: c && c.offset || null, source: c && c.source || null,
+      status: c ? c.status : 'pending', reason: c && c.reason || null };
   }
 
   /** Updates the visible date labels of files just read, without re-rendering the grid. */
@@ -169,7 +193,7 @@ const CaptureTime = (() => {
   }
 
   return {
-    ensure, label, title, cellHtml, sortMs, compare, groupKey, groupLabel,
+    ensure, label, title, cellHtml, sortMs, compare, sortKey, groupKey, groupLabel,
     get busy() { return running || queue.length > 0; },
     /** Nothing being read and no re-sort pending (tests wait for this before comparing renders). */
     get settled() { return !running && !queue.length && !resortTimer; },

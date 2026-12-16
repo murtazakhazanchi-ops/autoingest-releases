@@ -316,6 +316,40 @@ function _photographerSuggestion(job) {
   return value;
 }
 
+/**
+ * RC.16 correction (Part E) — the camera-based photographer suggestion for the MAIN window's Import Workspace, from
+ * the very same card assessment and suggestion rules as the menu-bar Event Dump (no second matcher, no extra scan).
+ * `sourceRoot` is the folder the workspace imports from; it matches the attached card whose mountpoint contains it.
+ * `preselect` names a photographer the workspace may put into its photographer field for the operator to confirm —
+ * ONLY when the association is confirmed AND the card's photos all come from that one identified camera (no second
+ * camera, no unidentified or conflicting files). Anything else is shown, never selected. Names only; no identifier,
+ * path or serial leaves this function. Never throws.
+ * @param {string} sourceRoot
+ * @returns {{ state: 'assessing'|'ready'|'none', status: string, reason: string|null,
+ *             candidates: Array<{ name: string, basis: string }>, preselect: string|null,
+ *             cameras: number, unidentified: number, progress: { done: number, total: number }|null }}
+ */
+function photographerSuggestionForSource(sourceRoot) {
+  const none = (reason) => ({ state: 'none', status: 'unknown', reason, candidates: [], preselect: null, cameras: 0, unidentified: 0, progress: null });
+  try {
+    if (typeof sourceRoot !== 'string' || !sourceRoot) return none('no-source');
+    if (!_assessor) return none('card-assessment-off');
+    const latest = _monitor ? _monitor.getLatest() : null;
+    const norm = (p) => require('path').resolve(p);
+    const root = norm(sourceRoot);
+    const card = ((latest && latest.cards) || []).find(c => c && c.mountpoint && (root === norm(c.mountpoint) || root.startsWith(norm(c.mountpoint) + require('path').sep)));
+    if (!card) return none('not-a-card');
+    const job = _assessor.get(card.sourceId);
+    if (!job) return { ...none('assessing'), state: 'assessing' };
+    if (job.state !== 'complete' || !job.cameras) {
+      return { ...none('assessing'), state: 'assessing', progress: { done: (job.done || 0) + (job.idDone || 0), total: (job.total || 0) + (job.idTotal || 0) } };
+    }
+    return require('./companionPhotographerSuggestion').importWorkspaceView(_photographerSuggestion(job), job.cameras);
+  } catch {
+    return none('suggestion-failed');
+  }
+}
+
 function _snapshot() {
   const snap = buildSnapshot(_monitor ? _monitor.getLatest() : null, new Date(), _assessmentView);
   _ejectNotices = _ejectNotices.filter(n => Date.now() - n.at < EJECT_NOTICE_MS);
@@ -1258,5 +1292,5 @@ function isImportRunning() { return !!(_imports && _imports.isRunning()); }
  *  their transaction hooks; this stays as a stable observation point and does nothing itself. */
 function notifyImportProgress(progress) { void progress; }
 
-module.exports = { init, shutdown, showPopup, hidePopup, togglePopup, getDiagnostics, findAssessedRecords, isImportRunning, notifyImportProgress,
+module.exports = { init, shutdown, showPopup, hidePopup, togglePopup, getDiagnostics, findAssessedRecords, isImportRunning, notifyImportProgress, photographerSuggestionForSource,
   _test: { metadataView: _viewOf, acknowledge: _acknowledge } };

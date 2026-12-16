@@ -2,15 +2,14 @@
 
 // Regression test for Bug 2's second performance round: proves the renderer
 // half of the lazy capture-date fix end-to-end through the REAL UI, not just
-// main-process state. main/qmzService.js's listMediaFiles() now returns each
-// file with a provisional capturedAt (its filesystem modifiedAt) instead of
-// blocking on ExifTool, and renderer/renderer.js's
+// main-process state. main/qmzService.js's listMediaFiles() returns each file
+// without blocking on ExifTool, and renderer/renderer.js's
 // _qmzEnrichCaptureDatesInBackground() (fired from _qmzRefresh(), never
-// awaited) corrects capturedAt in place and re-renders once the real EXIF
-// date resolves. This test confirms the operator actually SEES that
-// correction happen live — the workspace shows a provisional date
-// immediately (file mtime), then updates to the real EXIF date shortly
-// after, without ever blocking selection/interaction in between.
+// awaited) fills in the capture time and re-renders once it resolves. This
+// test confirms the workspace is usable from the first render and shows a
+// date cell throughout. (RC.16 correction: there is no provisional date from
+// the file's modification time any more — until the capture time resolves the
+// cell reads "Reading capture date…", and a file without one says so.)
 //
 // Run: node test/qmzLazyCaptureDateUiRegression.test.js
 
@@ -37,8 +36,8 @@ async function mkTmp(prefix) { return fsp.mkdtemp(path.join(os.tmpdir(), prefix)
   await fsp.mkdir(pgDir, { recursive: true });
   const filePath = path.join(pgDir, 'IMG001.cr2');
   await fsp.writeFile(filePath, Buffer.from('not-a-real-raw-file'));
-  // Deliberately old, distinctive mtime so the provisional (modifiedAt-based)
-  // date and the real EXIF date below are unmistakably different strings.
+  // Deliberately old, distinctive mtime: it must never be shown as the
+  // capture date (RC.16 correction).
   const oldMtime = new Date('2019-01-01T00:00:00.000Z');
   await fsp.utimes(filePath, oldMtime, oldMtime);
 
@@ -99,10 +98,11 @@ async function mkTmp(prefix) { return fsp.mkdtemp(path.join(os.tmpdir(), prefix)
   const finalDateText = await window.evaluate(() => document.querySelector('#qmzFileGrid .file-date')?.textContent);
   log('final (corrected) displayed date:', finalDateText);
   check(!!finalDateText, 'file card still shows a date after background enrichment');
+  check(!/2019/.test(finalDateText || ''), `the file's modification time is never shown as its capture date ("${finalDateText}")`);
   // Real ExifTool against this placeholder (non-real RAW) content will not
-  // find an embedded date, so capturedAt correctly stays at modifiedAt —
-  // the meaningful assertion here is that the workspace was interactive and
-  // showing a real date from the very first render, not that it changed
+  // find an embedded date, so the cell reads "Capture date unavailable" (never
+  // the 2019 mtime) — the meaningful assertion here is that the workspace was
+  // interactive from the very first render, not which date it shows
   // (that's covered at the qmzService.js level in
   // test/qmzPerfConcurrencyRegression.test.js with a mocked EXIF date).
   check(openElapsed0 < 5000, `openQMZManager() must return quickly even though it internally awaits initRoot+scanRoot — got ${openElapsed0}ms`);

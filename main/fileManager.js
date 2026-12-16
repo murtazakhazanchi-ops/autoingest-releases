@@ -24,6 +24,7 @@ const { log } = require('../services/logger');
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
+const { hashForEvidence } = require('../services/sourceCleanupEvidence');
 const ENABLE_CHECKSUM = false; // set true to enable SHA-256 post-copy verification
 const MAX_RETRIES     = 1;     // retry a failed copy once before marking as failed
 
@@ -735,12 +736,16 @@ async function copyFileJobs(fileJobs, onProgress, hooks = null) {
 
         await verifyFile(job.src, _attempt.dest, fileSize);
         await commitPartial(resolved.destPath);
+        // RC.16 correction: the source's SHA-256 while its bytes are still in memory from the copy (Source Cleanup's
+        // import evidence — Move to Trash then compares the archive copy with it instead of re-reading the card).
+        // null when the file changed under the read or is very large; cleanup then verifies that file in full.
+        const srcHash = await hashForEvidence(job.src);
 
         // ── Success ──────────────────────────────────────────────────────────────
         copied++;
         completedCount++;
         completedBytes += fileSize;
-        copiedFiles.push({ src: job.src, dest: resolved.destPath, size: fileSize, copyVerified: true });
+        copiedFiles.push({ src: job.src, dest: resolved.destPath, size: fileSize, copyVerified: true, ...(srcHash ? { srcHash } : {}) });
         const { eta, speedBps } = getSpeedAndEta();
 
         if (resolved.action === 'rename') {

@@ -4181,6 +4181,9 @@ ipcMain.handle('sourceCleanup:run', async (_e, { reviewId } = {}) => {
   return sourceCleanup.run(reviewId, { onProgress: (p) => { if (w && !w.isDestroyed()) w.webContents.send('sourceCleanup:progress', { phase: 'run', ...p }); } });
 });
 ipcMain.handle('sourceCleanup:history', async () => sourceCleanup.history(20));
+// RC.16 correction (Part E): the Import Workspace's camera-based photographer suggestion — the menu-bar companion's
+// own card assessment and suggestion rules (companionService.photographerSuggestionForSource). Names only.
+ipcMain.handle('photographer:suggestForSource', async (_e, { sourceRoot } = {}) => companionService.photographerSuggestionForSource(typeof sourceRoot === 'string' ? sourceRoot : ''));
 ipcMain.handle('sourceCleanup:checkAgain', async (_e, { runId } = {}) => sourceCleanup.checkAgain(runId));
 app.whenReady().then(() => {
   sourceCleanup.recover().catch(err => log(`[source-cleanup] recovery failed: ${err.message}`));

@@ -99,4 +99,23 @@ function suggestForCard({ records, assessed, registry, listNames }) {
   return { status: anyStrong && only.basis === 'confirmed' ? 'confirmed' : 'observed', reason: null, candidates };
 }
 
-module.exports = { suggestForCard, MAX_CANDIDATES };
+/**
+ * RC.16 correction (Part E) — what the main window's Import Workspace may do with a card's suggestion.
+ * `preselect` (the photographer field may be filled for the operator to check) ONLY when the association is confirmed,
+ * names exactly one photographer, and every photo on the card comes from that one identified camera: no second
+ * camera group, no unidentified or conflicting files. Otherwise the candidates are shown, never selected.
+ * @param {{ status: string, reason?: string|null, candidates: Array<{ name: string, basis: string }> }} value  suggestForCard()
+ * @param {{ groups?: any[], unknown?: any[], conflicts?: any[] }|null} cameras  the card's camera assessment
+ */
+function importWorkspaceView(value, cameras) {
+  const v = value && typeof value === 'object' ? value : { status: 'unknown', candidates: [] };
+  const c = cameras && typeof cameras === 'object' ? cameras : {};
+  const groups = Array.isArray(c.groups) ? c.groups.length : 0;
+  const unidentified = (Array.isArray(c.unknown) ? c.unknown.length : 0) + (Array.isArray(c.conflicts) ? c.conflicts.length : 0);
+  const candidates = (Array.isArray(v.candidates) ? v.candidates : []).map(x => ({ name: x.name, basis: x.basis }));
+  const preselect = v.status === 'confirmed' && groups === 1 && unidentified === 0 && candidates.length === 1 && candidates[0].basis === 'confirmed'
+    ? candidates[0].name : null;
+  return { state: 'ready', status: v.status || 'unknown', reason: v.reason || null, candidates, preselect, cameras: groups, unidentified, progress: null };
+}
+
+module.exports = { suggestForCard, importWorkspaceView, MAX_CANDIDATES };
