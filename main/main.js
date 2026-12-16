@@ -321,8 +321,8 @@ function _registerRecoveryFailureAlert() {
     _recoveryAlertOpen = true;
     const box = interrupted ? {
       message: 'Metadata may be incomplete for an earlier import',
-      detail: `AutoIngest quit before it finished writing metadata for ${count === 1 ? 'one import' : `${count} imports`} whose recovery record could not be saved, so that metadata will not resume by itself. `
-        + 'Run Metadata Audit for the event shown in the menu-bar companion, then dismiss the notice there.',
+      detail: `${count === 1 ? 'One earlier import was' : `${count} earlier imports were`} writing metadata without a recovery record and did not finish cleanly (AutoIngest quit, or some files failed), so that metadata will not be completed by itself. `
+        + 'Run Metadata Audit for the event shown in the menu-bar companion before dismissing the notice there.',
     } : {
       message: 'Metadata recovery record could not be saved',
       detail: `AutoIngest could not save the record it uses to resume metadata after a crash (${code || 'error'}). `

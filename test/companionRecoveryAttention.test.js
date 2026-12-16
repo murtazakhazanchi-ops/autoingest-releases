@@ -43,4 +43,13 @@ t('a batch interrupted without its recovery record (previous session) is attenti
   assert.equal(v.attention, 1);
   assert.deepEqual(v.interrupted, [{ batchId: 'c1', eventId: 'E', total: 3 }]);
 });
+t('a batch whose restart notice could not be saved stays listed after Metadata Management is opened', () => {
+  const q = { ...base, active: 1, done: 1, total: 4, unprotectedBatches: ['n1'], unprotectedActive: 1, markerNotSaved: [{ batchId: 'n1', eventId: 'E', finished: false }] };
+  const acked = new Set();
+  _test.acknowledge(q, acked);
+  const v = _test.metadataView(q, acked);
+  assert.deepEqual(v.markerNotSaved, [{ batchId: 'n1', eventId: 'E', finished: false }]);
+  assert.equal(v.unprotected, 1, 'the bar still says recovery record not saved while it writes');
+  assert.deepEqual(_test.metadataView(base, new Set()).markerNotSaved, [], 'older summaries: empty list');
+});
 console.log(`companionRecoveryAttention: ${pass} passed`);

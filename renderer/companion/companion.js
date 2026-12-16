@@ -633,7 +633,8 @@
     $('bg-bar').onclick = () => { api.openMetadataManagement(); };
     const more = $('bg-more');
     const interrupted = (snapshot.metadata && snapshot.metadata.interrupted) || [];
-    const hasDetails = items.length + queue.length + ejects.length + interrupted.length > 0;
+    const markerNotSaved = (snapshot.metadata && snapshot.metadata.markerNotSaved) || [];
+    const hasDetails = items.length + queue.length + ejects.length + interrupted.length + markerNotSaved.length > 0;
     more.hidden = !hasDetails;
     more.setAttribute('aria-expanded', bgOpen.v && hasDetails ? 'true' : 'false');
     more.onclick = () => { bgOpen.v = !bgOpen.v; renderBackground(snap); };
@@ -641,18 +642,23 @@
     ul.hidden = !(bgOpen.v && hasDetails);
     const li = (text, state) => { const e = document.createElement('li'); e.textContent = text; e.dataset.state = state; return e; };
     const META_DONE = { completed: 'metadata written', 'completed-with-errors': 'metadata needs attention — see Metadata Audit', partial: 'partly imported — open AutoIngest', failed: 'import failed — open AutoIngest', cancelled: 'cancelled' };
-    // An earlier session's batch that was writing without a recovery record when AutoIngest quit: stays until
-    // the operator has checked it and dismisses it here (opening Metadata Management does not clear it).
+    // An earlier session's batch that wrote without a recovery record and did not finish cleanly: stays until the
+    // operator dismisses it here (opening Metadata Management or a later successful batch does not clear it).
+    // Dismissing records only that the notice was read — never that an audit passed.
     const interruptedItem = (n) => {
-      const e = li(`${n.eventId || 'An earlier import'} — metadata may be incomplete: AutoIngest quit before it finished and it had no recovery record. Run Metadata Audit for this event. `, 'attention');
+      const why = n.outcome === 'failed'
+        ? `${plural(n.failed || 0, 'file')} failed and it had no recovery record, so they will not be retried by itself`
+        : 'AutoIngest quit before it finished and it had no recovery record';
+      const e = li(`${n.eventId || 'An earlier import'} — metadata may be incomplete: ${why}. Run Metadata Audit for this event before dismissing. `, 'attention');
       const btn = document.createElement('button');
-      btn.type = 'button'; btn.className = 'bg-dismiss'; btn.textContent = 'Audit done — dismiss';
+      btn.type = 'button'; btn.className = 'bg-dismiss'; btn.textContent = 'Dismiss notice';
       btn.onclick = async (ev) => { ev.stopPropagation(); btn.disabled = true; const r = await api.dismissRecoveryNotice(n.batchId); if (!r || !r.ok) btn.disabled = false; };
       e.appendChild(btn);
       return e;
     };
     ul.replaceChildren(
       ...interrupted.map(interruptedItem),
+      ...markerNotSaved.map(n => li(`${n.eventId || 'This import'} — the restart notice for this import could not be saved to disk, so if AutoIngest quits before its metadata finishes the next launch cannot report it. ${n.finished ? 'If AutoIngest quit since, run' : 'Keep AutoIngest open; if it quits, run'} Metadata Audit for this event.`, 'attention')),
       ...items.map(b => li(`${b.sourceLabel} → ${b.events.map(e => e.eventId).join(', ')} · ${b.state === 'pending' ? `metadata ${b.metadata.done.toLocaleString()}/${b.metadata.total.toLocaleString()}` : (META_DONE[b.state] || b.state)}${b.recoveryUnprotected ? ' · recovery record was not saved' : ''}`, b.recoveryUnprotected ? 'attention' : b.state)),
       ...queue.map(q => li(`${q.sourceLabel} · queued #${q.position} → ${q.events.join(', ')}`, 'queued')),
       ...ejects.map(e => li(`${e.label} — ${e.message}`, 'ejected')));

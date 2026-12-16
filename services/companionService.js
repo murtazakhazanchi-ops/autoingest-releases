@@ -111,8 +111,10 @@ function _viewOf(q, acked) {
   if (!q) return null;
   const interrupted = Array.isArray(q.interruptedUnprotected) ? q.interruptedUnprotected.map(v => ({ ...v })) : [];
   const attention = [..._attentionIds(q)].filter(id => !acked.has(id)).length + interrupted.length;
+  // Batches whose restart notice itself could not be saved: listed for the session, never acknowledged away.
+  const markerNotSaved = Array.isArray(q.markerNotSaved) ? q.markerNotSaved.map(v => ({ ...v })) : [];
   return { active: q.active || 0, queued: q.queued || 0, done: q.done || 0, total: q.total || 0, attention,
-    unprotected: q.unprotectedActive || 0, interrupted, ran: (q.batches || 0) > 0 || interrupted.length > 0 };
+    unprotected: q.unprotectedActive || 0, interrupted, markerNotSaved, ran: (q.batches || 0) > 0 || interrupted.length > 0 };
 }
 function _acknowledge(q, acked) {
   if (q) for (const id of _attentionIds(q)) acked.add(id);

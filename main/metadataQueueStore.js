@@ -277,12 +277,47 @@ function _markerPath(batchId) {
   return path.join(unprotectedDir(), `${batchId}.json`);
 }
 /** @param {string} batchId @param {{ total?: number, eventId?: string|null, at?: string }} info */
-async function markUnprotected(batchId, info = {}) {
+/**
+ * Flushes a file's contents, or a directory's entries, to stable storage. On macOS, Node's fsync
+ * (libuv) issues F_FULLFSYNC, falling back to F_BARRIERFSYNC and then plain fsync(2) on file
+ * systems that do not support it — so the guarantee is only as strong as the volume allows.
+ * Windows cannot open a directory for fsync; there the rename itself is the commit point.
+ */
+async function _syncPath(p, { dir = false } = {}) {
+  if (dir && process.platform === 'win32') return;
+  const fh = await fsp.open(p, 'r');
+  try { await fh.sync(); } finally { await fh.close(); }
+}
+
+/**
+ * Writes a marker durably: temporary file (flushed) → rename → containing folder flushed.
+ * Only used when a batch's recovery record has already failed, so normal imports pay nothing.
+ */
+async function _writeMarker(batchId, data) {
   const dest = _markerPath(batchId);
-  await _ensureDir(unprotectedDir());
+  const dir = unprotectedDir();
+  await _ensureDir(dir);
   const tmp = dest + '.tmp';
-  await fsp.writeFile(tmp, JSON.stringify({ batchId, total: info.total || 0, eventId: info.eventId || null, at: info.at || new Date().toISOString() }), 'utf8');
+  const fh = await fsp.open(tmp, 'w');
+  try {
+    await fh.writeFile(JSON.stringify(data), 'utf8');
+    await fh.sync();
+  } finally { await fh.close(); }
   await fsp.rename(tmp, dest);
+  await _syncPath(dir, { dir: true });
+}
+
+/** A batch writing without its recovery record: reported at the next launch unless it finishes cleanly. */
+async function markUnprotected(batchId, info = {}) {
+  await _writeMarker(batchId, { batchId, total: info.total || 0, eventId: info.eventId || null, at: info.at || new Date().toISOString() });
+}
+
+/**
+ * The batch finished but some files failed: they cannot be retried after a restart (no recovery
+ * record), so the marker is kept — with the outcome — until the operator dismisses the notice.
+ */
+async function markUnprotectedFailed(batchId, info = {}) {
+  await _writeMarker(batchId, { batchId, total: info.total || 0, eventId: info.eventId || null, at: info.at || new Date().toISOString(), outcome: 'failed', failed: info.failed || 0 });
 }
 async function clearUnprotected(batchId) {
   await fsp.rm(_markerPath(batchId), { force: true });
@@ -303,6 +338,7 @@ async function listUnprotected() {
 
 module.exports = {
   markUnprotected,
+  markUnprotectedFailed,
   clearUnprotected,
   listUnprotected,
   queueDir,

@@ -604,11 +604,25 @@ const MANIFEST_RETRY_DELAY_MS = 500;
 let _recoveryFailureHandler = null;
 function setRecoveryFailureHandler(fn) { _recoveryFailureHandler = typeof fn === 'function' ? fn : null; }
 
-/** The batch finished: its unprotected marker is no longer needed (cleared after it was written). */
-function _clearUnprotectedMarker(batchId, batch) {
+function _unprotectedMarkerFailed(batchId, batch, err) {
+  batch.unprotectedMarkerError = (err && err.code) || 'error';
+  log(`[exifService] unprotected-batch marker not saved (${batch.unprotectedMarkerError})`);
+  return false;
+}
+
+/**
+ * The batch finished. Cleanly: its unprotected marker is no longer needed (removed after it was
+ * written). With failed files: those cannot be retried after a restart, so the marker is kept,
+ * rewritten with the outcome, until the operator dismisses the notice at a later launch.
+ */
+function _settleUnprotectedMarker(batchId, batch) {
+  const failed = batch.failed;
   batch.unprotectedCleared = Promise.resolve(batch.unprotectedMarker)
-    .then(() => queueStore.clearUnprotected(batchId))
-    .catch((err) => log(`[exifService] unprotected-batch marker not removed (${err.code || 'error'})`));
+    .then(() => (failed > 0
+      ? queueStore.markUnprotectedFailed(batchId, { total: batch.total, eventId: batch.unprotectedEventId, failed })
+        .catch((err) => { _unprotectedMarkerFailed(batchId, batch, err); })
+      : queueStore.clearUnprotected(batchId)
+        .catch((err) => log(`[exifService] unprotected-batch marker not removed (${err.code || 'error'})`))));
 }
 /** Test hook: resolves once a finished batch's marker has been removed. */
 function _unprotectedMarkerSettled(batchId) {
@@ -623,7 +637,8 @@ async function loadInterruptedUnprotected() {
   let found = 0;
   for (const m of await queueStore.listUnprotected()) {
     if (_batches.has(m.batchId) || _interruptedUnprotected.has(m.batchId)) continue;
-    _interruptedUnprotected.set(m.batchId, { batchId: m.batchId, eventId: m.eventId || null, total: m.total || 0 });
+    _interruptedUnprotected.set(m.batchId, { batchId: m.batchId, eventId: m.eventId || null, total: m.total || 0,
+      outcome: m.outcome === 'failed' ? 'failed' : 'interrupted', failed: m.failed || 0 });
     found++;
   }
   if (found > 0) {
@@ -1019,10 +1034,11 @@ function applyBatch(batchId, copiedFiles, context, emitFn) {
     const manifest = await manifestWritten;
     if (!manifest.ok) {
       batch.recoveryUnprotected = true;
-      // Durable: if AutoIngest quits before this batch finishes, the next launch still reports it.
-      batch.unprotectedMarker = queueStore.markUnprotected(batchId, {
-        total: batch.total, eventId: context.eventJsonPath ? path.basename(path.dirname(context.eventJsonPath)) : null,
-      }).then(() => true, (err) => { log(`[exifService] unprotected-batch marker not saved (${err.code || 'error'})`); return false; });
+      batch.unprotectedEventId = context.eventJsonPath ? path.basename(path.dirname(context.eventJsonPath)) : null;
+      // Durable (flushed): if AutoIngest quits before this batch finishes, the next launch still reports it.
+      // If even this marker cannot be saved, the companion says so for this batch — never only a log line.
+      batch.unprotectedMarker = queueStore.markUnprotected(batchId, { total: batch.total, eventId: batch.unprotectedEventId })
+        .then(() => true, (err) => _unprotectedMarkerFailed(batchId, batch, err));
       _raiseRecoveryFailure({ batchId, code: manifest.code, total: batch.total });
       if (emitFn) emitFn({ batchId, event: 'recovery_unprotected', code: manifest.code, total: batch.total });
     }
@@ -1092,7 +1108,7 @@ function applyBatch(batchId, copiedFiles, context, emitFn) {
             });
           }
           log(`[exifService] Batch ${batchId} complete — ${batch.done} ok, ${batch.skipped} skipped, ${batch.failed} failed`);
-          if (batch.recoveryUnprotected) _clearUnprotectedMarker(batchId, batch);
+          if (batch.recoveryUnprotected) _settleUnprotectedMarker(batchId, batch);
 
           if (batch.failed > 0) {
             const failedFiles = batch.files.filter(f => f.status === 'error');
@@ -1238,6 +1254,7 @@ function queueSummary() {
   let active = 0, queued = 0, done = 0, total = 0, unprotectedActive = 0;
   const failedBatches = [];
   const unprotectedBatches = [];
+  const markerNotSaved = [];
   for (const [id, b] of _batches) {
     if (!b) continue;
     const handled = b.done + b.skipped + b.failed;
@@ -1250,8 +1267,9 @@ function queueSummary() {
     }
     if (b.failed > 0) failedBatches.push(id);
     if (b.recoveryUnprotected) unprotectedBatches.push(id);
+    if (b.unprotectedMarkerError) markerNotSaved.push({ batchId: id, eventId: b.unprotectedEventId || null, finished: handled >= b.total });
   }
-  return { active, queued, done, total, failedBatches, unprotectedBatches, unprotectedActive,
+  return { active, queued, done, total, failedBatches, unprotectedBatches, unprotectedActive, markerNotSaved,
     interruptedUnprotected: [..._interruptedUnprotected.values()].map(v => ({ ...v })), batches: _batches.size };
 }
 

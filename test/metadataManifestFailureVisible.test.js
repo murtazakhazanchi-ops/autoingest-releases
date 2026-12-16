@@ -86,7 +86,7 @@ function run(batchId, list) {
     assert.equal(alerts[0].interrupted, true);
     assert.equal(alerts[0].count, 1);
     let q = exifService.queueSummary();
-    assert.deepEqual(q.interruptedUnprotected, [{ batchId: 'crashed-1', eventId: '1448-02-10 Waaz', total: 40 }]);
+    assert.deepEqual(q.interruptedUnprotected, [{ batchId: 'crashed-1', eventId: '1448-02-10 Waaz', total: 40, outcome: 'interrupted', failed: 0 }]);
     // a later successful batch does not clear it
     await run(`after-${Date.now()}`, await files(path.join(root, 'd'), 1));
     assert.equal(exifService.queueSummary().interruptedUnprotected.length, 1, 'still reported after another batch succeeded');
@@ -98,6 +98,48 @@ function run(batchId, list) {
     assert.equal(q.interruptedUnprotected.length, 0);
     assert.deepEqual(await queueStore.listUnprotected(), [], 'dismissal removes the marker');
     assert.equal(await exifService.dismissInterruptedUnprotected('../../etc'), false, 'unknown ids are refused');
+  });
+
+  await t('an unprotected batch that finishes with failed files keeps its marker (outcome "failed") for the next launch', async () => {
+    alerts.length = 0;
+    queueStore.writeManifestOnce = async () => { const e = new Error('no space left on device'); e.code = 'ENOSPC'; throw e; };
+    const dir = path.join(root, 'ro');
+    const list = await files(dir, 2);
+    await fsp.chmod(dir, 0o555); // the RAW files' XMP sidecars cannot be created → those files fail
+    const id = `failfiles-${Date.now()}`;
+    let done;
+    try { done = (await run(id, list)).find(e => e.event === 'batch_complete'); } finally { await fsp.chmod(dir, 0o755); }
+    assert.ok(done.failed > 0, `files failed (${done.failed})`);
+    await exifService._unprotectedMarkerSettled(id);
+    const m = (await queueStore.listUnprotected()).find(x => x.batchId === id);
+    assert.ok(m, 'marker kept');
+    assert.equal(m.outcome, 'failed');
+    assert.equal(m.failed, done.failed);
+    // what the next launch sees
+    queueStore.writeManifestOnce = orig;
+    const before = exifService.queueSummary().interruptedUnprotected.length;
+    await exifService.loadInterruptedUnprotected();
+    assert.equal(exifService.queueSummary().interruptedUnprotected.length, before, 'not reported again in the session that still holds the batch');
+    await queueStore.clearUnprotected(id);
+  });
+
+  await t('if even the restart marker cannot be saved, the warning still shows and the batch is listed as not persisted', async () => {
+    alerts.length = 0;
+    queueStore.writeManifestOnce = async () => { const e = new Error('no space left on device'); e.code = 'ENOSPC'; throw e; };
+    const origMark = queueStore.markUnprotected;
+    queueStore.markUnprotected = async () => { const e = new Error('read-only file system'); e.code = 'EROFS'; throw e; };
+    const id = `nomarker-${Date.now()}`;
+    try {
+      const events = await run(id, await files(path.join(root, 'nm'), 2));
+      assert.equal(alerts.length, 1, 'operator warning still raised');
+      assert.ok(events.some(e => e.event === 'recovery_unprotected'));
+      await exifService._unprotectedMarkerSettled(id);
+      const q = exifService.queueSummary();
+      assert.ok(q.unprotectedBatches.includes(id), 'still reported as without recovery record');
+      const nm = q.markerNotSaved.find(x => x.batchId === id);
+      assert.ok(nm, 'listed as restart notice not saved');
+      assert.equal(nm.finished, true);
+    } finally { queueStore.markUnprotected = origMark; queueStore.writeManifestOnce = orig; }
   });
 
   await t('one transient failure is retried silently and the manifest lands', async () => {
@@ -119,7 +161,7 @@ function run(batchId, list) {
     const events = await run(`ok-${Date.now()}`, await files(path.join(root, 'c'), 2));
     assert.equal(alerts.length, 0);
     assert.ok(!events.some(e => e.event === 'recovery_unprotected'));
-    assert.equal(exifService.queueSummary().unprotectedBatches.filter(b => !b.startsWith('fail-')).length, 0, 'healthy and retried batches are never reported');
+    assert.equal(exifService.queueSummary().unprotectedBatches.filter(b => !/^(fail-|failfiles-|nomarker-)/.test(b)).length, 0, 'healthy and retried batches are never reported');
   });
 
   queueStore.writeManifestOnce = orig;
