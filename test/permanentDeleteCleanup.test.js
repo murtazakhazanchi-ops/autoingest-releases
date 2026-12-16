@@ -379,5 +379,54 @@ const journals = async (env) => {
     assert.ok(srcs2.every(p => fs.existsSync(p)), 'every source file stays');
   });
 
+  // RC.17 negative control for the import-time hash fast path (services/sourceCleanupEligibility.assess). A card file
+  // whose MIDDLE changes after the import while its size, modification time and first/last 64 KB stay the same has
+  // the same identity and fingerprint, so the Trash review trusts its import-time SHA-256 (known limitation: the card
+  // file itself is not re-read for a recoverable Trash move; the archive copy that is kept is the verified original).
+  // Delete Permanently never uses that hash: it re-reads both sides in full and KEEPS the file.
+  await t('RC.17: a mid-file change that keeps size, time and the first/last 64 KB can never authorize Delete Permanently; the Trash fast path is the documented limitation', async () => {
+    const env = await setup();
+    const N = 512 * 1024;   // the change at N/2 is far outside both 64 KB fingerprint windows
+    const raw = await put(env.card, 'DCIM/100/IMG_0001.CR3', bytes(1, N));
+    const jpg = await put(env.card, 'DCIM/100/IMG_0001.JPG', bytes(101, N));
+    const other = await put(env.card, 'DCIM/100/IMG_0002.CR3', bytes(2, N));
+    const files = [];
+    for (const src of [raw, jpg, other]) {
+      const d = destOf(env, src); await fsp.mkdir(path.dirname(d), { recursive: true }); await fsp.copyFile(src, d);
+      files.push({ src, dest: d, size: fs.statSync(src).size, srcHash: await evidence.hashForEvidence(src) });
+    }
+    const rec = await evidence.recordBatch(env.userData, { batchId: 'imp-mid', importMode: 'direct', eventPath: path.join(env.archive, 'Coll', 'Event'), destination: 'dump', sourceRoot: env.card, files });
+    assert.equal(rec.ok, true);
+    const ev = await evidence.forSource(env.userData, env.card);
+    assert.ok(typeof ev.get(raw).src_sha256 === 'string', 'the import recorded the card file\'s SHA-256');
+    const fpBefore = await evidence.fingerprint(raw);
+    const st = fs.statSync(raw);
+    const buf = Buffer.from(fs.readFileSync(raw)); buf[N / 2] ^= 0xff;
+    await fsp.writeFile(raw, buf); await fsp.utimes(raw, st.atime, st.mtime);
+    const st2 = fs.statSync(raw);
+    assert.equal(st2.size, st.size); assert.equal(Math.round(st2.mtimeMs), Math.round(st.mtimeMs));
+    assert.equal(await evidence.fingerprint(raw), fpBefore, 'same first/last 64 KB fingerprint');
+    assert.notEqual(await sha(raw), ev.get(raw).src_sha256, 'but different content');
+
+    // Delete Permanently: full re-verification at review AND right before the unlink → the changed RAW (and its JPEG) stay
+    const svc = service(env);
+    const rvd = await svc.review(env.card, { separateMethods: true });
+    const r = await svc.run(rvd.reviewId, { method: 'delete', confirmDelete: true });
+    assert.equal(r.ok, true);
+    assert.ok(fs.existsSync(raw), 'the changed RAW is NOT permanently deleted');
+    assert.ok(fs.existsSync(jpg), 'its JPEG stays with it (asset kept together)');
+    assert.ok(!fs.existsSync(other), 'the unchanged asset is deleted (control)');
+    assert.equal(r.summary.trashed, 0, 'Delete Permanently never falls back to the Trash');
+    assert.equal(fs.readFileSync(destOf(env, raw)).equals(bytes(1, N)), true, 'archive copy untouched');
+
+    // Move to Trash (recoverable): the fast path accepts it on the import hash — the limitation, made explicit
+    const io = { realpath: (p) => fsp.realpath(p), stat: (p) => fsp.stat(p), fingerprint: evidence.fingerprint, sha256: sha, imageHash: async () => null, canonicalOf: async (e) => ({ path: e.dest }) };
+    const ft = await eligibility.assess({ sourceRoot: env.card, files: [{ path: raw, size: N }], evidence: ev, io: { ...io, full: false } });
+    assert.equal(ft.files[0].eligible, true);
+    assert.match(ft.files[0].via, /^import-hash/, 'Trash review: decided by the import-time hash (card not re-read)');
+    const fd = await eligibility.assess({ sourceRoot: env.card, files: [{ path: raw, size: N }], evidence: ev, io: { ...io, full: true } });
+    assert.equal(fd.files[0].eligible, false, 'the same file under io.full (Delete Permanently) is refused');
+  });
+
   console.log(`permanentDeleteCleanup: ${passed} passed`);
 })();

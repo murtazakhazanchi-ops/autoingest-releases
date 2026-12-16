@@ -24,6 +24,12 @@
 // per-event prepare step (importSessionUI.js _sessPrepareEvent, so both imports route alike), the
 // module's init in the companion block of renderer.js, and three companion channels. The picker /
 // Event Creator it opens is the existing UI, unchanged.
+// RC.17 exception (owner-approved corrections to RC.16): QMZ date cells / sort / timeline use the original capture time
+// through CaptureTime (renderer.js lines listed in RC17_RENDERER) and the Import Workspace photographer field gets the
+// companion's camera-registry suggestion (_attachPhotographerSuggestion + seven .pg-suggest-* rules + one read-only
+// channel, photographer:suggestForSource). Exact lines only; a separate check compares the main window with the
+// published RC.16 tag so a new change is caught even while an inherited check fails. Negative control:
+// test/companionQ1UiFreezeNegativeControl.test.js.
 //
 // Run: node test/companionQ1UiFreeze.test.js [baseRef]   (default origin/stable/0.9)
 
@@ -439,6 +445,180 @@ const EQI4_RENDERER = [
   "+  SourceCleanup.open({ sourceRoot: root, sourceLabel: label });",
   "",
 ];
+// RC.17 (owner-approved corrections to RC.16, AI-RM-016): (1) QMZ shows and sorts by the ORIGINAL capture time
+// through the shared resolver / CaptureTime comparator (no filesystem-time fallback) and (2) the Import Workspace
+// photographer field shows the companion's camera-registry suggestion (_attachPhotographerSuggestion, called from the
+// Event Import and Quick Import confirm modals). These exact lines and nothing else; their own check is further down.
+const RC17_RENDERER = [
+  "-  // file's filesystem modifiedAt as a provisional capturedAt (see",
+  "+  // file without a capture time yet (capture: null — never its filesystem time; see",
+  "-  // once real dates arrive (capturedAt isn't part of the compact command-layer",
+  "+  // once real dates arrive (the capture time isn't part of the compact command-layer",
+  "-// Resolves real EXIF capture dates for every file the just-completed scan",
+  "-// marked capturedAtPending, then corrects them in place and re-renders —",
+  "-// without blocking selection, thumbnails, or sequence assignment, which",
+  "-// never depended on capturedAt (moves/assigns operate on file paths only).",
+  "-// Captures its own target (_qmzData/_qmzRoot) at call time and discards the",
+  "-// result if either changed by the time it resolves (QMZ closed, switched to",
+  "-// a different event, or a newer scan already replaced this data) — never",
+  "-// mutates or re-renders stale state.",
+  "+// Original capture times (main: services/captureTimeResolver.js via qmz:resolveCaptureDates — the same resolver",
+  "+// as the Import Workspace) for every file the just-completed scan marked capturedAtPending, applied in place and",
+  "+// re-rendered, without blocking selection, thumbnails or sequence assignment (none depend on the capture time).",
+  "+// Discarded if QMZ moved on (closed, another event, a newer scan). A rescan (after every move) reuses the times",
+  "+// already read for the same file (path + size + modification time, i.e. the resolver's own cache identity), so",
+  "+// the grid does not fall back to \"reading\" and re-order. A file the read could not answer stays \"unavailable\"",
+  "+// for this scan and is asked again on the next one (main does not remember failed reads).",
+  "+const _qmzCaptureMemo = new Map();   // path|size|modifiedAt → capture result (answers from the file's metadata only)",
+  "+const _QMZ_CAPTURE_MEMO_MAX = 50000;",
+  "+const _qmzCaptureKey = (f) => `${f.path}|${f.size}|${f.modifiedAt || ''}`;",
+  "+function _qmzAllScanFiles(data) {",
+  "+  const out = [];",
+  "+  for (const pg of Object.values(data.unsequenced || {})) out.push(...(pg.files || []));",
+  "+  for (const seq of data.sequences || []) for (const pg of Object.values(seq.photographers || {})) out.push(...(pg.files || []));",
+  "+  for (const pg of Object.values((data.enroute && data.enroute.photographers) || {})) out.push(...(pg.files || []));",
+  "+  return out;",
+  "-  for (const pg of Object.values(targetData.unsequenced)) {",
+  "-    for (const f of pg.files) if (f.capturedAtPending) pending.push(f);",
+  "-  }",
+  "-  for (const seq of targetData.sequences) {",
+  "-    for (const pg of Object.values(seq.photographers)) {",
+  "-      for (const f of pg.files) if (f.capturedAtPending) pending.push(f);",
+  "-    }",
+  "-  }",
+  "+  let reused = 0;",
+  "+  for (const f of _qmzAllScanFiles(targetData)) {",
+  "+    if (!f.capturedAtPending) continue;",
+  "+    const known = _qmzCaptureMemo.get(_qmzCaptureKey(f));",
+  "+    if (known) { f.capture = known; f.capturedAtPending = false; reused++; continue; }",
+  "+    pending.push(f);",
+  "+  // Same task as the scan's own render: no frame is painted in between, so known times never flash as \"reading\".",
+  "+  if (reused) { _renderQMZCenter(); _renderQMZRight(); }",
+  "-    let changed = false;",
+  "-      const resolved = result[f.path];",
+  "-      if (resolved) { f.capturedAt = resolved; changed = true; }",
+  "-    }",
+  "-    if (changed) {",
+  "-      _renderQMZCenter();",
+  "-      _renderQMZRight();",
+  "+      const resolved = result && result[f.path];",
+  "+      f.capture = resolved && typeof resolved === 'object' ? resolved : { status: 'unavailable', reason: 'unreadable' };",
+  "+      if (resolved && !(resolved.status === 'unavailable' && resolved.reason === 'unreadable')) {",
+  "+        if (_qmzCaptureMemo.size >= _QMZ_CAPTURE_MEMO_MAX) _qmzCaptureMemo.delete(_qmzCaptureMemo.keys().next().value);",
+  "+        _qmzCaptureMemo.set(_qmzCaptureKey(f), resolved);",
+  "-  }).catch(() => { /* best-effort background enrichment — files remain fully usable with their provisional date */ });",
+  "+    _renderQMZCenter();",
+  "+    _renderQMZRight();",
+  "+  }).catch(() => {",
+  "+    if (_qmzData !== targetData || _qmzRoot !== targetRoot) return;",
+  "+    for (const f of pending) { f.capturedAtPending = false; f.capture = { status: 'unavailable', reason: 'unreadable' }; }",
+  "+    _renderQMZCenter();",
+  "-      // _validTimeOrEpoch (defined alongside import's own sortGroup) guards against an",
+  "-      // invalid/malformed capturedAt producing NaN, which gives Array.sort unspecified",
+  "-      // behavior rather than a consistent placement; falls back to epoch (oldest).",
+  "-      cmp = _validTimeOrEpoch(a.capturedAt) - _validTimeOrEpoch(b.capturedAt);",
+  "-      if (cmp === 0) cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });",
+  "+      // RC.16 correction: the same original-capture chronology as the Import Workspace (CaptureTime.compare —",
+  "+      // capture wall clock with subseconds, then natural name, then path; files whose capture time is still",
+  "+      // being read or is unavailable follow the chronology, never mixed into it). Never a filesystem time.",
+  "+      return CaptureTime.compare(a, b, _qmzSortDir);",
+  "-            <div class=\"file-date\">${formatDate(file.capturedAt)}</div>",
+  "+            ${(() => { const c = CaptureTime.cellHtml(file, escapeHtml); return `<div class=\"file-date${c.cls}\" title=\"${c.title}\">${c.text}</div>`; })()}",
+  "-      <td class=\"lt-date\">${formatDate(file.capturedAt)}</td>",
+  "+      ${(() => { const c = CaptureTime.cellHtml(file, escapeHtml); return `<td class=\"lt-date${c.cls}\" title=\"${c.title}\">${c.text}</td>`; })()}",
+  "-// Mirrors import's pure groupByTime() (renderer.js) exactly, except it groups",
+  "-// by file.capturedAt instead of file.modifiedAt. Import's own files never set",
+  "-// capturedAt, so import's groupByTime() must stay untouched — this QMZ-local",
+  "-// copy is the safe way to use QMZ's original-capture-date field without ever",
+  "-// risking import's own timeline (which intentionally still groups by mtime).",
+  "+// Timeline groups for QMZ: one per capture hour (camera wall clock), as the Import Workspace timeline.",
+  "+  // Capture wall clock (CaptureTime.groupKey); files without a capture time get their own labelled group.",
+  "-    const date = file.capturedAt ? new Date(file.capturedAt) : new Date(0);",
+  "-    const key  = date.toDateString() + '-' + date.getHours();",
+  "+    const key = CaptureTime.groupKey(file);",
+  "-    const label    = `${datePart}  ·  ${String(hour).padStart(2, '0')}:00`;",
+  "+    const label    = CaptureTime.groupLabel(key) || `${datePart}  ·  ${String(hour).padStart(2, '0')}:00`;",
+  "-    // _qmzGroupByTime groups by capturedAt (EXIF-preferred) — import's own",
+  "-    // groupByTime() groups by modifiedAt and must stay untouched.",
+  "+    // _qmzGroupByTime groups by the original capture hour (CaptureTime.groupKey).",
+  "+      }",
+  "+}",
+  "+  });",
+  "+  }",
+  "+// RC.16 correction (Part E) — camera-based photographer suggestion in the Import Workspace. Main asks the menu-bar",
+  "+// companion's own card assessment and suggestion rules (companionService.photographerSuggestionForSource): the same",
+  "+// registry identities and names as Event Dump, no second matcher, no extra scan of the card. Never replaces a",
+  "+// photographer the operator chose. Fills the field only for a CONFIRMED camera association when every photo on the",
+  "+// card comes from that one identified camera — shown as a suggestion to check, and the operator confirms it by",
+  "+// importing (or changes it). Observed / several / unknown cameras are only shown, never filled in.",
+  "+function _attachPhotographerSuggestion(dd, container, apply) {",
+  "+  const src = activeSource && typeof activeSource.path === 'string' ? activeSource.path : null;",
+  "+  if (!dd || !container || !src || !window.api.photographerSuggestForSource) return;",
+  "+  const hint = document.createElement('div');",
+  "+  hint.className = 'pg-suggest-hint';",
+  "+  hint.setAttribute('role', 'status');",
+  "+  hint.setAttribute('aria-live', 'polite');",
+  "+  hint.hidden = true;",
+  "+  container.appendChild(hint);",
+  "+  let touched = false;",
+  "+  const userOnSelect = dd.onSelect;",
+  "+  dd.onSelect = (v) => { touched = true; userOnSelect(v); };",
+  "+  const use = (name) => { dd.setValue(dd._slug(name), name); touched = true; apply(name); };",
+  "+  const btn = (name) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'pg-suggest-use'; b.textContent = `Use ${name}`; b.addEventListener('click', () => use(name)); return b; };",
+  "+  const say = (cls, text, names = []) => {",
+  "+    hint.hidden = false; hint.className = `pg-suggest-hint ${cls}`; hint.textContent = text;",
+  "+    if (names.length) { const row = document.createElement('div'); row.className = 'pg-suggest-actions'; names.forEach(n => row.appendChild(btn(n))); hint.appendChild(row); }",
+  "+  };",
+  "+  const started = Date.now();",
+  "+  const tick = async () => {",
+  "+    if (!hint.isConnected) return;   // the modal closed or reopened",
+  "+    let r = null;",
+  "+    try { r = await window.api.photographerSuggestForSource(src); } catch { r = null; }",
+  "+    if (!hint.isConnected || !r) return;",
+  "+    if (r.state === 'none') { hint.hidden = true; return; }",
+  "+    if (r.state === 'assessing') {",
+  "+      say('pg-suggest-reading', 'Reading camera details from the card to suggest the photographer…');",
+  "+      if (Date.now() - started < 180000) setTimeout(tick, 1000);",
+  "+      return;",
+  "+    }",
+  "+    const names = (r.candidates || []).map(c => c.name);",
+  "+    const current = dd.getValue() && dd.getValue().label;",
+  "+    if (r.preselect) {",
+  "+      if (!touched && !current) { dd.setValue(dd._slug(r.preselect), r.preselect); apply(r.preselect); }",
+  "+      const chosenOther = current && current !== r.preselect;",
+  "+      say('pg-suggest-confirmed', chosenOther",
+  "+        ? `This card's camera is registered for ${r.preselect}. You chose ${current}.`",
+  "+        : `Suggested from this card's registered camera: ${r.preselect}. Check it before importing.`, chosenOther ? [r.preselect] : []);",
+  "+      return;",
+  "+    }",
+  "+    const other = r.cameras > 1 || r.unidentified > 0;",
+  "+    const allPhotos = ' The photographer you choose is applied to every photo in this import.';",
+  "+    if (r.status === 'confirmed' || r.status === 'observed') {",
+  "+      const why = r.status === 'confirmed' ? 'is registered for' : 'was seen with (not confirmed)';",
+  "+      say('pg-suggest-partial', `This card's camera ${why} ${names[0]}${other ? `, but the card also has photos from ${r.cameras > 1 ? 'another camera' : 'an unidentified camera'}` : ''}. Choose the photographer.${other ? allPhotos : ''}`, names.slice(0, 1));",
+  "+      return;",
+  "+    }",
+  "+    if (r.status === 'multiple') {",
+  "+      say('pg-suggest-multiple', `Several photographers match this card's cameras: ${names.join(', ')}. Choose the photographer.${allPhotos}`, names);",
+  "+      return;",
+  "+    }",
+  "+    const REASONS = { 'registry-not-open': 'The Photographer Registry is not open yet', 'registry-unavailable': 'The Photographer Registry is unavailable',",
+  "+      'body-matching-unavailable': 'Camera matching is unavailable on this computer', 'camera-conflict': 'This card\\'s camera evidence conflicts',",
+  "+      'model-only': 'Only the camera model is known (not which camera)', 'photographer-not-in-list': 'The registered photographer is not in the photographer list' };",
+  "+    say('pg-suggest-unknown', `${REASONS[r.reason] || 'No registered photographer for this card\\'s camera'} — choose the photographer.`);",
+  "+  };",
+  "+  tick();",
+  "+}",
+  "+",
+  "+    _attachPhotographerSuggestion(_eiPhotographerDD, container, (name) => {",
+  "+      importBtn.disabled = false;",
+  "+      _updateTree(name);",
+  "+      _applyImportModeUI(_eiSelectedImportMode, name);",
+  "+    });",
+  "+    _attachPhotographerSuggestion(_qiPhotographerDD, container, () => { importBtn.disabled = false; });",
+];
+const RC17_RENDERER_SET = new Set(RC17_RENDERER);
+const RC17_PRELOAD_CHANNELS = ['photographer:suggestForSource'];
 const EQI31_RENDERER = new Set([...EQI31_RENDERER_REMOVED, ...EQI31_RENDERER_ADDED, ...EQI32_RENDERER_ADDED, ...EQI32H_RENDERER, ...EQI4_RENDERER]);
 const EQI32_SCRIPT = '<script src="crossEventMove.js" defer></script>';
 const EQI32H_SCRIPT = '<script src="captureTime.js" defer></script>';
@@ -466,7 +646,7 @@ t('no existing renderer file changed except the approved handoff listener (main 
 });
 
 t('renderer.js: handoff listener is additions only and draws nothing', () => {
-  const all = diffLines(APPROVED_RENDERER_TOUCH).filter(l => !EQI3_RENDERER_REMOVED.includes(l) && !EQI3_RENDERER_ADDED.includes(l) && !EQI31_RENDERER.has(l));
+  const all = diffLines(APPROVED_RENDERER_TOUCH).filter(l => !EQI3_RENDERER_REMOVED.includes(l) && !EQI3_RENDERER_ADDED.includes(l) && !EQI31_RENDERER.has(l) && !RC17_RENDERER_SET.has(l));
   // Q5c: the only changed existing line is the Metadata Management tab list gaining its fourth id.
   assert.deepEqual(all.filter(l => l.startsWith('-')), all.some(l => l === `+${Q5C_TAB_LINE_NEW}`) ? [`-${Q5C_TAB_LINE_OLD}`] : [], 'no existing line removed or changed');
   const lines = all.filter(l => l !== `+${Q5C_TAB_LINE_NEW}` && l !== `-${Q5C_TAB_LINE_OLD}` && !EQI1_RENDERER_LINES.includes(l));
@@ -476,7 +656,7 @@ t('renderer.js: handoff listener is additions only and draws nothing', () => {
 });
 
 t('renderer.js (EQI-3): exactly the documented Sort Dump hooks', () => {
-  const all = diffLines(APPROVED_RENDERER_TOUCH).filter(l => !EQI31_RENDERER.has(l));
+  const all = diffLines(APPROVED_RENDERER_TOUCH).filter(l => !EQI31_RENDERER.has(l) && !RC17_RENDERER_SET.has(l));
   const stray = all.filter(l => /DumpSortMode|dumpNote|dump-refused/.test(l) && !EQI3_RENDERER_ADDED.includes(l) && !EQI3_RENDERER_REMOVED.includes(l));
   assert.deepEqual(stray, [], 'no Sort Dump line outside the documented hooks');
   if (all.some(l => /DumpSortMode/.test(l))) assert.deepEqual(all.filter(l => EQI3_RENDERER_REMOVED.includes(l)), EQI3_RENDERER_REMOVED, 'only the tile line pair changed');
@@ -485,13 +665,13 @@ t('renderer.js (EQI-3): exactly the documented Sort Dump hooks', () => {
 t('main-window preload: only the companion handoff channels were added', () => {
   const lines = diffLines('main/preload.js').filter(l => !EQI31_PRELOAD_REMOVED.includes(l));
   assert.deepEqual(lines.filter(l => l.startsWith('-')), [], 'no existing API removed or changed');
-  const allowed = new Set(['companion:openSource', 'companion:openSourceProgress', 'companion:openSourceResult', 'companion:workspaceReady', ...Q5C_PRELOAD_CHANNELS, ...Q5D_PRELOAD_CHANNELS, ...EQI1_PRELOAD_CHANNELS, ...EQI31_PRELOAD_CHANNELS, ...EQI32_PRELOAD_CHANNELS]);
+  const allowed = new Set(['companion:openSource', 'companion:openSourceProgress', 'companion:openSourceResult', 'companion:workspaceReady', ...Q5C_PRELOAD_CHANNELS, ...Q5D_PRELOAD_CHANNELS, ...EQI1_PRELOAD_CHANNELS, ...EQI31_PRELOAD_CHANNELS, ...EQI32_PRELOAD_CHANNELS, ...RC17_PRELOAD_CHANNELS]);
   const channels = [...lines.join('\n').matchAll(/'([a-z-]+:[A-Za-z]+)'/g)].map(m => m[1]);
   assert.deepEqual(channels.filter(c => !allowed.has(c)), [], 'no other channel exposed to the main window');
 });
 
 t('renderer.js (Q5c): only the tab registration and the lazy-load hook, nothing else', () => {
-  const q5c = diffLines(APPROVED_RENDERER_TOUCH).filter(l => l === `-${Q5C_TAB_LINE_OLD}` || /msTabPhotographers|PhotographerRegistry|Photographer Registry/.test(l));
+  const q5c = diffLines(APPROVED_RENDERER_TOUCH).filter(l => !RC17_RENDERER_SET.has(l)).filter(l => l === `-${Q5C_TAB_LINE_OLD}` || /msTabPhotographers|PhotographerRegistry|Photographer Registry/.test(l));
   if (!q5c.length) return;
   assert.deepEqual(q5c, [
     `-${Q5C_TAB_LINE_OLD}`,
@@ -513,7 +693,7 @@ t('index.html (Q5c): additions only, confined to the Photographer Registry tab, 
   // EQI-3 Sort Dump: namespaced styles (.ec-evl-dump-*, .dump-sort-*, .dsb-/.dsr-/.dsp-*, #dumpSortOverlay, the tile mark);
   // EQI-3.1: the title-bar background-metadata chip (#dsMetaChip); EQI-3.2: the transfer dialog (.xem-*).
   const eqi3 = (part) => /^\s*(\.ec-evl-dump-|\.dump-sort-|\.dsr-|\.dsp-|#dumpSortOverlay\b|\.file-tile\.dump-refused\b|\.dump-refused-label\b|#dsMetaChip\b|\.xem-|\.(file|lt)-date\.capture-|#srcCleanOverlay\b|\.scx-|#ctxCleanupBtn\b)/.test(part);
-  const scoped = (sel) => /^@media \(max-width: 860px\)/.test(sel) || /^@media \(prefers-reduced-motion: reduce\) \{ \.dsp-fill/.test(sel) || sel.split('{')[0].split(',').every(part => eqi3(part) || /^\s*(\.pr-|#msTabPhotographers\b|#metadataSyncModal \.ms-tabs?\b)/.test(part));
+  const scoped = (sel) => /^@media \(max-width: 860px\)/.test(sel) || /^@media \(prefers-reduced-motion: reduce\) \{ \.dsp-fill/.test(sel) || sel.split('{')[0].split(',').every(part => eqi3(part) || /^\s*(\.pr-|#msTabPhotographers\b|#metadataSyncModal \.ms-tabs?\b)/.test(part) || /^\s*\.pg-suggest-[a-z-]+(\.pg-suggest-[a-z-]+|:hover|:focus-visible)?\s*$/.test(part));
   assert.deepEqual(selectors.filter(sel => !scoped(sel)), [], 'every new rule is scoped to the Q5c panel or the modal tab row');
   const scripts = added.filter(l => /<script\b/.test(l));
   assert.deepEqual(scripts.map(l => l.trim()).sort(), ['<script src="photographerRegistryUI.js" defer></script>', '<script src="photographerRegistryActions.js" defer></script>', '<script src="photographerRegistryProfile.js" defer></script>', EQI1_SCRIPT, EQI3_SCRIPT, EQI32_SCRIPT, EQI32H_SCRIPT, EQI4_SCRIPT].sort(), 'only the dedicated modules are loaded');
@@ -522,6 +702,72 @@ t('index.html (Q5c): additions only, confined to the Photographer Registry tab, 
   assert.ok(/data-ms-tab="msTabPhotographers">Photographer Registry<\/button>/.test(tabButtons[0]));
   const actions = added.filter(l => /<button\b/.test(l) && !/class="ms-tab"|data-pr-view=|id="ctxCleanupBtn"/.test(l));
   assert.deepEqual(actions, [], 'no action button (rename, alias, confirm, retire, resolve) in the markup');
+});
+
+t('renderer.js / index.html / preload (RC.17): exactly the QMZ capture-order and photographer-suggestion changes', () => {
+  // Every RC.17 line is present exactly as approved (a changed line is no longer in the list and fails above).
+  const diff = diffLines(APPROVED_RENDERER_TOUCH);
+  const counts = new Map();
+  for (const l of diff) if (RC17_RENDERER_SET.has(l)) counts.set(l, (counts.get(l) || 0) + 1);
+  const want = new Map();
+  for (const l of RC17_RENDERER) want.set(l, (want.get(l) || 0) + 1);
+  if (!counts.size) return;   // branch without the RC.17 corrections
+  assert.deepEqual([...want].filter(([l, n]) => (counts.get(l) || 0) < n).map(([l]) => l), [], 'all approved RC.17 lines present');
+  // Nothing else touches capture-time display/sorting or the photographer suggestion: any such line must be an approved one.
+  const stray = diff.filter(l => /CaptureTime|_qmzCapture|capturedAt|pg-suggest|photographerSuggest|_attachPhotographerSuggestion|dd\.setValue|modifiedAt/.test(l) && !RC17_RENDERER_SET.has(l) && !EQI31_RENDERER.has(l));
+  assert.deepEqual(stray, [], 'no capture-time or photographer-suggestion line outside the approved RC.17 / EQI-3.2 lists');
+  // The suggestion only draws inside its own hint element: textContent only, one IPC channel, never replaces a choice.
+  const src = require('fs').readFileSync(path.join(ROOT, APPROVED_RENDERER_TOUCH), 'utf8');
+  const start = src.indexOf('function _attachPhotographerSuggestion(');
+  const body = src.slice(start, src.indexOf('\n}\n', start));
+  assert.ok(start > 0 && !/innerHTML|outerHTML|insertAdjacent/.test(body), 'suggestion text is set with textContent only');
+  assert.deepEqual([...new Set([...body.matchAll(/window\.api\.(\w+)\(/g)].map(m => m[1]))], ['photographerSuggestForSource'], 'reads only the suggestion channel');
+  assert.ok(/if \(!touched && !current\) \{ dd\.setValue/.test(body), 'fills the field only while the operator has chosen no one');
+  assert.equal((src.match(/_attachPhotographerSuggestion\(_(ei|qi)PhotographerDD, container,/g) || []).length, 2, 'attached in the two Import Workspace confirm modals only');
+  assert.equal((src.match(/_attachPhotographerSuggestion\(/g) || []).length, 3, 'no other caller');
+  // QMZ never shows or sorts by a filesystem time.
+  assert.ok(!/formatDate\(file\.(capturedAt|modifiedAt)\)/.test(src), 'no date cell formats a filesystem/provisional time');
+  // index.html: only the .pg-suggest-* rules and their comment.
+  const idx = diffLines(Q5C_INDEX).filter(l => /pg-suggest|RC\.16 correction \(Part E\)/.test(l));
+  assert.equal(idx.length, 8, 'eight index.html lines: one comment + seven .pg-suggest-* rules');
+});
+
+// RC.17: the checks above compare with Stable, and three of them already fail on the published RC.16 for an
+// inherited reason (the QMZ PDF-sequence work, 0e254d4 / 44af0c4, never allowlisted). A failing check stops at its
+// first assertion, so it can no longer report a NEW main-window change. This check compares with the published RC.16
+// tag instead and needs every main-window difference to be exactly an approved RC.17 line (working tree included).
+const RC16_TAG = 'v0.9.18-rc.16';
+const RC17_INDEX_LINES = [
+  '+    /* RC.16 correction (Part E): camera-based photographer suggestion under the photographer field */',
+  '+    .pg-suggest-hint { margin-top: 6px; font-size: 0.72rem; line-height: 1.45; color: var(--subtext); }',
+  '+    .pg-suggest-hint.pg-suggest-confirmed { color: var(--green); }',
+  '+    .pg-suggest-hint.pg-suggest-partial, .pg-suggest-hint.pg-suggest-multiple { color: var(--warning); }',
+  '+    .pg-suggest-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }',
+  '+    .pg-suggest-use { font-size: 0.72rem; padding: 4px 10px; border-radius: 8px; border: 1px solid var(--border-subtle); background: var(--glass-bg-1); color: var(--text); cursor: pointer; }',
+  '+    .pg-suggest-use:hover { border-color: var(--accent); }',
+  '+    .pg-suggest-use:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }',
+];
+const RC17_PRELOAD_LINES = ["+  photographerSuggestForSource: (sourceRoot) => ipcRenderer.invoke('photographer:suggestForSource', { sourceRoot }),"];
+t('main window vs published RC.16 (' + RC16_TAG + '): only the approved RC.17 lines', () => {
+  let tagOk = false;
+  try { git('merge-base', '--is-ancestor', RC16_TAG, 'HEAD'); tagOk = true; } catch { tagOk = false; }
+  if (!tagOk) { console.log('    (skipped: ' + RC16_TAG + ' is not an ancestor of HEAD)'); return; }
+  const since = (file) => git('diff', '-U0', RC16_TAG, '--', file).split('\n').filter(l => /^[+-]/.test(l) && !/^(\+\+\+|---) /.test(l));
+  const files = new Set([
+    ...git('diff', '--name-only', RC16_TAG).split('\n'),
+    ...git('ls-files', '--others', '--exclude-standard').split('\n'),
+  ].filter(Boolean));
+  const window = [...files].filter(f => (f.startsWith('renderer/') && !f.startsWith('renderer/companion/')) || f === 'main/preload.js' || f.startsWith('assets/'));
+  assert.deepEqual(window.filter(f => !['renderer/renderer.js', 'renderer/index.html', 'renderer/captureTime.js', 'main/preload.js'].includes(f)), [], 'no other main-window file changed since RC.16');
+  const sorted = (a) => a.slice().sort();
+  if (files.has('renderer/renderer.js')) assert.deepEqual(sorted(since('renderer/renderer.js')), sorted(RC17_RENDERER), 'renderer.js differs from RC.16 by exactly the approved RC.17 lines');
+  if (files.has('renderer/index.html')) assert.deepEqual(since('renderer/index.html'), RC17_INDEX_LINES, 'index.html differs from RC.16 by exactly the .pg-suggest-* rules');
+  if (files.has('main/preload.js')) assert.deepEqual(since('main/preload.js'), RC17_PRELOAD_LINES, 'preload differs from RC.16 by exactly the suggestion channel');
+  if (files.has('renderer/captureTime.js')) {
+    const ct = since('renderer/captureTime.js');
+    assert.ok(!ct.some(l => l.startsWith('+') && /innerHTML|createElement|appendChild|\.style\.|classList|document\./.test(l)), 'captureTime.js stays non-visual (comparator / sort key only)');
+    assert.ok(!ct.some(l => l.startsWith('+') && /modifiedAt|mtime/.test(l) && !/^\+\s*(\/\/|\*)/.test(l)), 'captureTime.js never uses a filesystem time');
+  }
 });
 
 t('renderer.js (EQI-1): only the Event Dump module init in the companion block', () => {
