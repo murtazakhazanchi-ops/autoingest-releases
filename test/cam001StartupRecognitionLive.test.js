@@ -353,6 +353,24 @@ function plannedRegistryEvents(keyId) {
     const mw = (await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map(w => ({ page: w.webContents.getURL().split('/').pop(), visible: w.isVisible() })))).find(w => w.page === 'index.html');
     check(mw && !mw.visible, 'the import did not bring the main window forward');
     await quit();
+
+    // ═══ 8. EQI-5: companion OFF — the Import Workspace suggestion still recognises the card, on demand only ═══
+    setDrives(['A', 'B']);
+    await launch({ AUTOINGEST_DISABLE_COMPANION: '1' });
+    const main8 = await passSplash(app);
+    const rec8 = () => mainRequire(app, '../services/cardRecognitionService', 'const a = m.getAssessor(); return { mode: m.getMode(), d: a ? a.getDiagnostics() : null };');
+    await sleep(4000);   // several source polls with both cards attached
+    const r0 = await rec8();
+    check(!(await diag(app)).trayActive, 'companion off: no menu-bar item');
+    check(r0.mode === 'on-demand' && r0.d && r0.d.jobsStarted === 0 && r0.d.jobs.length === 0, `companion off: no card read before the Import Workspace asks (${J(r0 && { mode: r0.mode, started: r0.d && r0.d.jobsStarted })})`);
+    const askA = () => main8.evaluate((p) => window.api.photographerSuggestForSource(p), cards.A);
+    const sA = await waitFor(async () => { const s = await askA(); return s && s.state !== 'assessing' ? s : null; }, 90000);
+    check(sA && sA.status === 'confirmed' && sA.preselect === PA, `companion off: CARD_A suggests its confirmed photographer (${J(sA && { st: sA.status, pre: sA.preselect, r: sA.reason })})`);
+    const r1 = await rec8();
+    check(r1.d.jobs.length === 1 && !r1.d.jobs.some(j => /CARD_B/.test(j.sourceId)) && r1.d.jobsStarted === 1, `companion off: only the requested card was read (${J(r1.d.jobs.map(j => j.state))}, started ${r1.d.jobsStarted})`);
+    const sB = await waitFor(async () => { const s = await main8.evaluate((p) => window.api.photographerSuggestForSource(p), cards.B); return s && s.state !== 'assessing' ? s : null; }, 90000);
+    check(sB && sB.status === 'multiple' && !sB.preselect, `companion off: CARD_B (shared body) is never preselected — the operator chooses (${J(sB && { st: sB.status, n: sB.candidates.length })})`);
+    await quit();
     const after = await regFiles();
     check(after['keys.json'] === seeded['keys.json'], 'the registry key file is byte-identical after everything (no migration, no regeneration)');
   } catch (err) {
