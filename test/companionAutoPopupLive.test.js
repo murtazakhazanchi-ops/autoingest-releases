@@ -249,12 +249,16 @@ async function launch(userDataDir, drivesFile, stubFile) {
     const pp = await waitFor(async () => app.windows().filter(p => !p.isClosed() && p.url().endsWith('companion.html')).pop(), 8000);
     if (pp) await pp.evaluate(() => window.companion.openAutoIngest()).catch(() => {});
     const appWin = await reopened;
-    const focusedName = await waitFor(async () => { const f = await inMain.focused(app); return f && f !== 'companion.html' ? f : null; }, 8000);
+    // EQI-5: wait for the MAIN window — the splash is transient (it closes itself during the check, leaving nothing
+    // focused, which made this check fail on a precondition that no longer held rather than on the app's behaviour).
+    const focusedName = await waitFor(async () => { const f = await inMain.focused(app); return f === 'index.html' ? f : null; }, 30000);
     if (appWin && focusedName) {
       const before = (await inMain.diag(app)).autoOpenSuppressedCount;
       setDrives([drive('A'), drive('F'), drive('G'), drive('H')]);
       await polls(app, 2);
       d = await inMain.diag(app);
+      const stillFocused = await inMain.focused(app);
+      if (stillFocused !== 'index.html') log(`NOTE — focus left the main window during the check (now ${stillFocused}); verdict still applies the strict check`);
       check(!d.popupOpen && d.autoOpenSuppressedCount === before + 1, `no automatic popup while an AutoIngest window (${focusedName}) is focused (popupOpen=${d.popupOpen}, suppressed ${before}→${d.autoOpenSuppressedCount}, autoOpen=${d.autoOpenCount}, focusedNow=${await inMain.focused(app)})`);
     } else {
       log(`PARTIAL — could not focus an AutoIngest window in this session (window=${!!appWin}, focused=${focusedName}); focused-window suppression not exercised`);

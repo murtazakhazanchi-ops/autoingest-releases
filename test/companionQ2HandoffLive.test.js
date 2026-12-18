@@ -215,7 +215,7 @@ const ws = (main) => main.evaluate(() => ({
     h = await review(app, idH, 'selected');
     const h2 = await review(app, idH, 'selected');
     s = await ws(main);
-    check(h && h.state === 'completed' && h2 && h2.state === 'completed' && s.selected.length === today.length, `repeating the same Review keeps the same ${today.length} files (no duplication, no refusal)`);
+    check(h && h.state === 'completed' && h2 && h2.state === 'completed' && s.selected.length === today.length, `repeating the same Review keeps the same ${today.length} files (no duplication, no refusal) (${JSON.stringify({ h1: h && h.state, m1: h && h.message, h2: h2 && h2.state, m2: h2 && h2.message, n: s.selected.length })})`);
 
     // ═══ MEDIA view ═══
     await main.evaluate(() => { _clearSelection(); document.getElementById('viewMediaBtn').click(); });

@@ -120,6 +120,8 @@ function plannedRegistryEvents(keyId) {
   const iso = H.prepareIsolatedApp({ tag: 'cam001', work, projectRoot: PROJECT_ROOT });
   const prodBefore = H.prodKeychainSnapshot();
   const testKcBefore = H.keychainHas(iso.keychainItem);
+  // EQI-5: only helper profiles created by THIS run count (earlier killed runs on the machine are not this run's leak).
+  const helperDirsBefore = new Set(fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('autoingest-keyhelper-')));
   const et = new ExifTool({ maxProcs: 2 });
   const stamp = `${localDate().replace(/-/g, ':')} 10:00:00`;
   const makeCard = async (label, n, extra) => {
@@ -362,7 +364,9 @@ function plannedRegistryEvents(keyId) {
     check(qg.endedWithoutExit === 0, `the app ended only by the test's deliberate quits (${qg.endedWithoutExit})`);
     check(H.removeTestKeychainItem(iso, testKcBefore), 'test Keychain item absent after the run');
     check(J(H.prodKeychainSnapshot()) === J(prodBefore), 'production Keychain items unchanged (presence only)');
-    const leftovers = fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('autoingest-keyhelper-'));
+    // The helper removes its profile when it exits; give a just-closed app's helper a moment to finish.
+    await new Promise(r => setTimeout(r, 2000));
+    const leftovers = fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('autoingest-keyhelper-') && !helperDirsBefore.has(n));
     check(leftovers.length === 0, `helper temp profiles removed (${leftovers.length} left)`);
     await fsp.rm(path.join(os.homedir(), 'Library', 'Logs', iso.name), { recursive: true, force: true }).catch(() => {});
     await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
