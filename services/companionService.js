@@ -196,6 +196,16 @@ function _isFromPopup(event) {
   return !!_popup && !_popup.isDestroyed() && event.sender === _popup.webContents;
 }
 
+/**
+ * Today's local calendar date (YYYY-MM-DD) for the card's date summary and selection. EQI-5: live tests may fix it with
+ * AI_TEST_TODAY so a run crossing midnight stays deterministic — never honoured under the production app name.
+ */
+function _todayString() {
+  const fixed = process.env.AI_TEST_TODAY;
+  if (fixed && /^\d{4}-\d{2}-\d{2}$/.test(fixed) && app && typeof app.getName === 'function' && app.getName() !== 'AutoIngest') return fixed;
+  return localDateString(new Date());
+}
+
 /** Path-free assessment view of one card for the popup (null before Q2 starts). */
 function _assessmentView(sourceId) {
   if (!_assessor) return null;
@@ -218,7 +228,7 @@ function _assessmentView(sourceId) {
   };
   if (job.datesReady) {
     // Dates are final before camera identification finishes (Q3 phase 2).
-    view.summary = summarize(job.records, { today: localDateString(new Date()), selection: _selections.get(sourceId) });
+    view.summary = summarize(job.records, { today: _todayString(), selection: _selections.get(sourceId) });
   }
   if (job.state === 'complete') {
     if (job.cameras) {
@@ -899,7 +909,7 @@ async function _review(payload, mode) {
     if (mode === 'selected') {
       const job = _assessor ? await _assessor.verify(sourceId) : null;
       if (!job || !_attachedCard(sourceId)) return refuse('assessment-unavailable');
-      selectPaths = filesForSelection(job.records, normalizeSelection(_selections.get(sourceId), localDateString(new Date())));
+      selectPaths = filesForSelection(job.records, normalizeSelection(_selections.get(sourceId), _todayString()));
       if (selectPaths.length === 0) return refuse('nothing-selected');
     }
     hidePopup(); // the main window is about to take focus
@@ -1112,7 +1122,7 @@ function init({ monitor, openApp, openMetadata = null, metadataSummary = null, d
     getCard: _attachedCard,
     verifyJob: (sourceId) => (_assessor ? _assessor.verify(sourceId) : null),
     classify: (evidence, selection) => classify(evidence, selection),
-    selectionFor: (sourceId) => normalizeSelection(_selections.get(sourceId), localDateString(new Date())),
+    selectionFor: (sourceId) => normalizeSelection(_selections.get(sourceId), _todayString()),
     isImported,
     listPhotographers,
     scanEvents,
@@ -1132,7 +1142,7 @@ function init({ monitor, openApp, openMetadata = null, metadataSummary = null, d
     listPhotographers,
     scanEvents: scanEvents || (async () => []),
     cameras: (job) => divideSupport.cameraGrouping(job, _cameraKey),
-    selectedDate: (sourceId) => normalizeSelection(_selections.get(sourceId), localDateString(new Date())).date,
+    selectedDate: (sourceId) => normalizeSelection(_selections.get(sourceId), _todayString()).date,
     getActiveEvent: () => (_dump ? _dump.activeEvent() : null),
     cardPhotographer: (sourceId) => (_dump ? _dump.photographerOf(sourceId) : null),
     openPicker: (mode) => (_dump ? _dump.openPicker({ mode }) : Promise.resolve({ state: 'refused', reason: 'unavailable' })),

@@ -363,7 +363,11 @@ async function dview(app) {
       const tags = await et.read(path.join(dumpOf(f), file), ['-G1']);
       const creator = [].concat(tags['XMP-dc:Creator'] || tags.Creator || []);
       const subj = [].concat(tags['XMP-dc:Subject'] || tags.Subject || []);
-      check(creator.includes(P1) && (!kw || subj.includes(kw)) && !creator.some(c => /dump/i.test(c)), `${file} in ${f.slice(0, 18)}…: Creator ${P1}${kw ? `, keyword ${kw}` : ' (multi-component: no component keyword)'}`);
+      const city = [].concat(tags['XMP-photoshop:City'] || tags.City || []);
+      // Event Dump metadata policy v1 (RC.15.1): Creator + the event's own City — never a component keyword in a Dump
+      // (Sort Dump writes the final component's keywords). kw = the component keyword that must be ABSENT.
+      check(creator.includes(P1) && (!kw || !subj.includes(kw)) && city.includes('Surat') && !creator.some(c => /dump/i.test(c)),
+        `${file} in ${f.slice(0, 18)}…: Creator ${P1}, event City, no component keyword (Dump policy) (${J({ subject: subj, city })})`);
     }
     check(J(await hashTree(cardA)) === J(cardABefore), 'card A untouched: nothing deleted, renamed or modified on the source');
     await withPopup(app, async (page) => {

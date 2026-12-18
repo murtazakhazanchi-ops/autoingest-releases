@@ -37,7 +37,10 @@ async function waitFor(fn, timeoutMs, stepMs = 200) {
   return last;
 }
 const pad = (n) => String(n).padStart(2, '0');
-const today = () => { const d = new Date(); return `${d.getFullYear()}:${pad(d.getMonth() + 1)}:${pad(d.getDate())}`; };
+// EQI-5: a FIXED "today" (the app honours AI_TEST_TODAY under a test app name only), so a run that crosses midnight —
+// or starts just before it — can never shift the card's date summary away from the photos' capture date.
+const FIXED_TODAY = '2026-03-15';
+const today = () => FIXED_TODAY.replace(/-/g, ':');
 
 const STUB_SRC = `
 'use strict';
@@ -49,7 +52,7 @@ const fakeDrive = (mountpoint, label) => ({ isSystem: false, isVirtual: false, i
 
 function mp4Bytes() {
   const box = (type, body) => { const h = Buffer.alloc(8); h.writeUInt32BE(8 + body.length); h.write(type, 4, 'latin1'); return Buffer.concat([h, body]); };
-  const d = new Date(); const t = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), 12, 0) / 1000 + 2082844800;
+  const [fy, fm, fd] = FIXED_TODAY.split('-').map(Number); const t = Date.UTC(fy, fm - 1, fd, 12, 0) / 1000 + 2082844800;
   const mvhd = Buffer.alloc(100);
   mvhd.writeUInt32BE(t, 4); mvhd.writeUInt32BE(t, 8); mvhd.writeUInt32BE(1000, 12); mvhd.writeUInt32BE(1000, 16);
   mvhd.writeUInt32BE(0x00010000, 20); mvhd.writeUInt16BE(0x0100, 24);
@@ -151,7 +154,7 @@ async function snapshotTree(dir) {
     executablePath: ELECTRON_BIN,
     args: ['-r', stubFile, PROJECT_ROOT, '--user-data-dir=' + userDataDir, '--no-sandbox'],
     cwd: PROJECT_ROOT, timeout: 60000,
-    env: { ...process.env, AI_TEST_DRIVES_FILE: drivesFile, AI_TEST_PROJECT_ROOT: PROJECT_ROOT },
+    env: { ...process.env, AI_TEST_DRIVES_FILE: drivesFile, AI_TEST_PROJECT_ROOT: PROJECT_ROOT, AI_TEST_TODAY: FIXED_TODAY },
   });
   const pageErrors = [];
   app.on('window', p => p.on('pageerror', err => pageErrors.push(`${p.url().split('/').pop()}: ${err.message}`)));

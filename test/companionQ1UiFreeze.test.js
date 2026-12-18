@@ -618,6 +618,33 @@ const RC17_RENDERER = [
   "+    _attachPhotographerSuggestion(_qiPhotographerDD, container, () => { importBtn.disabled = false; });",
 ];
 const RC17_RENDERER_SET = new Set(RC17_RENDERER);
+
+// EQI-5 — QMZ PDF Review (published QMZ RC v0.9.18-rc.12, owner-accepted; inherited guard failures since RC.12).
+// The QMZ Review Sequences work changed existing QMZ main-window lines (renderer.js, the .qpr-* styles in index.html)
+// and the shared renderer/qmzSequenceFormat.js — but was never allowlisted here, so three checks failed from RC.12 on.
+// Exemption = the EXACT diff lines of the published tag range v0.9.18-rc.11..v0.9.18-rc.12, consumed with
+// multiplicity (a line is exempt only as many times as that published diff contains it). The range must consist only
+// of fix(qmz)/feat(qmz) commits for these files; missing tags FAIL the guard (never silently skip the exemption).
+const QMZ_RC12_FROM = 'v0.9.18-rc.11';
+const QMZ_RC12_TO = 'v0.9.18-rc.12';
+const QMZ_RC12_FILES = ['renderer/renderer.js', 'renderer/index.html', 'renderer/qmzSequenceFormat.js'];
+const QMZ_RC12 = (() => {
+  const commits = git('log', '--format=%h %s', `${QMZ_RC12_FROM}..${QMZ_RC12_TO}`, '--', ...QMZ_RC12_FILES).split('\n').filter(Boolean);
+  const lines = new Map();
+  for (const f of QMZ_RC12_FILES) {
+    const m = new Map();
+    for (const l of git('diff', '-U0', QMZ_RC12_FROM, QMZ_RC12_TO, '--', f).split('\n')) {
+      if (/^[+-]/.test(l) && !/^(\+\+\+|---) /.test(l)) m.set(l, (m.get(l) || 0) + 1);
+    }
+    lines.set(f, m);
+  }
+  return { commits, lines };
+})();
+/** `lines` with the QMZ RC.12 published diff lines of `file` removed (multiset subtraction). */
+function withoutQmzRc12(file, lines) {
+  const left = new Map(QMZ_RC12.lines.get(file) || []);
+  return lines.filter((l) => { const n = left.get(l) || 0; if (n > 0) { left.set(l, n - 1); return false; } return true; });
+}
 const RC17_PRELOAD_CHANNELS = ['photographer:suggestForSource'];
 const EQI31_RENDERER = new Set([...EQI31_RENDERER_REMOVED, ...EQI31_RENDERER_ADDED, ...EQI32_RENDERER_ADDED, ...EQI32H_RENDERER, ...EQI4_RENDERER]);
 const EQI32_SCRIPT = '<script src="crossEventMove.js" defer></script>';
@@ -641,12 +668,14 @@ t('no existing renderer file changed except the approved handoff listener (main 
   const EQI31_MAIN_WINDOW = ['renderer/importSessionRunner.js'];
   // EQI-3.2: the Move Selection to Another Event module of the Sort Dump workspace.
   const EQI32_MAIN_WINDOW = ['renderer/crossEventMove.js', 'renderer/captureTime.js', 'renderer/sourceCleanup.js'];
-  const offending = [...changed].filter(f => f.startsWith('renderer/') && !f.startsWith('renderer/companion/') && ![APPROVED_RENDERER_TOUCH, Q5C_INDEX, Q5C_MODULE, Q5D_MODULE, Q5E_MODULE, EQI1_MODULE, EQI1_ROUTER, EQI1_SESSION_UI, ...EQI21_WINDOW, ...EQI3_MAIN_WINDOW, ...EQI31_MAIN_WINDOW, ...EQI32_MAIN_WINDOW].includes(f));
+  const offending = [...changed].filter(f => f.startsWith('renderer/') && !f.startsWith('renderer/companion/') && ![APPROVED_RENDERER_TOUCH, Q5C_INDEX, Q5C_MODULE, Q5D_MODULE, Q5E_MODULE, EQI1_MODULE, EQI1_ROUTER, EQI1_SESSION_UI, ...EQI21_WINDOW, ...EQI3_MAIN_WINDOW, ...EQI31_MAIN_WINDOW, ...EQI32_MAIN_WINDOW].includes(f))
+    // EQI-5: the shared QMZ sequence-format module, only while its entire change is the published QMZ RC.12 diff.
+    .filter(f => !(f === 'renderer/qmzSequenceFormat.js' && withoutQmzRc12(f, diffLines(f)).length === 0));
   assert.deepEqual(offending, []);
 });
 
 t('renderer.js: handoff listener is additions only and draws nothing', () => {
-  const all = diffLines(APPROVED_RENDERER_TOUCH).filter(l => !EQI3_RENDERER_REMOVED.includes(l) && !EQI3_RENDERER_ADDED.includes(l) && !EQI31_RENDERER.has(l) && !RC17_RENDERER_SET.has(l));
+  const all = withoutQmzRc12(APPROVED_RENDERER_TOUCH, diffLines(APPROVED_RENDERER_TOUCH)).filter(l => !EQI3_RENDERER_REMOVED.includes(l) && !EQI3_RENDERER_ADDED.includes(l) && !EQI31_RENDERER.has(l) && !RC17_RENDERER_SET.has(l));
   // Q5c: the only changed existing line is the Metadata Management tab list gaining its fourth id.
   assert.deepEqual(all.filter(l => l.startsWith('-')), all.some(l => l === `+${Q5C_TAB_LINE_NEW}`) ? [`-${Q5C_TAB_LINE_OLD}`] : [], 'no existing line removed or changed');
   const lines = all.filter(l => l !== `+${Q5C_TAB_LINE_NEW}` && l !== `-${Q5C_TAB_LINE_OLD}` && !EQI1_RENDERER_LINES.includes(l));
@@ -682,7 +711,7 @@ t('renderer.js (Q5c): only the tab registration and the lazy-load hook, nothing 
 });
 
 t('index.html (Q5c): additions only, confined to the Photographer Registry tab, panel, scoped styles and module', () => {
-  const lines = diffLines(Q5C_INDEX);
+  const lines = withoutQmzRc12(Q5C_INDEX, diffLines(Q5C_INDEX));
   assert.deepEqual(lines.filter(l => l.startsWith('-')), [], 'no existing markup or style removed or changed');
   const added = lines.map(l => l.slice(1));
   const ids = added.flatMap(l => [...l.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
@@ -702,6 +731,19 @@ t('index.html (Q5c): additions only, confined to the Photographer Registry tab, 
   assert.ok(/data-ms-tab="msTabPhotographers">Photographer Registry<\/button>/.test(tabButtons[0]));
   const actions = added.filter(l => /<button\b/.test(l) && !/class="ms-tab"|data-pr-view=|id="ctxCleanupBtn"/.test(l));
   assert.deepEqual(actions, [], 'no action button (rename, alias, confirm, retire, resolve) in the markup');
+});
+
+t('QMZ RC.12 exemption (EQI-5): only published fix(qmz)/feat(qmz) commits, exact lines, nothing else exempted', () => {
+  assert.ok(QMZ_RC12.commits.length > 0, 'the published QMZ RC.12 range is present');
+  assert.deepEqual(QMZ_RC12.commits.filter(c => !/^[0-9a-f]+ (fix|feat)\(qmz\): /.test(c)), [], 'every commit in the range is QMZ work');
+  // The exemption is anchored to immutable published history: RC.12 is an ancestor of this branch.
+  git('merge-base', '--is-ancestor', QMZ_RC12_TO, 'HEAD');
+  // Every main-window file the exemption covers changes nothing beyond what it exempts plus the other approved sets:
+  // a planted QMZ-looking line (not in the published diff) is still caught.
+  const sample = '+  _qprActiveSectionId = window.__planted;';
+  assert.deepEqual(withoutQmzRc12(APPROVED_RENDERER_TOUCH, [sample]), [sample], 'a line not in the published diff is never exempt');
+  const twice = [...QMZ_RC12.lines.get(Q5C_INDEX).keys()][0];
+  assert.equal(withoutQmzRc12(Q5C_INDEX, Array(QMZ_RC12.lines.get(Q5C_INDEX).get(twice) + 1).fill(twice)).length, 1, 'exempt only as often as published');
 });
 
 t('renderer.js / index.html / preload (RC.17): exactly the QMZ capture-order and photographer-suggestion changes', () => {

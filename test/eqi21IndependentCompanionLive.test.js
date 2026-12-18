@@ -214,7 +214,9 @@ const isMainPage = (w) => w.page === 'index.html';
     const ejA = JSON.parse(await fsp.readFile(path.join(evDir(E1), 'event.json'), 'utf8'));
     check(ejA.status === 'complete' && (ejA.imports || []).filter(i => i.destination === 'dump' && i.photographer === P1).length === 1, 'event.json: one Dump import entry, status complete');
     const tags = await et.read(path.join(dumpOf(E1), 'IMG_0001.JPG'), ['-G1']);
-    check([].concat(tags['XMP-dc:Creator'] || []).includes(P1) && [].concat(tags['XMP-dc:Subject'] || []).includes('Waaz'), 'metadata written by the real ExifTool batch (Creator, event keyword)');
+    // Event Dump metadata policy v1 (RC.15.1): Creator + event City; component keywords only after Sort Dump.
+    check([].concat(tags['XMP-dc:Creator'] || []).includes(P1) && ![].concat(tags['XMP-dc:Subject'] || []).includes('Waaz') && [].concat(tags['XMP-photoshop:City'] || []).includes('Surat'),
+      `metadata written by the real ExifTool batch (Creator, event City, no component keyword — Dump policy) (${JSON.stringify({ subject: tags['XMP-dc:Subject'], city: tags['XMP-photoshop:City'] })})`);
     check(J(await hashTree(cardA)) === J(cardABefore), 'card untouched');
 
     if (process.env.AI_EQI21_ONLY_A) throw new Error('stopped after A (debug)');

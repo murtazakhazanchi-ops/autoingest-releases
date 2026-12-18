@@ -332,7 +332,10 @@ const readJson = async (p) => JSON.parse(await fsp.readFile(p, 'utf8'));
     for (const x of ['R_0001.xmp', 'R_0002.xmp']) {
       const p = path.join(dumpD, x);
       const t = fs.existsSync(p) ? await et.read(p) : {};
-      check(fs.existsSync(p) && [].concat(t.Creator || []).includes(P2) && [].concat(t.Subject || []).includes('Waaz'), `${x}: XMP sidecar with Creator = photographer and event keywords (${J({ creator: t.Creator, subject: t.Subject })})`);
+      // Event Dump metadata policy v1 (RC.15.1): Creator + the event's own City/Country/Description only — component
+      // keywords ('Waaz') belong to the final component and are written by Sort Dump, never to Dump photos.
+      check(fs.existsSync(p) && [].concat(t.Creator || []).includes(P2) && ![].concat(t.Subject || []).includes('Waaz') && [].concat(t.City || []).includes('Surat'),
+        `${x}: XMP sidecar with Creator = photographer, event City, and no component keyword (Dump policy) (${J({ creator: t.Creator, subject: t.Subject, city: t.City })})`);
     }
     check(J(await hashTree(path.join(work, 'CARD_RAW'))) === J(rawBefore), 'RAW card untouched');
 
