@@ -308,13 +308,13 @@ const add = (ev, additions, extra = {}) => {
     const known = [
       'main/eventJsonStore.js', // the chain itself
       'main/main.js', // event:write and event:prepareFromRegistry — creation only (absent-check first)
-      'main/metadataSyncService.js', // META (x2): whole-document read-modify-write, outside the chain
+      // main/metadataSyncService.js — META (x2), moved into the chain in EQI-5 (lost-update fix)
       // services/photographerSequenceService.js — F11, moved into the chain in Q5e-2b
       'services/adoptionWriteService.js', // creation only (never overwrites)
     ];
     assert.deepEqual([...new Set(sites.map(s => s.split(':')[0]))].sort(), [...known].sort(), `event.json write sites: ${sites.join(' | ')}`);
     assert.equal(sites.filter(s => s.startsWith('main/main.js')).length, 2, 'main.js: only the two creation writers');
-    assert.equal(sites.filter(s => s.startsWith('main/metadataSyncService.js')).length, 2);
+    assert.equal(sites.filter(s => s.startsWith('main/metadataSyncService.js')).length, 0, 'EQI-5: Metadata Sync writes through the chain');
   });
 
   await t('no import, routing, sync, sequencing, metadata, renderer or preload code changed by Q5e-2a', async () => {

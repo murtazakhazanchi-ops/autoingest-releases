@@ -83,8 +83,23 @@ async function _mapLimit(items, limit, fn) {
  * @returns {Promise<{batchesScanned:number, filesResumed:number, filesStale:number, eventsUpdated:number}>}
  */
 async function resumeInterruptedBatches() {
+  // EQI-5: a batch whose recovery record is unreadable (or missing beside its journal) can never resume — report it
+  // through the durable unprotected-batch notice (launch warning → Metadata Audit) instead of skipping it in silence.
+  let unusable = 0;
+  const isLive = (id) => !!exifService.getBatchStatus(id);
+  for (const u of await queueStore.listUnusableBatches({ isLive })) {
+    try {
+      await queueStore.quarantineUnusableBatch(u.batchId, u);
+      unusable++;
+      console.error(`[metadataQueueRecovery] batch ${u.batchId}: recovery record unusable (${u.kind}) — reported for Metadata Audit`);
+    } catch (err) {
+      console.error(`[metadataQueueRecovery] batch ${u.batchId}: could not report unusable recovery record: ${err.message}`);
+    }
+  }
+  if (unusable > 0) await exifService.loadInterruptedUnprotected().catch(() => {});
+
   const batchIds = await queueStore.listActiveBatchIds();
-  const summary = { batchesScanned: batchIds.length, filesResumed: 0, filesStale: 0, eventsUpdated: 0 };
+  const summary = { batchesScanned: batchIds.length, filesResumed: 0, filesStale: 0, eventsUpdated: 0, unusable };
 
   // eventJsonPath -> batchId[] whose file-level recovery is done and are waiting on
   // that event's single state persist before they can compact. Batches with no

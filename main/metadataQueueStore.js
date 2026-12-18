@@ -70,9 +70,16 @@ async function writeManifestOnce(batchId, manifestData) {
     return; // already written (e.g. a duplicate applyBatch call for the same batchId) — no-op, immutable.
   } catch { /* doesn't exist yet — proceed */ }
 
+  // EQI-5: the manifest is the batch's recovery record — flushed before the rename and the folder flushed after,
+  // so a power loss can never leave an empty or missing manifest behind a batch the app believed protected.
   const tmp = dest + '.tmp';
-  await fsp.writeFile(tmp, JSON.stringify(manifestData, null, 2), 'utf8');
+  const fh = await fsp.open(tmp, 'w');
+  try {
+    await fh.writeFile(JSON.stringify(manifestData, null, 2), 'utf8');
+    await fh.sync();
+  } finally { await fh.close(); }
   await fsp.rename(tmp, dest);
+  await _syncPath(queueDir(), { dir: true });
 }
 
 async function readManifest(batchId) {
@@ -186,6 +193,53 @@ async function listActiveBatchIds() {
   return entries
     .filter(e => e.isFile() && e.name.endsWith('.manifest.json'))
     .map(e => e.name.slice(0, -'.manifest.json'.length));
+}
+
+/**
+ * EQI-5: batches whose recovery record cannot be used — a manifest that is unreadable / not a manifest, or a
+ * journal left without any manifest. They can never resume, so they must be REPORTED, not skipped in silence.
+ * @returns {Promise<Array<{ batchId: string, kind: 'manifest-unreadable'|'manifest-missing', total: number }>>}
+ */
+async function listUnusableBatches({ isLive = () => false } = {}) {
+  let names;
+  try { names = await fsp.readdir(queueDir()); } catch { return []; }
+  const manifests = new Set(names.filter(n => n.endsWith('.manifest.json')).map(n => n.slice(0, -'.manifest.json'.length)));
+  const out = [];
+  const journalTotal = async (batchId) => new Set((await readJournal(batchId)).map(e => e.dest)).size;
+  for (const batchId of [...manifests].sort()) {
+    if (isLive(batchId)) continue;
+    const m = await readManifest(batchId);
+    if (m && Array.isArray(m.files)) continue;
+    out.push({ batchId, kind: 'manifest-unreadable', total: await journalTotal(batchId) });
+  }
+  for (const n of names.filter(x => x.endsWith('.journal.jsonl')).sort()) {
+    const batchId = n.slice(0, -'.journal.jsonl'.length);
+    if (manifests.has(batchId) || isLive(batchId)) continue;
+    // compactBatch moves the manifest first: a journal whose manifest is already in compacted/ is a FINISHED batch
+    // whose compaction was interrupted — complete the move, never report it.
+    try {
+      await fsp.access(path.join(compactedDir(), `${batchId}.manifest.json`));
+      await fsp.rename(journalPath(batchId), path.join(compactedDir(), `${batchId}.journal.jsonl`)).catch(() => {});
+      continue;
+    } catch { /* no compacted manifest — the batch never had a usable recovery record */ }
+    out.push({ batchId, kind: 'manifest-missing', total: await journalTotal(batchId) });
+  }
+  return out;
+}
+
+/**
+ * EQI-5: reports an unusable batch through the durable unprotected-batch notice (the launch warning that asks for a
+ * Metadata Audit), then moves its files aside (`unusable/`, kept for diagnosis) so later launches do not rescan them.
+ * The marker is written FIRST — if moving the files fails, the batch is simply reported again next launch.
+ */
+async function quarantineUnusableBatch(batchId, info = {}) {
+  await _writeMarker(batchId, { batchId, total: info.total || 0, eventId: null, at: new Date().toISOString(), outcome: 'unusable', reason: info.kind || 'manifest-unreadable' });
+  const dir = path.join(queueDir(), 'unusable');
+  await _ensureDir(dir);
+  for (const src of [manifestPath(batchId), journalPath(batchId)]) {
+    try { await fsp.rename(src, path.join(dir, path.basename(src))); }
+    catch (err) { if (err.code !== 'ENOENT') throw err; }
+  }
 }
 
 /**
@@ -345,6 +399,8 @@ module.exports = {
   readRootIdentity,
   writeManifestOnce,
   readManifest,
+  listUnusableBatches,
+  quarantineUnusableBatch,
   appendJournalEntry,
   readJournal,
   computeFileStates,

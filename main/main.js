@@ -361,7 +361,7 @@ app.whenReady().then(() => {
       .finally(() => dumpSortMetadata.resumeAll().catch(err => log(`[dump-sort] metadata resume failed (${err.code || 'error'})`)))
       .then(summary => {
         if (summary.batchesScanned > 0) {
-          log(`[main] Metadata queue resume: ${summary.batchesScanned} batch(es) scanned, ${summary.filesResumed} file(s) resumed, ${summary.filesStale} stale, ${summary.eventsUpdated} event(s) updated`);
+          log(`[main] Metadata queue resume: ${summary.batchesScanned} batch(es) scanned, ${summary.filesResumed} file(s) resumed, ${summary.filesStale} stale, ${summary.eventsUpdated} event(s) updated${summary.unusable ? `, ${summary.unusable} with an unusable recovery record (reported)` : ''}`);
         }
         // Prune old compacted batches only after resume has had first crack at the
         // active queue — retention is a disk-growth concern with no correctness

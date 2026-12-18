@@ -23,6 +23,7 @@ const config = require('../config/app.config');
 const { log } = require('../services/logger');
 const { readFileTags } = require('./exifService');
 const { hidePathBestEffort } = require('../services/internalFileProtection');
+const { updateEventJsonAtomic } = require('./eventJsonStore');
 
 // ── Paths ─────────────────────────────────────────────────────────────────────
 
@@ -415,33 +416,31 @@ async function _writeMetadataAndEventJson(eventFolderPath, metaDoc, syncTs) {
     throw new Error(`event.metadata.json write failed: ${err.message}`);
   }
 
-  // Step 2: update event.json (metadataIndex + lastMetadataSync; remove fileMeta if present)
-  const raw2 = await fsp.readFile(jsonPath, 'utf8');
-  const doc2 = JSON.parse(raw2);
-
-  doc2.metadataIndex = {
-    file:                 'event.metadata.json',
-    version:              1,
-    eventId:              doc2.eventId || null,
-    status:               'synced',
-    filesIndexed:         metaDoc.summary.filesIndexed,
-    externalKeywordCount: metaDoc.summary.externalKeywordCount,
-    unknownKeywordCount:  metaDoc.summary.unknownKeywordCount,
-    driftCount:           metaDoc.summary.driftCount,
-    updatedAt:            syncTs,
-  };
-  doc2.lastMetadataSync = syncTs;
-  delete doc2.lastMetadataSyncError;
-  if (doc2.fileMeta) delete doc2.fileMeta;  // migration cleanup
-  doc2.updatedAt = Date.now();
-
-  const tmp2 = jsonPath + '.tmp';
+  // Step 2: update event.json (metadataIndex + lastMetadataSync; remove fileMeta if present).
+  // EQI-5: through the shared per-event writer (eventJsonStore), so a background metadata batch or import committing to
+  // the same event.json in the meantime is never overwritten, and the two never share a temporary file.
   try {
-    await fsp.writeFile(tmp2, JSON.stringify(doc2, null, 2), 'utf-8');
-    await fsp.rename(tmp2, jsonPath);
+    await updateEventJsonAtomic(jsonPath, (doc2) => {
+      delete doc2.lastMetadataSyncError;
+      if (doc2.fileMeta) delete doc2.fileMeta;  // migration cleanup
+      return {
+        metadataIndex: {
+          file:                 'event.metadata.json',
+          version:              1,
+          eventId:              doc2.eventId || null,
+          status:               'synced',
+          filesIndexed:         metaDoc.summary.filesIndexed,
+          externalKeywordCount: metaDoc.summary.externalKeywordCount,
+          unknownKeywordCount:  metaDoc.summary.unknownKeywordCount,
+          driftCount:           metaDoc.summary.driftCount,
+          updatedAt:            syncTs,
+        },
+        lastMetadataSync: syncTs,
+        updatedAt: Date.now(),
+      };
+    });
     hidePathBestEffort(jsonPath).catch(() => {});
   } catch (err) {
-    try { await fsp.unlink(tmp2); } catch {}
     throw new Error(`event.json metadataIndex update failed: ${err.message}`);
   }
 }
@@ -1312,13 +1311,10 @@ async function syncEventMetadata(eventFolderPath, userDataPath) {
   } catch (err) {
     log(`[metadataSyncService] Sync failed for ${eventFolderPath}: ${err.message}`);
     try {
-      const raw    = await fsp.readFile(jsonPath, 'utf8');
-      const errDoc = JSON.parse(raw);
-      errDoc.lastMetadataSyncError = { message: err.message, at: new Date().toISOString() };
-      errDoc.updatedAt = Date.now();
-      const tmp = jsonPath + '.tmp';
-      await fsp.writeFile(tmp, JSON.stringify(errDoc, null, 2), 'utf-8');
-      await fsp.rename(tmp, jsonPath);
+      await updateEventJsonAtomic(jsonPath, () => ({
+        lastMetadataSyncError: { message: err.message, at: new Date().toISOString() },
+        updatedAt: Date.now(),
+      }));
     } catch { /* error recording failed — proceed */ }
     return {
       ok: false, success: false,
@@ -1611,4 +1607,6 @@ module.exports = {
   repairOverrideIds,
   getKeywordsByCategory,
   loadRegistryFull,
+  // Test-only (EQI-5): the event.metadata.json + event.json write step.
+  _test: { writeMetadataAndEventJson: _writeMetadataAndEventJson },
 };
