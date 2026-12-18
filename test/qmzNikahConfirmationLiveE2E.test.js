@@ -16,6 +16,7 @@ const os = require('os');
 const path = require('path');
 
 const PROJECT_ROOT = __dirname.replace(/\/test$/, '');
+const PACKAGED_APP = process.env.AI_PACKAGED_APP || null;
 function log(...args) { console.log('[qmz-nikah-confirm-e2e]', ...args); }
 let failures = 0;
 function check(cond, msg) { if (cond) { log('PASS —', msg); } else { failures++; log('FAIL —', msg); } }
@@ -108,7 +109,11 @@ async function domClick(window, selector) {
 }
 
 async function launch(userDataDir, pdfPath) {
-  const electronApp = await electron.launch({ args: [PROJECT_ROOT, `--user-data-dir=${userDataDir}`, '--no-sandbox'], cwd: PROJECT_ROOT, timeout: 60000 });
+  // AI_PACKAGED_APP=<path to the packaged executable> runs the same checks against a packaged build
+  // (e.g. dist/mac-arm64/AutoIngest.app/Contents/MacOS/AutoIngest) instead of the source tree.
+  const electronApp = PACKAGED_APP
+    ? await electron.launch({ executablePath: PACKAGED_APP, args: [`--user-data-dir=${userDataDir}`], timeout: 60000 })
+    : await electron.launch({ args: [PROJECT_ROOT, `--user-data-dir=${userDataDir}`, '--no-sandbox'], cwd: PROJECT_ROOT, timeout: 60000 });
   electronApp.process().stderr.on('data', (d) => { const s = String(d); if (/error/i.test(s)) process.stdout.write('[main-stderr] ' + s); });
   await electronApp.evaluate(async ({ dialog }, p) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [p] }); }, pdfPath);
   let window = await electronApp.firstWindow({ timeout: 60000 });
