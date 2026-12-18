@@ -138,38 +138,89 @@ t('malformed input never throws', () => {
   assert.equal(importWorkspaceView({ status: 'confirmed', candidates: [{ name: 'X', basis: 'confirmed' }] }, null).preselect, null);
 });
 
-// ── main-process query (companionService.photographerSuggestionForSource) without a card ──
-t('companionService: no card assessment running / no source → state "none" (field untouched)', () => {
+// ── main-process query without a card (EQI-5: cardRecognitionService; companionService delegates to it) ──
+t('card recognition not started / no source → state "none" (field untouched)', () => {
   const cs = require('../services/companionService');
   assert.equal(cs.photographerSuggestionForSource('').state, 'none');
   assert.equal(cs.photographerSuggestionForSource('/Volumes/NOCARD/DCIM').state, 'none');
   assert.equal(cs.photographerSuggestionForSource(42).state, 'none');
 });
 
-// ── parallel cards: each Import Workspace source gets ITS card's suggestion (the real routing function, run with a
-// stubbed card monitor and assessor — two attached cards, one named as a prefix of the other) ──
-t('companionService: parallel cards keep separate identities — each source resolves to its own card and assessment', () => {
-  const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'services', 'companionService.js'), 'utf8');
-  const i = src.indexOf('function photographerSuggestionForSource(');
-  const body = src.slice(i, src.indexOf('\n}\n', i) + 2);
+// ── parallel cards: each Import Workspace source gets ITS card's suggestion — the real cardRecognitionService with a
+// stubbed card monitor and assessor (two attached cards, one named as a prefix of the other) ──
+function recognitionWith(mode, jobs, cards) {
+  const rec = require('../services/cardRecognitionService');
+  rec.shutdown();
+  const synced = [];
+  let pollFn = null;
+  const monitor = { getLatest: () => ({ cards }), subscribe: (fn) => { pollFn = fn; return () => { pollFn = null; }; }, acquire: () => {}, release: () => {} };
+  rec.start({ monitor, mode, assessorFactory: () => ({
+    sync: (cs) => synced.push((cs || []).map(c => c.sourceId).sort().join(',')),
+    get: (id) => jobs[id] || null, shutdown: () => {}, getDiagnostics: () => ({ jobs: [] }), verify: async () => null,
+  }) });
+  return { rec, synced, poll: () => pollFn && pollFn() };
+}
+const confirmedJob = (name) => ({
+  state: 'complete', cameras: { groups: [{}], unknown: [], conflicts: [] },
+  // suggestionForJob caches on the job by registry state + list size; with no registry open the key is fixed.
+  photographerSuggestion: { key: 'registry-not-open|0', value: { status: 'confirmed', candidates: [{ name, basis: 'confirmed' }] } },
+});
+
+t('parallel cards keep separate identities — each source resolves to its own card and assessment', () => {
   const cards = [{ sourceId: 'A', mountpoint: '/Volumes/CARD' }, { sourceId: 'B', mountpoint: '/Volumes/CARD 2' }, { sourceId: 'C', mountpoint: '/Volumes/CARD3' }];
-  const jobs = {
-    A: { state: 'complete', cameras: { groups: [{}], unknown: 0, conflicts: 0 }, who: 'Testalpha Bhai' },
-    B: { state: 'complete', cameras: { groups: [{}], unknown: 0, conflicts: 0 }, who: 'Testbeta Bhai' },
-    C: { state: 'running', done: 3, total: 9 },
-  };
-  const view = (s, cams) => ({ state: 'ready', status: s.status, preselect: cams && cams.groups.length === 1 ? s.who : null });
-  const fn = new Function('_assessor', '_monitor', '_photographerSuggestion', 'require',
-    `${body}; return photographerSuggestionForSource;`)(
-    { get: (id) => jobs[id] }, { getLatest: () => ({ cards }) },
-    (job) => ({ status: 'confirmed', who: job.who }),
-    (m) => (m === './companionPhotographerSuggestion' ? { importWorkspaceView: view } : require(m)));
+  const jobs = { A: confirmedJob('Testalpha Bhai'), B: confirmedJob('Testbeta Bhai'), C: { state: 'running', done: 3, total: 9 } };
+  const { rec } = recognitionWith('all', jobs, cards);
+  const fn = (p) => rec.photographerSuggestionForSource(p);
   assert.equal(fn('/Volumes/CARD').preselect, 'Testalpha Bhai');
   assert.equal(fn('/Volumes/CARD/DCIM/100CANON').preselect, 'Testalpha Bhai', 'a folder inside the card resolves to that card');
   assert.equal(fn('/Volumes/CARD 2/DCIM').preselect, 'Testbeta Bhai', '"CARD 2" is never mistaken for "CARD" (name prefix)');
   assert.equal(fn('/Volumes/CARD3').state, 'assessing', 'a card still being assessed reports progress, no name');
   assert.deepEqual(fn('/Volumes/CARD3').progress, { done: 3, total: 9 });
   assert.equal(fn('/Volumes/CARDX').state, 'none', 'an unattached path is not a card');
+  rec.shutdown();
+});
+
+// ── EQI-5 Phase 4: suggestions no longer depend on the menu-bar companion being enabled ──
+t('companion off (on-demand): no card is read until the Import Workspace asks, then ONLY that card', () => {
+  const cards = [{ sourceId: 'A', mountpoint: '/Volumes/CARD' }, { sourceId: 'B', mountpoint: '/Volumes/CARD 2' }];
+  const jobs = {};
+  const { rec, synced, poll } = recognitionWith('on-demand', jobs, cards);
+  poll();
+  assert.ok(synced.every(x => x === ''), 'no background card reads with the companion off');
+  assert.equal(rec.photographerSuggestionForSource('/Volumes/CARD 2/DCIM').state, 'assessing', 'the first request starts reading that card');
+  assert.equal(synced[synced.length - 1], 'B', 'only the requested card is assessed');
+  jobs.B = confirmedJob('Testbeta Bhai');
+  poll();
+  assert.equal(synced[synced.length - 1], 'B', 'later polls keep only the requested card');
+  const r = rec.photographerSuggestionForSource('/Volumes/CARD 2');
+  assert.equal(r.preselect, 'Testbeta Bhai', 'confirmed, single camera → preselected for the operator to check');
+  cards.splice(1, 1);   // card B removed
+  poll();
+  assert.equal(synced[synced.length - 1], '', 'a removed card is forgotten');
+  rec.shutdown();
+});
+
+t('companion off: an uncertain identity is still never preselected (operator confirmation rule unchanged)', () => {
+  const cards = [{ sourceId: 'A', mountpoint: '/Volumes/CARD' }];
+  const observed = confirmedJob('Testalpha Bhai');
+  observed.photographerSuggestion.value = { status: 'observed', candidates: [{ name: 'Testalpha Bhai', basis: 'observed' }] };
+  const { rec } = recognitionWith('on-demand', { A: observed }, cards);
+  const r = rec.photographerSuggestionForSource('/Volumes/CARD');
+  assert.equal(r.state, 'ready');
+  assert.equal(r.preselect, null);
+  assert.deepEqual(r.candidates.map(c => c.name), ['Testalpha Bhai']);
+  rec.shutdown();
+});
+
+t('main.js starts card recognition before the companion, in a mode set by the companion setting, and routes the suggestion IPC to it', () => {
+  const main = require('fs').readFileSync(require('path').join(__dirname, '..', 'main', 'main.js'), 'utf8');
+  assert.ok(main.indexOf('_startCardRecognition();\n  _startCompanion();') > 0, 'recognition starts first');
+  assert.match(main, /mode: companionOn \? 'all' : 'on-demand'/);
+  assert.match(main, /'photographer:suggestForSource'[^\n]*cardRecognitionService'\)\.photographerSuggestionForSource/);
+  const cs = require('fs').readFileSync(require('path').join(__dirname, '..', 'services', 'companionService.js'), 'utf8');
+  assert.doesNotMatch(cs, /createCardAssessor\(/, 'the companion no longer creates its own assessor');
+  const learn = require('fs').readFileSync(require('path').join(__dirname, '..', 'services', 'photographerLearningRuntime.js'), 'utf8');
+  assert.match(learn, /cardRecognitionService'\)\.findAssessedRecords/, 'learning reuses the same assessment without the companion');
 });
 
 // ── renderer wiring (static): never overrides an operator choice, no auto-create ──

@@ -36,8 +36,8 @@ const operatorActivity = require('./operatorActivity');
 const {
   buildSnapshot, computePopupPosition, computePopupSize, resolveTrayAnchor, createAutoOpenTracker, handoffStatusText, localDateString,
 } = require('./companionModel');
-const { suggestForCard } = require('./companionPhotographerSuggestion');
-const { createCardAssessor } = require('./cardAssessmentService');
+// EQI-5: the card assessor is owned by the main-process card-recognition service (independent of the companion).
+const cardRecognition = require('./cardRecognitionService');
 const { summarize, filesForSelection, normalizeSelection } = require('./dateAssessmentModel');
 const { summarizeCameras } = require('./cameraAssessmentModel');
 const { createWorkspaceHandoff } = require('./workspaceHandoff');
@@ -127,7 +127,6 @@ function _metadataView() {
 }
 /** EQI-1.2: the photographer list and the already-open identity registry (never opened here). */
 let _listPhotographers = () => [];
-let _registryForSuggestions = null;
 let _log = () => {};
 let _lastBlurCloseAt = 0;
 let _ipcRegistered = false;
@@ -137,6 +136,8 @@ let _autoDismissTimer = null;
 let _autoOpenCount = 0;
 let _autoOpenSuppressedCount = 0;
 let _assessor = null;
+let _unsubscribeRecognition = null;
+let _ownsRecognition = false;
 let _handoff = null;
 let _dump = null;                // EQI-1 Event Dump controller (eventDumpCompanion.js)
 let _divide = null;              // EQI-2 Divide Photos Between Events (eventDumpDivide.js)
@@ -193,27 +194,6 @@ function _trayImage() {
 
 function _isFromPopup(event) {
   return !!_popup && !_popup.isDestroyed() && event.sender === _popup.webContents;
-}
-
-let _capCache = null;
-function _captureCache() {
-  if (!_capCache) _capCache = require('./captureMetadataCache').createCaptureMetadataCache();
-  return _capCache;
-}
-
-/**
- * The card volume's own identity for the capture-date cache: macOS VolumeUUID (FAT/exFAT: from the volume
- * serial written at format time). Never the label. null when unknown — then nothing is cached for the card.
- */
-function _volumeKey(mountpoint) {
-  if (process.platform !== 'darwin' || !mountpoint) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    require('child_process').execFile('/usr/sbin/diskutil', ['info', '-plist', mountpoint], { timeout: 5000, maxBuffer: 1 << 20 }, (err, stdout) => {
-      if (err) return resolve(null);
-      const m = /<key>VolumeUUID<\/key>\s*<string>([0-9A-Fa-f-]{8,64})<\/string>/.exec(String(stdout));
-      resolve(m ? { id: m[1].toUpperCase(), mountpoint } : null);
-    });
-  });
 }
 
 /** Path-free assessment view of one card for the popup (null before Q2 starts). */
@@ -301,19 +281,7 @@ function _cleanupView(sourceId) {
  * Never throws.
  */
 function _photographerSuggestion(job) {
-  if (job.state !== 'complete' || !job.cameras) return { status: 'unknown', reason: 'assessing', candidates: [] };
-  let registry;
-  try { registry = _registryForSuggestions ? _registryForSuggestions() : { ok: false, reason: 'registry-not-open' }; }
-  catch { registry = { ok: false, reason: 'registry-unavailable' }; }
-  let listNames = [];
-  try { listNames = _listPhotographers() || []; } catch { /* none */ }
-  const key = `${registry.ok ? registry.revision : registry.reason}|${listNames.length}`;
-  if (job.photographerSuggestion && job.photographerSuggestion.key === key) return job.photographerSuggestion.value;
-  let value;
-  try { value = suggestForCard({ records: job.records, assessed: job.cameras, registry, listNames }); }
-  catch { value = { status: 'unknown', reason: 'suggestion-failed', candidates: [] }; }
-  job.photographerSuggestion = { key, value };
-  return value;
+  return cardRecognition.suggestionForJob(job);
 }
 
 /**
@@ -330,24 +298,7 @@ function _photographerSuggestion(job) {
  *             cameras: number, unidentified: number, progress: { done: number, total: number }|null }}
  */
 function photographerSuggestionForSource(sourceRoot) {
-  const none = (reason) => ({ state: 'none', status: 'unknown', reason, candidates: [], preselect: null, cameras: 0, unidentified: 0, progress: null });
-  try {
-    if (typeof sourceRoot !== 'string' || !sourceRoot) return none('no-source');
-    if (!_assessor) return none('card-assessment-off');
-    const latest = _monitor ? _monitor.getLatest() : null;
-    const norm = (p) => require('path').resolve(p);
-    const root = norm(sourceRoot);
-    const card = ((latest && latest.cards) || []).find(c => c && c.mountpoint && (root === norm(c.mountpoint) || root.startsWith(norm(c.mountpoint) + require('path').sep)));
-    if (!card) return none('not-a-card');
-    const job = _assessor.get(card.sourceId);
-    if (!job) return { ...none('assessing'), state: 'assessing' };
-    if (job.state !== 'complete' || !job.cameras) {
-      return { ...none('assessing'), state: 'assessing', progress: { done: (job.done || 0) + (job.idDone || 0), total: (job.total || 0) + (job.idTotal || 0) } };
-    }
-    return require('./companionPhotographerSuggestion').importWorkspaceView(_photographerSuggestion(job), job.cameras);
-  } catch {
-    return none('suggestion-failed');
-  }
+  return cardRecognition.photographerSuggestionForSource(sourceRoot);
 }
 
 function _snapshot() {
@@ -986,7 +937,7 @@ function _onPoll(latest) {
     if (_view.sourceId === id) { _view = { mode: 'compact', sourceId: null }; _resizePopup(); }
     _seenSourceIds.delete(id);
   }
-  if (_assessor) _assessor.sync(latest && latest.cards);
+  // EQI-5: the card-recognition service syncs the assessor from the same monitor poll.
   _pushSnapshot();
   _maybeAutoOpen(latest);
 }
@@ -1064,7 +1015,6 @@ function init({ monitor, openApp, openMetadata = null, metadataSummary = null, d
   _cleanup = cleanup;
   if (_sourceIo && _sourceIo.onChange) _sourceIo.onChange(() => _pushSnapshot());
   _listPhotographers = listPhotographers;
-  _registryForSuggestions = registryForSuggestions;
   // CAM-001: the registry becoming ready (or failing) re-renders every card's suggestion at once.
   if (onRegistryChange) { try { onRegistryChange(() => _pushSnapshot()); } catch { /* suggestions stay on the poll */ } }
   _openApp = openApp;
@@ -1092,26 +1042,17 @@ function init({ monitor, openApp, openMetadata = null, metadataSummary = null, d
   }
 
   _autoOpen = createAutoOpenTracker();
-  _assessor = createCardAssessor({
-    // The workspace's own discovery rules; exifr / the shared ExifTool pool (read-only).
-    listMedia: (mountpoint) => require('../main/fileBrowser').scanMediaRecursive(mountpoint),
-    // One read per file for date + camera identity; maker-note follow-up only when needed.
-    readTags: (filePath, type) => require('./captureDateReader').readCaptureMetadata(filePath, type),
-    readIdentity: (filePath) => require('./captureDateReader').readIdentityTags(filePath),
-    // RC.14 hotfix: chunks of files in ONE ExifTool task each (per-file tasks cost ~40 ms of overhead apiece).
-    readTagsBatch: (files) => require('./captureDateReader').readCaptureMetadataBatch(files),
-    readIdentityBatch: (paths) => require('./captureDateReader').readIdentityTagsBatch(paths),
-    // A re-inserted card (same volume serial, same unchanged files) is not read again.
-    cache: _captureCache(),
-    volumeKey: _volumeKey,
-    statMount: _statMount,
-    // RC.14 hotfix: card discovery continues while another card imports (menu bar or main window) and while a
-    // Local First sync runs — reads are batched now (one ExifTool task per 100 files) and read-only. Only bulk
-    // archive work (a transfer export/import, a checksum run) still pauses it.
-    isPaused: () => operatorActivity.activeKinds().some(k => k === 'transfer' || k === 'checksum'),
-    onChange: _pushSnapshot,
-    log: _log,
-  });
+  // EQI-5: the one card-recognition service (main.js starts it first). A companion started on its own (tests, or a
+  // build that never started it) starts it here in 'all' mode — exactly the pre-EQI-5 behaviour — and stops it again.
+  if (!cardRecognition.getAssessor()) {
+    cardRecognition.start({
+      monitor, mode: 'all', log: _log, registryForSuggestions, listPhotographers,
+      isPaused: () => operatorActivity.activeKinds().some(k => k === 'transfer' || k === 'checksum'),
+    });
+    _ownsRecognition = true;
+  }
+  _assessor = cardRecognition.getAssessor();
+  _unsubscribeRecognition = cardRecognition.onChange(_pushSnapshot);
   _handoff = createWorkspaceHandoff({
     ipcMain,
     getMainWindow: () => windowRegistry.getMainWindow(),
@@ -1222,18 +1163,7 @@ function init({ monitor, openApp, openMetadata = null, metadataSummary = null, d
  * @returns {Promise<Map<string, object>>} src → record (main-process only; never sent to a renderer)
  */
 async function findAssessedRecords(files) {
-  const out = new Map();
-  if (!_assessor || !Array.isArray(files) || !files.length) return out;
-  for (const { sourceId } of _assessor.getDiagnostics().jobs) {
-    const job = await _assessor.verify(sourceId);
-    if (!job || job.state !== 'complete' || !Array.isArray(job.records)) continue;
-    const byPath = new Map(job.records.map(r => [r.path, r]));
-    for (const f of files) {
-      const r = byPath.get(f.src);
-      if (r && r.identity && Number.isFinite(f.size) && r.size === f.size) out.set(f.src, r);
-    }
-  }
-  return out;
+  return cardRecognition.findAssessedRecords(files);
 }
 
 /** Idempotent; safe to call from will-quit. */
@@ -1241,7 +1171,9 @@ function shutdown() {
   hidePopup();
   if (_unsubscribe) { _unsubscribe(); _unsubscribe = null; }
   _autoOpen = null;
-  if (_assessor) { _assessor.shutdown(); _assessor = null; }
+  if (_unsubscribeRecognition) { _unsubscribeRecognition(); _unsubscribeRecognition = null; }
+  _assessor = null;
+  if (_ownsRecognition) { cardRecognition.shutdown(); _ownsRecognition = false; }
   if (_handoff) { _handoff.unregister(); _handoff = null; }
   _dump = null;
   _divide = null;

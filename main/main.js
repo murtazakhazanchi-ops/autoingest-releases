@@ -400,6 +400,7 @@ app.whenReady().then(() => {
     mxControlService.init({ getMainWindow: () => _mxMainWin })
       .catch((err) => log(`[main] mxControlService failed to restart: ${err.message}`));
   });
+  _startCardRecognition();
   _startCompanion();
   // CAM-001 — open an existing Photographer Registry now, so a card's camera is recognised before
   // any import. Never awaited; the key is decrypted in a helper process (main never waits on the Keychain).
@@ -448,6 +449,24 @@ async function _resolveCompanionEvent(ref) {
     };
   }
   return null;
+}
+
+// EQI-5 — the one card-recognition service (capture dates + camera identity of attached cards), independent of the
+// menu-bar companion. Companion on: every card is read as it appears (its card list needs it). Companion off: only a
+// card the Import Workspace asks a photographer suggestion for is read — no background reads otherwise.
+function _startCardRecognition() {
+  const companionOn = process.env.AUTOINGEST_DISABLE_COMPANION !== '1' && settings.getCompanionEnabled();
+  try {
+    require('../services/cardRecognitionService').start({
+      monitor: sourceMonitor, mode: companionOn ? 'all' : 'on-demand', log,
+      // Card discovery continues while another card imports; only bulk archive work pauses it (RC.14 rule).
+      isPaused: () => operatorActivity.activeKinds().some(k => k === 'transfer' || k === 'checksum'),
+      registryForSuggestions: () => require('../services/photographerLearningRuntime').peekOpenRegistry(),
+      listPhotographers: () => require('./listManager').getList('photographers'),
+    });
+  } catch (err) {
+    log(`[main] card recognition failed to start: ${err.message}`);
+  }
 }
 
 // Menu-bar (macOS) / system-tray (Windows) companion — AI-FEAT-061. Opt out with
@@ -577,6 +596,7 @@ app.on('window-all-closed', () => {
 
 app.on('will-quit', () => {
   companionService.shutdown();
+  require('../services/cardRecognitionService').shutdown();
   photographerLearning.shutdown();
   sourceMonitor.release(MAIN_WINDOW_POLL_CONSUMER);
 });
@@ -4183,7 +4203,7 @@ ipcMain.handle('sourceCleanup:run', async (_e, { reviewId } = {}) => {
 ipcMain.handle('sourceCleanup:history', async () => sourceCleanup.history(20));
 // RC.16 correction (Part E): the Import Workspace's camera-based photographer suggestion — the menu-bar companion's
 // own card assessment and suggestion rules (companionService.photographerSuggestionForSource). Names only.
-ipcMain.handle('photographer:suggestForSource', async (_e, { sourceRoot } = {}) => companionService.photographerSuggestionForSource(typeof sourceRoot === 'string' ? sourceRoot : ''));
+ipcMain.handle('photographer:suggestForSource', async (_e, { sourceRoot } = {}) => require('../services/cardRecognitionService').photographerSuggestionForSource(typeof sourceRoot === 'string' ? sourceRoot : ''));
 ipcMain.handle('sourceCleanup:checkAgain', async (_e, { runId } = {}) => sourceCleanup.checkAgain(runId));
 app.whenReady().then(() => {
   sourceCleanup.recover().catch(err => log(`[source-cleanup] recovery failed: ${err.message}`));

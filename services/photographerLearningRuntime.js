@@ -145,8 +145,8 @@ async function _resolveEvidence(allFiles, { signal }) {
   const dc = duplicateCaptures ? { duplicateCaptures } : {};
   const sized = await _withSizes(files);
   if (sized.some(f => !Number.isFinite(f.size))) return { records: [], unread: files.length, source: 'unavailable' };
-  const companion = require('./companionService');
-  const cached = await companion.findAssessedRecords(sized).catch(() => new Map());
+  // EQI-5: the card-recognition service (independent of the menu-bar companion's enabled state).
+  const cached = await require('./cardRecognitionService').findAssessedRecords(sized).catch(() => new Map());
   if (cached.size === sized.length) return { records: sized.map(f => cached.get(f.src)), unread: 0, source: 'cache', ...dc };
   // These reads are on the SOURCE (card): registered so Eject Card waits for them (never cut mid-read).
   const srcDirs = [...new Set(sized.map(f => path.dirname(f.src)))].slice(0, 256);
