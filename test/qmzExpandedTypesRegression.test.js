@@ -170,12 +170,14 @@ async function mkQmzRoot() { return fsp.mkdtemp(path.join(os.tmpdir(), 'ai-qmz-t
     assert.equal(result.reason, 'unrecognized-sharaf');
   });
 
-  await t('D4: the "N" (not-applicable) marker is still excluded distinctly, never confused with "O"', () => {
+  // "N" means Nikah (documented product decision since 4bd5aab), never "not applicable".
+  await t('D4: the "N" (Nikah) marker is classified distinctly as Nikah, never confused with "O"', () => {
     const layout = { sharafIndex: 0, addressIndex: -1, codeIndex: -1 };
     const row = { items: [{ str: '1' }] };
     const result = P._classifyRow(row, ['N'], layout);
-    assert.equal(result.kind, 'excluded');
-    assert.equal(result.reason, 'sharaf-not-applicable');
+    assert.equal(result.kind, 'nikah');
+    assert.equal(result.nikahNumber, null);
+    assert.notEqual(result.sharaf, 'O');
   });
 
   await t('D5: _normalizeEntry builds a correct O entry via the real qmzService model (formatCode/parseCode/letterToType), not a second copy — now via the standing-rule folder-name-choice option, since only Q/M/Z are automatic', () => {

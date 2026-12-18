@@ -165,9 +165,14 @@ let _parse;
     await t('A4: correct Sharaf type extraction (type labels)', () => {
       assert.deepStrictEqual(r.sections[0].entries.map(e => e.type), ['Qadam', 'Qadam', 'Ziyafat', 'Majlis', 'Majlis']);
     });
-    await t('A5: the "N" row is ignored for folder generation but recorded as excluded', () => {
+    // "N" means Nikah (documented product decision since 4bd5aab — never "not applicable"). This
+    // fixture's N row sits between two self-contained numbered rows, so it has no visit to
+    // attach to and is reported with the specific Nikah association warning (existing rule).
+    await t('A5: the "N" row never generates a folder; reported as an unattached Nikah, not "not applicable"', () => {
       assert.ok(!r.sections[0].entries.some(e => e.folderName.includes('N')));
-      assert.ok(r.sections[0].excludedRows.some(x => x.reason === 'sharaf-not-applicable'));
+      assert.ok(!r.sections[0].excludedRows.some(x => x.reason === 'sharaf-not-applicable'));
+      assert.ok(r.sections[0].excludedRows.some(x => x.reason === 'nikah-without-primary-sharaf' && x.sharaf === 'N'));
+      assert.ok(!r.sections[0].entries.some(e => e.nikahConfirmation), 'a lone N never asks the multiplicity question');
     });
     await t('A6: no accidental entries from unrelated table data (continuation row produced nothing)', () => {
       assert.equal(r.sections[0].entries.length, 5);

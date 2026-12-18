@@ -228,7 +228,10 @@ async function main() {
   });
 
   // ── 8. Multiple N rows within one group ───────────────────────────────────────────────────
-  await t('8. multiple N rows within one group: one Nikah activity per row, never duplicate folders', async () => {
+  // EQI-5 "Revised QMZ Nikah Marker Confirmation Rule" supersedes the earlier one-chip-per-row
+  // (and later auto-collapse) expectation: two bare "N" rows are COUNTED, never collapsed or
+  // expanded automatically — the review must ask, so the parse-time count is unresolved (null).
+  await t('8. multiple N rows within one group: counted, confirmation required, never duplicate folders', async () => {
     const r = await parser.parseProgramPdf(buildPdf([
       { sharafOnly: ['Groom', 'Z', 'ABC-0001'] },
       { seqOnly: 2 },
@@ -237,7 +240,9 @@ async function main() {
       { full: [3, 'Next', 'Q', 'ABC-0004'] },
     ]));
     const entry = findEntry(r, '02Z');
-    assert.equal(entry.nikahCount, 2);
+    assert.equal(entry.unnumberedNikahRows, 2, 'both bare N rows are counted');
+    assert.equal(entry.nikahCount, null, 'no final count before the operator confirms');
+    assert.deepStrictEqual(entry.nikahConfirmation, { mode: 'unnumbered', unnumberedRows: 2, numbered: [], minCount: 1, maxCount: 2 });
     assert.equal(entryCodes(r).filter(c => c === '02Z').length, 1, 'still exactly one folder for this sequence');
   });
 

@@ -396,6 +396,13 @@ let _qprOcDecisions  = new Map();
 // to) the AQ/On-Chance decisions above — see _qprIsGated's own comment for how the three
 // combine. sectionId -> Map<entryKey, chosen option key (e.g. 'MZ'/'N'/'MZ-N')>.
 let _qprNameChoices  = new Map();
+// EQI-5 "Revised QMZ Nikah Marker Confirmation Rule" — a visit with two or more unnumbered
+// "N" rows (or bare "N" rows alongside numbered N1/N2 markers) needs the operator to say how
+// many separate Nikahs they represent (entry.nikahConfirmation, set by the parser). Never
+// auto-collapsed, never auto-expanded. sectionId -> Map<entryKey, { count, restored }>
+// where `count` is the TOTAL for 'unnumbered' mode and the number of ADDITIONAL Nikahs for
+// 'mixed' mode; `restored` marks a decision carried over from an earlier save.
+let _qprNikahDecisions = new Map();
 // "Add an optional, free-typing Folder label field" — a per-visit, operator-typed suffix
 // appended to the resolved sequence code with one hyphen (e.g. "02Q" + "Maghrib Isha Namaz" ->
 // "02Q-Maghrib Isha Namaz"). Entirely separate from the sequence code / Sharaf choice / AQ /
@@ -9815,8 +9822,10 @@ function _renderQMZRight() {
     const total    = Object.values(seq.photographers).reduce((s, p) => s + p.count, 0);
     const isActive = _qmzViewScope === 'sequence' && _qmzActiveLocation === seq.code;
     const hasNikah = !!stateSeqByCode.get(seq.code)?.additionalActivities?.includes('Nikah');
+    const savedNikahCount = stateSeqByCode.get(seq.code)?.nikahCount;
+    const nikahText = Number.isInteger(savedNikahCount) && savedNikahCount > 1 ? `Nikah ×${savedNikahCount}` : 'Nikah';
     const nikahHtml = hasNikah
-      ? `<span class="qmz-seq-chip-nikah" data-action="remove-nikah" data-code="${escapeHtml(seq.code)}" title="Click to remove the Nikah designation from ${escapeHtml(seq.code)}">Nikah</span>`
+      ? `<span class="qmz-seq-chip-nikah" data-action="remove-nikah" data-code="${escapeHtml(seq.code)}" title="Click to remove the Nikah designation from ${escapeHtml(seq.code)}">${nikahText}</span>`
       : '';
     return `<div class="qmz-seq-chip ${seq.letter.toLowerCase()}${isActive ? ' active' : ''}" data-code="${escapeHtml(seq.code)}" role="button" tabindex="0" title="Review files in ${escapeHtml(seq.code)}">
       <span class="qmz-seq-chip-code">${escapeHtml(seq.code)}</span>
@@ -10938,6 +10947,65 @@ function _qprSetNameChoice(sectionId, entryKey, optionKey) {
   _qprNameChoices.set(sectionId, bucket);
 }
 
+// ── EQI-5 Nikah multiplicity confirmation — independent of AQ, On-Chance and the folder-name
+// choice; keyed per entry exactly like them. ──────────────────────────────────────────────
+
+function _qprNikahDecisionFor(sectionId, entryKey) {
+  return _qprNikahDecisions.get(sectionId)?.get(entryKey) || null;
+}
+
+function _qprSetNikahDecision(sectionId, entryKey, count, restored = false) {
+  const bucket = _qprNikahDecisions.get(sectionId) || new Map();
+  bucket.set(entryKey, { count, restored });
+  _qprNikahDecisions.set(sectionId, bucket);
+}
+
+/** The Nikah chip labels for this entry as the review currently stands — null while a required
+ *  confirmation is unresolved (never a guessed count). */
+function _qprNikahChips(section, entry) {
+  const decision = entry.nikahConfirmation ? _qprNikahDecisionFor(section.id, _qprEntryKey(entry)) : null;
+  return window.QmzSequenceFormat.nikahChipLabels(entry, decision ? decision.count : undefined);
+}
+
+/** True while this entry's Nikah multiplicity still needs the operator's answer. Gates default
+ *  selection, Select All, the preview and folder creation, like every other open question. */
+function _qprIsNikahGated(section, entry) {
+  if (!entry.nikahConfirmation) return false;
+  return _qprNikahChips(section, entry) === null;
+}
+
+/** "Preserve the operator's decision across ... restart where supported" — the review itself
+ *  is not persisted, but a created sequence records its confirmed Nikah total in the workspace
+ *  state (qmzService.createSequence -> `nikahCount`). On re-import, a visit whose sequence
+ *  number/suffix matches exactly ONE saved sequence with a recorded total gets that answer
+ *  back (shown as restored and still changeable). Anything ambiguous stays unresolved. */
+function _qprRestoreNikahDecisions(parsed) {
+  const saved = (_qmzData?.state?.sequences || []).filter(s => Number.isInteger(s.nikahCount) && s.nikahCount > 0);
+  if (!saved.length) return;
+  for (const section of parsed.sections) {
+    for (const entry of section.entries) {
+      const conf = entry.nikahConfirmation;
+      if (!conf) continue;
+      const matches = saved.filter(s => s.number === entry.number && (s.suffix || '') === (entry.suffix || ''));
+      if (matches.length !== 1) continue;
+      const count = conf.mode === 'mixed' ? matches[0].nikahCount - conf.numbered.length : matches[0].nikahCount;
+      if (!Number.isInteger(count) || count < conf.minCount || count > conf.maxCount) continue;
+      _qprSetNikahDecision(section.id, _qprEntryKey(entry), count, true);
+    }
+  }
+}
+
+function _qprNikahQuestionFor(entry) {
+  const sr = String(entry.number).padStart(2, '0') + (entry.suffix || '');
+  const conf = entry.nikahConfirmation;
+  if (conf.mode === 'mixed') {
+    const numberedText = conf.numbered.map(n => `N${n}`).join(' and ');
+    const rows = conf.unnumberedRows === 1 ? 'an unnumbered N marker' : `${conf.unnumberedRows} unnumbered N markers`;
+    return `Sequence ${sr} has ${numberedText} and also ${rows}. Do the unnumbered markers represent additional Nikahs, or the same Nikah already numbered?`;
+  }
+  return `Multiple Nikah markers detected in Sequence ${sr}. How many separate Nikah events should be represented?`;
+}
+
 /** The combined selection gate — an entry is eligible for default selection/Select All/
  *  creation only once EVERY dimension that applies to it (AQ, On-Chance, and now the folder-
  *  name choice) is resolved in its favor. Mirrors this feature's own "keep visit occurrence
@@ -10946,7 +11014,7 @@ function _qprSetNameChoice(sectionId, entryKey, optionKey) {
  *  base code) regardless of its On-Chance answer, and an unresolved folder-name choice gates
  *  the entry regardless of either of the other two (there is no code to create yet at all). */
 function _qprIsGated(section, entry) {
-  return _qprIsOcGated(section, entry) || _qprIsAqGated(section, entry) || _qprIsNameChoiceGated(section, entry);
+  return _qprIsOcGated(section, entry) || _qprIsAqGated(section, entry) || _qprIsNameChoiceGated(section, entry) || _qprIsNikahGated(section, entry);
 }
 
 /** The single, unified "is this row actually creatable right now" check — every call site
@@ -10999,6 +11067,7 @@ function _qprOpenReview(parsed) {
   _qprAqDecisions  = new Map(); // a new import always starts a fresh A/A1/A2 review — nothing carries over
   _qprOcDecisions  = new Map(); // ...and likewise for every On-Chance occurrence decision
   _qprNameChoices  = new Map(); // ...and likewise for every folder-name choice
+  _qprNikahDecisions = new Map(); // ...Nikah multiplicity starts unresolved, except a decision restored from an earlier save (below)
   _qprFolderLabels = new Map(); // ...and likewise for every free-typed folder label
   _qprWorkspaceCityAtOpen = _qmzEventContext?.component?.city || null;
   _qprSuggestedSectionId  = parsed.fatal ? null : _qprComputeSuggestion(parsed.sections, _qprWorkspaceCityAtOpen);
@@ -11033,6 +11102,8 @@ function _qprOpenReview(parsed) {
     // neither of which this branch touches).
     _qprActiveSectionId = parsed.sections[0]?.id || null;
   }
+
+  if (!parsed.fatal) _qprRestoreNikahDecisions(parsed);
 
   // Conservative checkbox defaults (Phase 5E's own rule, preserved exactly): only the
   // genuinely-confirmed case — a lone section, or one uniquely matching the active workspace
@@ -11076,6 +11147,7 @@ function _qprCloseReview() {
   _qprAqDecisions = new Map();
   _qprOcDecisions = new Map();
   _qprNameChoices = new Map();
+  _qprNikahDecisions = new Map();
   _qprFolderLabels = new Map();
   _qprWorkspaceCityAtOpen = null;
   _qprEnrouteChecked = true;
@@ -11334,7 +11406,7 @@ function _qprRenderAqConfirmations() {
   // ONE compact summary line replaces the eight panels below. Below six, nothing changes here
   // at all — the existing per-visit question-and-buttons block is kept exactly as before.
   const ocRowMode = _qprOcRowModeActive(section);
-  const needsAny = section.entries.filter(e => e.needsAqConfirmation || e.needsFolderNameChoice || (e.onChance && !ocRowMode));
+  const needsAny = section.entries.filter(e => e.needsAqConfirmation || e.needsFolderNameChoice || e.nikahConfirmation || (e.onChance && !ocRowMode));
   if (!needsAny.length && !ocRowMode) { el.innerHTML = ''; return; }
 
   const ocSummaryHtml = ocRowMode ? (() => {
@@ -11396,6 +11468,33 @@ function _qprRenderAqConfirmations() {
           ${statusHtml}
         </div>`);
     }
+    if (entry.nikahConfirmation) {
+      // EQI-5 — one radio card per allowed count, each previewing the exact chips it would
+      // produce, so the operator sees the result before choosing. The sequence folder itself
+      // never depends on this answer; only the chips and the recorded Nikah total do.
+      const conf = entry.nikahConfirmation;
+      const decision = _qprNikahDecisionFor(section.id, key);
+      const sr = String(entry.number).padStart(2, '0') + (entry.suffix || '');
+      const optionsHtml = [];
+      for (let n = conf.minCount; n <= conf.maxCount; n++) {
+        const chips = window.QmzSequenceFormat.nikahChipLabels(entry, n) || [];
+        const isChosen = !!decision && decision.count === n;
+        const label = conf.mode === 'mixed'
+          ? (n === 0 ? 'Same Nikah — no additional chip' : `${n} additional Nikah${n === 1 ? '' : 's'}`)
+          : `${n} Nikah${n === 1 ? '' : 's'}`;
+        optionsHtml.push(`<button type="button" class="qpr-choice-option qpr-nikah-option" role="radio" aria-checked="${isChosen}" data-key="${_qprEsc(key)}" data-count="${n}">
+            <span class="qpr-choice-check" aria-hidden="true"></span>
+            <span class="qpr-choice-text"><span class="qpr-choice-label">${_qprEsc(label)}</span> — ${chips.map(c => `<span class="qpr-nikah-badge">${_qprEsc(c)}</span>`).join(' ')}</span>
+          </button>`);
+      }
+      const statusHtml = decision
+        ? `<span class="qpr-aq-status confirmed">${decision.restored ? 'Restored from the earlier save' : 'Confirmed'}</span>`
+        : `<span class="qpr-aq-status pending">Nikah confirmation required</span>`;
+      blocks.push(`
+        <div class="qpr-aq-question">${_qprEsc(_qprNikahQuestionFor(entry))}</div>
+        <div class="qpr-choice-group qpr-nikah-choice-group" role="radiogroup" aria-label="Nikah count for sequence ${_qprEsc(sr)}">${optionsHtml.join('')}</div>
+        <div class="qpr-aq-controls">${statusHtml}</div>`);
+    }
     if (entry.onChance && !ocRowMode) {
       const ocState = _qprOcStateFor(section.id, key);
       const ocStatusHtml = ocState === 'took-place'
@@ -11438,6 +11537,18 @@ function _qprApplyGateTransition(section, entry) {
 function _qprHandleAqConfirmationClick(e) {
   const section = _qprActiveSection();
   if (!section) return;
+
+  const nikahBtn = e.target.closest('.qpr-nikah-option');
+  if (nikahBtn) {
+    const key = nikahBtn.dataset.key;
+    const entry = section.entries.find(x => _qprEntryKey(x) === key);
+    const count = parseInt(nikahBtn.dataset.count, 10);
+    if (!entry || !entry.nikahConfirmation || !Number.isInteger(count)) return;
+    _qprSetNikahDecision(section.id, key, count, false);
+    _qprApplyGateTransition(section, entry);
+    _qprRender();
+    return;
+  }
 
   const nameBtn = e.target.closest('.qpr-choice-option');
   if (nameBtn) {
@@ -11513,6 +11624,7 @@ function _qprRenderEntryTable() {
     const aqState = entry.needsAqConfirmation ? _qprAqStateFor(section.id, key) : null;
     const ocState = entry.onChance ? _qprOcStateFor(section.id, key) : null;
     const nameChoiceGated = entry.needsFolderNameChoice && !_qprCorrections.get(section.id)?.get(key) && !_qprNameChoiceFor(section.id, key);
+    const nikahGated = _qprIsNikahGated(section, entry);
     // A GROUPED decline is never "Declined" in the row's own status pill — its base code is
     // fully eligible (see _qprIsAqGated's own comment) — only a STANDALONE decline, or a
     // skipped On-Chance occurrence, permanently excludes the row for this review.
@@ -11532,7 +11644,7 @@ function _qprRenderEntryTable() {
         : standaloneAqDeclined
           ? `<span class="qpr-status-pill declined" title="Declined — not eligible for creation">Declined</span>`
           : gated
-            ? `<span class="qpr-status-pill pending" title="Awaiting confirmation above">${nameChoiceGated ? 'Needs Name' : 'Needs Answer'}</span>`
+            ? `<span class="qpr-status-pill pending" title="${nikahGated && !nameChoiceGated ? 'Nikah confirmation required' : 'Awaiting confirmation above'}">${nameChoiceGated ? 'Needs Name' : nikahGated ? 'Nikah?' : 'Needs Answer'}</span>`
             : isDuplicate
               ? `<span class="qpr-status-pill duplicate" title="Duplicate folder name within this section">Duplicate</span>`
               : `<span class="qpr-status-pill valid">Valid</span>`;
@@ -11560,8 +11672,13 @@ function _qprRenderEntryTable() {
     // accessible summary instead of forcing the row onto a second line — see the
     // INLINE_CHIP_LIMIT branch below.
     const eventChips = [];
-    for (const n of (entry.nikahMarkers || [])) {
-      eventChips.push({ text: n != null ? `Nikah ${n}` : 'Nikah', title: 'Nikah will also take place during this sequence' });
+    // EQI-5 — chips follow the operator's confirmed Nikah count (see _qprNikahChips); while
+    // that is unresolved a single "Nikah ?" placeholder is shown, never a guessed count.
+    const nikahChips = _qprNikahChips(section, entry);
+    if (nikahChips === null) {
+      eventChips.push({ text: 'Nikah ?', title: 'Nikah confirmation required — choose the number of Nikahs above' });
+    } else {
+      for (const text of nikahChips) eventChips.push({ text, title: 'Nikah will also take place during this sequence' });
     }
     // Mirrors the Nikah loop exactly, for numbered Majmui Ziyafat occurrences (see MZ_RE's
     // own comment in main/qmzProgramPdfParser.js) — present unconditionally, same as Nikah's
@@ -11937,6 +12054,9 @@ function _qprSelectedCreatableEntries() {
       // recognize a differently-named folder as the SAME visit rather than a new one.
       nameChoiceSiblingLetters: entry.needsFolderNameChoice ? (entry.folderNameOptions || []).map(o => o.letters).filter(l => l !== eff.letter) : [],
       hasNikah: !!entry.hasNikah, aqeeqaIncluded,
+      // EQI-5 — the confirmed Nikah total (never set for an unresolved visit — those are gated
+      // out above), recorded on the sequence so a later re-import can restore the answer.
+      nikahCount: entry.hasNikah ? (_qprNikahChips(section, entry) || []).length : 0,
     });
   }
   return out;
@@ -12126,7 +12246,7 @@ async function _qprConfirmCreate() {
   try {
     resp = await window.api.qmzCreateReviewedSequences({
       qmzRoot: _qmzRoot, // read fresh at call time, not captured when the PDF was imported
-      entries: entries.map(e => ({ number: e.number, letter: e.letter, suffix: e.suffix, hasNikah: !!e.hasNikah, aqeeqaIncluded: !!e.aqeeqaIncluded, nameChoiceSiblingLetters: e.nameChoiceSiblingLetters || [], label: e.label || '' })),
+      entries: entries.map(e => ({ number: e.number, letter: e.letter, suffix: e.suffix, hasNikah: !!e.hasNikah, nikahCount: e.nikahCount || 0, aqeeqaIncluded: !!e.aqeeqaIncluded, nameChoiceSiblingLetters: e.nameChoiceSiblingLetters || [], label: e.label || '' })),
       includeEnroute: _qprEnrouteChecked,
     });
   } catch (err) {

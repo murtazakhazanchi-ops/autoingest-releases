@@ -24,7 +24,7 @@ const { execFileSync } = require('node:child_process');
 // Q5's OWN changes since a base: its non-merge commits on the first-parent line, plus uncommitted
 // and untracked work. Stable changes merged in (e.g. v0.9.17) arrive through merge commits and are
 // therefore not counted as Q5 changes by these stage-boundary checks.
-const { EQI5_FILES, publishedOnlyFiles } = require('./support/publishedReleaseScope');
+const { EQI5_FILES, eqi5NikahFiles, publishedOnlyFiles } = require('./support/publishedReleaseScope');
 function q5OwnFiles(base) {
   const run = (args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).split('\n');
   return [...new Set([
@@ -390,6 +390,7 @@ const add = (ev, additions, extra = {}) => {
     // card recognition independent of the companion, and the test corrections. Everything else since Q5e-2a
     // must already be inside the published tag (see test/support/publishedReleaseScope.js).
     for (const f of EQI5_FILES) allowed.add(f);
+    for (const f of eqi5NikahFiles(ROOT)) allowed.add(f); // EQI-5 Nikah confirmation rule — scoped, see publishedReleaseScope.js
     const published = publishedOnlyFiles(ROOT, base);
     assert.deepEqual(changed.filter(f => !allowed.has(f) && !published.has(f)), []);
   });

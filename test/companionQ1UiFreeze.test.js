@@ -646,6 +646,16 @@ function withoutQmzRc12(file, lines) {
   return lines.filter((l) => { const n = left.get(l) || 0; if (n > 0) { left.set(l, n - 1); return false; } return true; });
 }
 const RC17_PRELOAD_CHANNELS = ['photographer:suggestForSource'];
+// EQI-5 "Revised QMZ Nikah Marker Confirmation Rule" (owner-approved, explicitly scoped to Nikah multiplicity): the
+// renderer.js / qmzSequenceFormat.js lines changed since the published RC.17 — exempt only while every one of them sits
+// inside a QMZ PDF-review function or the shared nikahChipLabels helper (else [] and the change is reported).
+const { eqi5NikahLines } = require('./support/publishedReleaseScope');
+const EQI5_NIKAH = new Map(['renderer/renderer.js', 'renderer/qmzSequenceFormat.js'].map(f => [f, eqi5NikahLines(ROOT, f)]));
+function withoutEqi5Nikah(file, lines) {
+  const left = new Map();
+  for (const l of EQI5_NIKAH.get(file) || []) left.set(l, (left.get(l) || 0) + 1);
+  return lines.filter((l) => { const n = left.get(l) || 0; if (n > 0) { left.set(l, n - 1); return false; } return true; });
+}
 const EQI31_RENDERER = new Set([...EQI31_RENDERER_REMOVED, ...EQI31_RENDERER_ADDED, ...EQI32_RENDERER_ADDED, ...EQI32H_RENDERER, ...EQI4_RENDERER]);
 const EQI32_SCRIPT = '<script src="crossEventMove.js" defer></script>';
 const EQI32H_SCRIPT = '<script src="captureTime.js" defer></script>';
@@ -670,12 +680,12 @@ t('no existing renderer file changed except the approved handoff listener (main 
   const EQI32_MAIN_WINDOW = ['renderer/crossEventMove.js', 'renderer/captureTime.js', 'renderer/sourceCleanup.js'];
   const offending = [...changed].filter(f => f.startsWith('renderer/') && !f.startsWith('renderer/companion/') && ![APPROVED_RENDERER_TOUCH, Q5C_INDEX, Q5C_MODULE, Q5D_MODULE, Q5E_MODULE, EQI1_MODULE, EQI1_ROUTER, EQI1_SESSION_UI, ...EQI21_WINDOW, ...EQI3_MAIN_WINDOW, ...EQI31_MAIN_WINDOW, ...EQI32_MAIN_WINDOW].includes(f))
     // EQI-5: the shared QMZ sequence-format module, only while its entire change is the published QMZ RC.12 diff.
-    .filter(f => !(f === 'renderer/qmzSequenceFormat.js' && withoutQmzRc12(f, diffLines(f)).length === 0));
+    .filter(f => !(f === 'renderer/qmzSequenceFormat.js' && withoutEqi5Nikah(f, withoutQmzRc12(f, diffLines(f))).length === 0));
   assert.deepEqual(offending, []);
 });
 
 t('renderer.js: handoff listener is additions only and draws nothing', () => {
-  const all = withoutQmzRc12(APPROVED_RENDERER_TOUCH, diffLines(APPROVED_RENDERER_TOUCH)).filter(l => !EQI3_RENDERER_REMOVED.includes(l) && !EQI3_RENDERER_ADDED.includes(l) && !EQI31_RENDERER.has(l) && !RC17_RENDERER_SET.has(l));
+  const all = withoutEqi5Nikah(APPROVED_RENDERER_TOUCH, withoutQmzRc12(APPROVED_RENDERER_TOUCH, diffLines(APPROVED_RENDERER_TOUCH))).filter(l => !EQI3_RENDERER_REMOVED.includes(l) && !EQI3_RENDERER_ADDED.includes(l) && !EQI31_RENDERER.has(l) && !RC17_RENDERER_SET.has(l));
   // Q5c: the only changed existing line is the Metadata Management tab list gaining its fourth id.
   assert.deepEqual(all.filter(l => l.startsWith('-')), all.some(l => l === `+${Q5C_TAB_LINE_NEW}`) ? [`-${Q5C_TAB_LINE_OLD}`] : [], 'no existing line removed or changed');
   const lines = all.filter(l => l !== `+${Q5C_TAB_LINE_NEW}` && l !== `-${Q5C_TAB_LINE_OLD}` && !EQI1_RENDERER_LINES.includes(l));
@@ -800,9 +810,14 @@ t('main window vs published RC.16 (' + RC16_TAG + '): only the approved RC.17 li
     ...git('ls-files', '--others', '--exclude-standard').split('\n'),
   ].filter(Boolean));
   const window = [...files].filter(f => (f.startsWith('renderer/') && !f.startsWith('renderer/companion/')) || f === 'main/preload.js' || f.startsWith('assets/'));
-  assert.deepEqual(window.filter(f => !['renderer/renderer.js', 'renderer/index.html', 'renderer/captureTime.js', 'main/preload.js'].includes(f)), [], 'no other main-window file changed since RC.16');
+  const nikahOnly = (f) => (EQI5_NIKAH.get(f) || []).length > 0 && withoutEqi5Nikah(f, since(f)).length === 0;
+  assert.deepEqual(window.filter(f => !['renderer/renderer.js', 'renderer/index.html', 'renderer/captureTime.js', 'main/preload.js'].includes(f) && !nikahOnly(f)), [], 'no other main-window file changed since RC.16');
   const sorted = (a) => a.slice().sort();
-  if (files.has('renderer/renderer.js')) assert.deepEqual(sorted(since('renderer/renderer.js')), sorted(RC17_RENDERER), 'renderer.js differs from RC.16 by exactly the approved RC.17 lines');
+  // EQI-5 Nikah: since() compares with RC.16, so the RC.17->now Nikah diff is netted out (its '-' lines were RC.17 lines).
+  const rendererSince = since('renderer/renderer.js');
+  const nikahR = EQI5_NIKAH.get('renderer/renderer.js') || [];
+  const netRenderer = [...withoutEqi5Nikah('renderer/renderer.js', rendererSince), ...nikahR.filter(l => l.startsWith('-')).map(l => '+' + l.slice(1)).filter(l => RC17_RENDERER.includes(l) && !rendererSince.includes(l))];
+  if (files.has('renderer/renderer.js')) assert.deepEqual(sorted(netRenderer), sorted(RC17_RENDERER), 'renderer.js differs from RC.16 by exactly the approved RC.17 lines (plus the scoped EQI-5 Nikah lines)');
   if (files.has('renderer/index.html')) assert.deepEqual(since('renderer/index.html'), RC17_INDEX_LINES, 'index.html differs from RC.16 by exactly the .pg-suggest-* rules');
   if (files.has('main/preload.js')) assert.deepEqual(since('main/preload.js'), RC17_PRELOAD_LINES, 'preload differs from RC.16 by exactly the suggestion channel');
   if (files.has('renderer/captureTime.js')) {

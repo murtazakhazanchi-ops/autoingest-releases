@@ -63,4 +63,50 @@ const EQI5_FILES = [
   'test/eqi21IndependentCompanionLive.test.js',
 ];
 
-module.exports = { EQI5_FILES, PUBLISHED_THROUGH, publishedOnlyFiles, publishedRemovedLines, withoutLines };
+// EQI-5 "Revised QMZ Nikah Marker Confirmation Rule" (owner brief, explicitly scoped: "a change to the Nikah
+// multiplicity confirmation rule, not authorization for unrelated QMZ changes"). The QMZ-only modules are listed
+// outright; the two shared renderer files are exempt only while EVERY line changed since the published tag (working
+// tree included) sits inside a QMZ PDF-review function (or the shared nikahChipLabels helper) — see eqi5NikahLines.
+const EQI5_NIKAH_QMZ_FILES = [
+  'main/qmzProgramPdfParser.js', 'main/qmzService.js',
+  'test/qmzNikahConfirmationRule.test.js', 'test/qmzNikahConfirmationLiveE2E.test.js', 'test/qmzMultiRowNikahParsing.test.js',
+  'test/qmzProgramPdfParser.test.js', 'test/qmzExpandedTypesRegression.test.js',
+];
+const EQI5_NIKAH_SCOPED = {
+  // top-level declarations at column 0 — the QMZ PDF review (_qpr*) and the QMZ workspace sequence list
+  'renderer/renderer.js': { decl: /^(?:async\s+)?function\s+([\w$]+)|^(?:let|const)\s+([\w$]+)/, ok: /^(_qpr[A-Z]\w*|_renderQMZRight)$/ },
+  // declarations inside the module's IIFE (two-space indent) — only the Nikah chip helper and the export line
+  'renderer/qmzSequenceFormat.js': { decl: /^ {2}(?:async\s+)?function\s+([\w$]+)|^ {2}(?:let|const)\s+([\w$]+)/, ok: /^(nikahChipLabels|exportsObj)$/ },
+};
+
+/** Lines ('+…'/'-…') of `file` changed since PUBLISHED_THROUGH (working tree included) when ALL of them are inside
+ *  the allowed QMZ declarations — otherwise [] (nothing exempt, so any stray change is still reported). */
+function eqi5NikahLines(root, file) {
+  const spec = EQI5_NIKAH_SCOPED[file];
+  const tag = _publishedCommit(root);
+  if (!spec || !tag) return [];
+  const diff = _git(root, ['diff', '-U0', tag, '--', file]);
+  const src = require('fs').readFileSync(require('path').join(root, file), 'utf8').split('\n');
+  for (const l of diff) {
+    const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(l);
+    if (!m) continue;
+    const start = +m[1], n = m[2] === undefined ? 1 : +m[2];
+    for (let ln = Math.max(start, 1); ln <= Math.max(start, start + n - 1); ln++) {
+      let up = null, down = null;
+      for (let i = ln - 1; i >= 0 && !up; i--) { const d = spec.decl.exec(src[i]); if (d) up = d[1] || d[2]; }
+      if (up && spec.ok.test(up)) continue;
+      // A comment or blank line may instead be the leading comment of the NEXT declaration (comments run no code).
+      if (!/^\s*(\/\/|\/\*\*?|\*|$)/.test(src[ln - 1] || '')) return [];
+      for (let i = ln - 1; i < src.length && !down; i++) { const d = spec.decl.exec(src[i]); if (d) down = d[1] || d[2]; }
+      if (!down || !spec.ok.test(down)) return [];
+    }
+  }
+  return diff.filter(l => /^[+-]/.test(l) && !/^(\+\+\+|---) /.test(l));
+}
+
+/** Files the Nikah confirmation change may touch, given the current tree (scoped files only while in scope). */
+function eqi5NikahFiles(root) {
+  return [...EQI5_NIKAH_QMZ_FILES, ...Object.keys(EQI5_NIKAH_SCOPED).filter(f => eqi5NikahLines(root, f).length > 0)];
+}
+
+module.exports = { EQI5_FILES, PUBLISHED_THROUGH, publishedOnlyFiles, publishedRemovedLines, withoutLines, eqi5NikahLines, eqi5NikahFiles, EQI5_NIKAH_SCOPED };

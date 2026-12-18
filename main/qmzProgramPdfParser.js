@@ -534,6 +534,7 @@ function _groupClassifiedRows(classifiedRows) {
           aqMarkers: pending.aqMarkers, onChance: pending.onChance,
           addressText: pending.addressText, codeText: pending.codeText,
           nikahMarkers: pending.nikahMarkers, mzMarkers: pending.mzMarkers,
+          unnumberedNikahRows: pending.unnumberedNikahRows,
         },
         sourcePage: pending.sourcePage, sourceRow: pending.sourceRow,
       });
@@ -569,6 +570,12 @@ function _groupClassifiedRows(classifiedRows) {
       // existing single-badge behavior), or the parsed positive integer for a numbered one
       // ("N1"/"N-1"/...). See the 'nikah' branch below for how a row is added to this array.
       nikahMarkers: [],
+      // EQI-5 "Revised QMZ Nikah Marker Confirmation Rule" — nikahMarkers above stays one
+      // entry per DISTINCT marker, but a repeated bare "N" is no longer silently collapsed:
+      // every unnumbered "N" row absorbed into this visit is COUNTED here, so the review can
+      // ask the operator how many separate Nikahs those rows represent (never auto-collapsed
+      // to one, never auto-expanded to one-per-row).
+      unnumberedNikahRows: 0,
       // Mirrors nikahMarkers exactly, for numbered Majmui Ziyafat occurrences (see MZ_RE's own
       // comment) — populated by the 'data'/'sharaf-open' branch below whenever the absorbed
       // row's own (already-normalized) sharaf is 'MZ'.
@@ -704,6 +711,7 @@ function _groupClassifiedRows(classifiedRows) {
       if (!pending) { openPending(classified, sourcePage, sourceRow); pending.sharaf = ''; }
       if (!pending.sharaf && !pending.markerSharafForWarning) pending.markerSharafForWarning = classified.sharaf;
       if (!pending.nikahMarkers.includes(classified.nikahNumber)) pending.nikahMarkers.push(classified.nikahNumber);
+      if (classified.nikahNumber == null) pending.unnumberedNikahRows += 1;
       if (classified.addressText && !pending.addressText) pending.addressText = classified.addressText;
       if (classified.codeText && !pending.codeText) pending.codeText = classified.codeText;
       absorbOnChance(classified);
@@ -857,6 +865,37 @@ const DEFAULT_AUTO_TYPES = new Set(['Q', 'M', 'Z']);
 // never silently affect the other's wording.
 const FOLDER_NAME_CHOICE_LABELS = { O: 'Olda', AQ: 'Aqeeqa', MZ: 'Majmui Ziyafat', N: 'Nikah' };
 
+// ── EQI-5 "Revised QMZ Nikah Marker Confirmation Rule" ───────────────────────────────────
+// Supersedes the earlier rule that collapsed repeated unnumbered "N" markers into one chip.
+//   - one bare "N" (and no numbered marker)  -> one "Nikah" chip, no question asked;
+//   - two or more bare "N" rows, no numbered -> ask: how many separate Nikahs (1..rows);
+//   - numbered markers only (N1/N-1/N2/...)  -> each keeps its own numbered chip, no question;
+//   - numbered + one or more bare "N" rows   -> ask: how many ADDITIONAL Nikahs the bare rows
+//     represent (0 = they duplicate an already-numbered Nikah, up to the bare row count).
+// The answer only ever changes the CHIPS shown and the Nikah count recorded for the
+// sequence — never the sequence folder itself (every Nikah of one visit stays under that
+// visit's single sequence folder). Older parses without the row count fall back to the
+// distinct-marker count, i.e. the earlier behaviour.
+function _unnumberedNikahRows(dataRow) {
+  const markers = dataRow.nikahMarkers || [];
+  if (Number.isInteger(dataRow.unnumberedNikahRows)) return dataRow.unnumberedNikahRows;
+  return markers.includes(null) ? 1 : 0;
+}
+
+function _nikahConfirmationFor(dataRow) {
+  const numbered = (dataRow.nikahMarkers || []).filter(n => n != null).sort((a, b) => a - b);
+  const bare = _unnumberedNikahRows(dataRow);
+  if (bare === 0) return null;
+  if (numbered.length === 0) {
+    if (bare === 1) return null;
+    return { mode: 'unnumbered', unnumberedRows: bare, numbered, minCount: 1, maxCount: bare };
+  }
+  return { mode: 'mixed', unnumberedRows: bare, numbered, minCount: 0, maxCount: bare };
+}
+
+// Chip labels for a confirmed count: see nikahChipLabels in renderer/qmzSequenceFormat.js
+// (shared with the renderer so review and tests use the same definition).
+
 function _normalizeEntry(dataRow, sourcePage, sourceRow) {
   const parsedSeq = _parseSequenceRaw(dataRow.sequenceRaw);
   if (!parsedSeq) {
@@ -884,12 +923,18 @@ function _normalizeEntry(dataRow, sourcePage, sourceRow) {
     // e.g. [null] for a single plain Nikah, [1, 2] for "N-1" and "N-2" on the same visit) so
     // the renderer can show one chip per marker ("Nikah" / "Nikah 1" / "Nikah 2"); `nikahCount`/
     // `hasNikah` stay derived from it for every existing caller that only needs the total.
-    nikahMarkers, nikahCount: nikahMarkers.length, hasNikah: nikahMarkers.length > 0,
+    // `nikahCount` is null while the operator still has to confirm the multiplicity (see
+    // _nikahConfirmationFor) — no caller may treat an unresolved visit as having a final count.
+    nikahMarkers, nikahCount: _nikahConfirmationFor(dataRow) ? null : nikahMarkers.length, hasNikah: nikahMarkers.length > 0,
     // Mirrors nikahMarkers exactly, for numbered Majmui Ziyafat occurrences — see MZ_RE's own
     // comment. Present on EVERY entry (not just ones needing a folder-name choice) so a
     // Q/M/Z-primary visit that somehow also carries an MZ marker still shows its chip,
     // mirroring Nikah's own unconditional precedent.
     mzMarkers, mzCount: mzMarkers.length, hasMz: mzMarkers.length > 0,
+    // EQI-5 revised Nikah rule — see _nikahConfirmationFor. `nikahConfirmation` is null when
+    // the PDF alone already determines the Nikah chips; otherwise the review must ask.
+    unnumberedNikahRows: _unnumberedNikahRows(dataRow),
+    nikahConfirmation: _nikahConfirmationFor(dataRow),
     onChance: !!dataRow.onChance,
     warnings: [],
   };
@@ -1337,5 +1382,6 @@ module.exports = {
   _attachBareOnChanceBanners,
   _detectSections,
   _normalizeEntry,
+  _nikahConfirmationFor,
   _matchRouteHeading,
 };

@@ -811,7 +811,17 @@ function validateSequenceInput(number, letter, suffix = '', aqeeqaIncluded = fal
 // (e.g. a PDF reimport) only ever ADDS Nikah when newly identified — it is never removed by
 // a later import that simply doesn't mention it (see this function's own `already` branch);
 // the only way to remove it is the operator's own explicit action (removeSequenceNikah).
-async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah = false, aqeeqaIncluded = false, nameChoiceSiblingLetters = [], label = '' } = {}) {
+// EQI-5 "Revised QMZ Nikah Marker Confirmation Rule" — `nikahCount` is the operator-confirmed
+// number of Nikahs for this visit (from the PDF review). Recorded as `nikahCount` on the state
+// record (an additive field; older versions keep it untouched) only alongside Nikah itself, so a
+// later re-import can restore the operator's answer. It never changes the folder or code.
+// Reimport never overwrites an already-recorded total (the same "never silently replace an
+// operator decision" rule Nikah's own additionalActivities follows).
+function _validNikahCount(n) {
+  return Number.isInteger(n) && n >= 1 && n <= 99 ? n : null;
+}
+
+async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah = false, nikahCount = 0, aqeeqaIncluded = false, nameChoiceSiblingLetters = [], label = '' } = {}) {
   const v = validateSequenceInput(number, letter, suffix, aqeeqaIncluded);
   if (!v.ok) return v;
   ({ number, letter, suffix, aqeeqaIncluded } = v);
@@ -948,6 +958,7 @@ async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah =
     // (rather than re-parsing the code string) still sees it, same as Nikah's own rationale.
     if (aqeeqaIncluded) activities.push('Aqeeqa');
     if (activities.length) record.additionalActivities = activities;
+    if (hasNikah && _validNikahCount(nikahCount)) record.nikahCount = nikahCount;
     state.sequences.push(record);
     state.sequences.sort((a, b) => (a.code < b.code ? -1 : 1));
     stateChanged = true;
@@ -956,6 +967,10 @@ async function createSequence(qmzRoot, number, letter, suffix = '', { hasNikah =
     // sequence ADDS Nikah — never duplicated (the `includes` check above), never removes
     // anything, and never touches any other field (code/number/letter/suffix/type untouched).
     already.additionalActivities = [...(already.additionalActivities || []), 'Nikah'];
+    stateChanged = true;
+  }
+  if (already && hasNikah && _validNikahCount(nikahCount) && already.nikahCount === undefined) {
+    already.nikahCount = nikahCount;
     stateChanged = true;
   }
   if (stateChanged) {
@@ -1102,7 +1117,7 @@ async function createReviewedSequences(qmzRoot, entries, { includeEnroute = fals
       results.push({ number, letter, suffix, code: p.code, status: 'duplicate-in-request' });
       continue;
     }
-    const r = await createSequence(qmzRoot, p.v.number, p.v.letter, p.v.suffix, { hasNikah: !!p.input.hasNikah, aqeeqaIncluded: !!p.v.aqeeqaIncluded, nameChoiceSiblingLetters: p.input.nameChoiceSiblingLetters || [], label: p.input.label || '' });
+    const r = await createSequence(qmzRoot, p.v.number, p.v.letter, p.v.suffix, { hasNikah: !!p.input.hasNikah, nikahCount: p.input.nikahCount, aqeeqaIncluded: !!p.v.aqeeqaIncluded, nameChoiceSiblingLetters: p.input.nameChoiceSiblingLetters || [], label: p.input.label || '' });
     if (r.ok) {
       results.push({ number: p.v.number, letter: p.v.letter, suffix: p.v.suffix, code: r.code, status: r.status });
     } else {
@@ -1229,6 +1244,7 @@ async function removeSequenceNikah(qmzRoot, code) {
   }
 
   entry.additionalActivities = entry.additionalActivities.filter(a => a !== 'Nikah');
+  delete entry.nikahCount; // the confirmed total only exists alongside Nikah itself
   if (entry.additionalActivities.length === 0) delete entry.additionalActivities;
   const r = await saveState(qmzRoot, state);
   if (!r.ok) return { ok: false, error: r.error };

@@ -124,7 +124,30 @@
     return { ok: true, label: trimmed };
   }
 
-  const exportsObj = { SEQ_RE, isValidSequenceCode, LETTER_MAX, MAX_SEQUENCE_NUMBER, nextAvailableSuffix, validateFolderLabel };
+  // EQI-5 "Revised QMZ Nikah Marker Confirmation Rule" — `entry.nikahConfirmation` comes from
+  // main/qmzProgramPdfParser.js (_nikahConfirmationFor).
+  /** The Nikah chip labels for an entry given the operator's confirmed count (`count` is the
+   *  TOTAL for 'unnumbered' mode, the number of ADDITIONAL Nikahs for 'mixed' mode, and ignored
+   *  when no confirmation applies). Returns null while a required confirmation is unresolved —
+   *  callers must never invent a chip count. Numbered markers always keep their own identity
+   *  and are never duplicated. */
+  function nikahChipLabels(entry, count) {
+    const conf = entry.nikahConfirmation || null;
+    const numbered = (entry.nikahMarkers || []).filter(n => n != null).sort((a, b) => a - b);
+    if (!conf) {
+      const labels = numbered.map(n => `Nikah ${n}`);
+      if ((entry.nikahMarkers || []).includes(null)) labels.unshift('Nikah');
+      return labels;
+    }
+    if (!Number.isInteger(count) || count < conf.minCount || count > conf.maxCount) return null;
+    if (conf.mode === 'unnumbered') {
+      return count === 1 ? ['Nikah'] : Array.from({ length: count }, (_, i) => `Nikah ${i + 1}`);
+    }
+    const extra = count === 1 ? ['Additional Nikah'] : Array.from({ length: count }, (_, i) => `Additional Nikah ${i + 1}`);
+    return [...numbered.map(n => `Nikah ${n}`), ...extra];
+  }
+
+  const exportsObj = { SEQ_RE, isValidSequenceCode, LETTER_MAX, MAX_SEQUENCE_NUMBER, nextAvailableSuffix, validateFolderLabel, nikahChipLabels };
 
   if (typeof module === 'object' && module.exports) {
     module.exports = exportsObj;

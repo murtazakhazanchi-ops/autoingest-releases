@@ -26,7 +26,7 @@ const ROOT = path.resolve(__dirname, '..');
 // Q5's OWN changes since a base: its non-merge commits on the first-parent line, plus uncommitted
 // and untracked work. Stable changes merged in (e.g. v0.9.17) arrive through merge commits and are
 // therefore not counted as Q5 changes by these stage-boundary checks.
-const { EQI5_FILES, publishedOnlyFiles, publishedRemovedLines, withoutLines } = require('./support/publishedReleaseScope');
+const { EQI5_FILES, eqi5NikahFiles, publishedOnlyFiles, publishedRemovedLines, withoutLines } = require('./support/publishedReleaseScope');
 // EQI-5: main.js lines it replaces (startup log gains the unusable-record count; the suggestion IPC goes to
 // cardRecognitionService instead of the companion).
 const EQI5_MAIN_REMOVED = [
@@ -660,6 +660,7 @@ function assertClean(payload, fx, label) {
     ]);
     // EQI-5 files are listed by name; anything else since Q5b must already be inside the published tag.
     for (const f of EQI5_FILES) allowed.add(f);
+    for (const f of eqi5NikahFiles(ROOT)) allowed.add(f); // EQI-5 Nikah confirmation rule — scoped, see publishedReleaseScope.js
     const published = publishedOnlyFiles(ROOT, base);
     assert.deepEqual(changed.filter(f => !allowed.has(f) && !published.has(f) && !f.startsWith('.claude/')), []);
   });
