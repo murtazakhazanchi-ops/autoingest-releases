@@ -26,6 +26,12 @@ const ROOT = path.resolve(__dirname, '..');
 // Q5's OWN changes since a base: its non-merge commits on the first-parent line, plus uncommitted
 // and untracked work. Stable changes merged in (e.g. v0.9.17) arrive through merge commits and are
 // therefore not counted as Q5 changes by these stage-boundary checks.
+const { EQI5_FILES, publishedOnlyFiles, publishedRemovedLines, withoutLines } = require('./support/publishedReleaseScope');
+// EQI-5: main.js lines it replaces (startup log gains the unusable-record count; the suggestion IPC goes to
+// cardRecognitionService instead of the companion).
+const EQI5_MAIN_REMOVED = [
+  '-          log(`[main] Metadata queue resume: ${summary.batchesScanned} batch(es) scanned, ${summary.filesResumed} file(s) resumed, ${summary.filesStale} stale, ${summary.eventsUpdated} event(s) updated`);',
+];
 function q5OwnFiles(base) {
   const run = (args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).split('\n');
   return [...new Set([
@@ -553,11 +559,22 @@ function assertClean(payload, fx, label) {
       // import-index / photographer-list dependencies, Dump import entries are marked, and Dump
       // imports get their own learning workflow label — exactly these lines change.
       const allowedRemoved = f === 'main/main.js' ? ['-});', ...EQI1_MAIN_CHANGED, ...EQI31_MAIN_CHANGED, ...EQI4_MAIN_CHANGED, ...PARALLEL_MAIN_CHANGED] : EQI31_PRELOAD_CHANGED;
-      assert.deepEqual(lines.filter(l => l.startsWith('-')).sort(), [...allowedRemoved].sort(), `${f}: nothing removed`);
+      // Lines removed inside the published tag are exempt once each; what remains must be exactly the listed
+      // stage removals still outstanding plus EQI-5's own.
+      const pub = publishedRemovedLines(ROOT, base, f);
+      const removed = withoutLines(lines.filter(l => l.startsWith('-')), pub);
+      const expected = [...withoutLines(allowedRemoved, pub), ...(f === 'main/main.js' ? EQI5_MAIN_REMOVED : [])];
+      assert.deepEqual(removed.sort(), expected.sort(), `${f}: nothing removed`);
     }
     const pre = execFileSync('git', ['diff', '-U0', base, '--', 'main/preload.js'], { cwd: ROOT, encoding: 'utf8' });
-    const exposed = [...pre.matchAll(/^\+\s+(\w+):/gm)].map(m => m[1]).filter(m => !EQI1_PRELOAD_MEMBERS.includes(m));
-    assert.deepEqual(exposed.sort(), ['photographerRegistryCamera', 'photographerRegistryCancel', 'photographerRegistryCommit', 'photographerRegistryLoad', 'photographerRegistryPhotographer', 'photographerRegistryPrepare', 'photographerRegistryRenamePreview', 'photographerRegistrySearch']);
+    // Members exposed inside the published tag (e.g. RC.17's photographerSuggestForSource) are exempt once each;
+    // anything exposed after it must be in the list below.
+    const pubExposed = execFileSync('git', ['diff', '-U0', base, require('./support/publishedReleaseScope').PUBLISHED_THROUGH, '--', 'main/preload.js'], { cwd: ROOT, encoding: 'utf8' });
+    const pubMembers = [...pubExposed.matchAll(/^\+\s+(\w+):/gm)].map(m => m[1]);
+    const listed = ['photographerRegistryCamera', 'photographerRegistryCancel', 'photographerRegistryCommit', 'photographerRegistryLoad', 'photographerRegistryPhotographer', 'photographerRegistryPrepare', 'photographerRegistryRenamePreview', 'photographerRegistrySearch'];
+    const exposed = withoutLines([...pre.matchAll(/^\+\s+(\w+):/gm)].map(m => m[1]).filter(m => !EQI1_PRELOAD_MEMBERS.includes(m) && !listed.includes(m)), pubMembers);
+    assert.deepEqual(exposed, [], 'preload exposes nothing beyond the listed Q5c members, EQI-1 members and the published tag');
+    for (const m of listed) assert.ok(pre.includes(`${m}:`), `listed Q5c member still exposed: ${m}`);
   });
 
   await t('Q5c/Q5d touch no import, routing, sync, metadata or autocomplete module', async () => {
@@ -641,7 +658,10 @@ function assertClean(payload, fx, label) {
       'services/photographerSequenceService.js',   // its Local First manifest rewrite now runs inside the per-event chain
       'test/parallelImportEngine.test.js', 'test/permanentDeleteCleanup.test.js', 'test/companionParallelLive.test.js', 'test/exifPoolShutdownRead.test.js',
     ]);
-    assert.deepEqual(changed.filter(f => !allowed.has(f) && !f.startsWith('.claude/')), []);
+    // EQI-5 files are listed by name; anything else since Q5b must already be inside the published tag.
+    for (const f of EQI5_FILES) allowed.add(f);
+    const published = publishedOnlyFiles(ROOT, base);
+    assert.deepEqual(changed.filter(f => !allowed.has(f) && !published.has(f) && !f.startsWith('.claude/')), []);
   });
 
   console.log(`${passed} passed`);

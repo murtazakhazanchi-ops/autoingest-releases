@@ -168,8 +168,9 @@ function spawnSecondInstance(userDataDir, marker) {
     let d = await inMain.diag(app);
     check(d.trayActive, 'tray/menu-bar item created');
     if (process.platform === 'darwin') check(d.trayBounds && d.trayBounds.width > 0 && d.trayBounds.height > 0, `menu-bar item has on-screen bounds ${JSON.stringify(d.trayBounds)}`);
-    check(JSON.stringify(d.monitor.consumers) === JSON.stringify(['companion', 'main-window']), `one poller, two consumers: ${JSON.stringify(d.monitor.consumers)}`);
-    check(d.monitor.subscriberCount === 1, 'exactly one companion subscriber');
+    // EQI-5: card recognition is its own consumer/subscriber of the SAME poller (it read cards inside the companion before).
+    check(JSON.stringify(d.monitor.consumers) === JSON.stringify(['card-recognition', 'companion', 'main-window']), `one poller, three consumers: ${JSON.stringify(d.monitor.consumers)}`);
+    check(d.monitor.subscriberCount === 2, `exactly one companion subscriber + one recognition subscriber (${d.monitor.subscriberCount})`);
     const p0 = d.monitor.pollCount; await sleep(11000);
     d = await inMain.diag(app);
     const rate = d.monitor.pollCount - p0;
@@ -248,7 +249,7 @@ function spawnSecondInstance(userDataDir, marker) {
     d = await inMain.diag(app);
     check(after.webContents === base.webContents, `no leaked webContents after 8 open/close cycles (${base.webContents} → ${after.webContents})`);
     check(after.processes <= base.processes, `no leaked renderer processes (${base.processes} → ${after.processes})`);
-    check(d.monitor.subscriberCount === 1 && JSON.stringify(d.monitor.consumers) === JSON.stringify(['companion', 'main-window']), 'subscribers/consumers unchanged by popup cycles');
+    check(d.monitor.subscriberCount === 2 && JSON.stringify(d.monitor.consumers) === JSON.stringify(['card-recognition', 'companion', 'main-window']), 'subscribers/consumers unchanged by popup cycles');
 
     // ── No-card state screenshot ───────────────────────────────────────────
     await inMain.setFakeDrives(app, []);
@@ -313,8 +314,8 @@ function spawnSecondInstance(userDataDir, marker) {
       }, MAIN_JS);
       await waitFor(async () => (await inMain.windows(app)).appWindowCount === 0, 8000);
       // window-all-closed (which releases the main-window consumer) fires just after the last 'closed'.
-      d = await waitFor(async () => { const x = await inMain.diag(app); return JSON.stringify(x.monitor.consumers) === JSON.stringify(['companion']) ? x : null; }, 8000) || await inMain.diag(app);
-      check(JSON.stringify(d.monitor.consumers) === JSON.stringify(['companion']) && d.monitor.running, `after main-window close the poller keeps running for the companion only: ${JSON.stringify(d.monitor)}`);
+      d = await waitFor(async () => { const x = await inMain.diag(app); return JSON.stringify(x.monitor.consumers) === JSON.stringify(['card-recognition', 'companion']) ? x : null; }, 8000) || await inMain.diag(app);
+      check(JSON.stringify(d.monitor.consumers) === JSON.stringify(['card-recognition', 'companion']) && d.monitor.running, `after main-window close the poller keeps running for the companion only: ${JSON.stringify(d.monitor)}`);
       await inMain.setFakeDrives(app, [fakeDrive(cardA, 'AI_Q1_TEST', 64e9)]);
       d = await waitFor(async () => { const x = await inMain.diag(app); return x.snapshot.sources.length === 1 ? x : null; }, POLL_WAIT_MS);
       check(!!d, 'card detected AFTER the main window closed');
@@ -327,7 +328,7 @@ function spawnSecondInstance(userDataDir, marker) {
       await inMain.call(app, 'hidePopup');
       await sleep(800);
       d = await inMain.diag(app);
-      check(d.trayActive && JSON.stringify(d.monitor.consumers) === JSON.stringify(['companion']), 'popup closing as the last window leaves tray and poller intact');
+      check(d.trayActive && JSON.stringify(d.monitor.consumers) === JSON.stringify(['card-recognition', 'companion']), 'popup closing as the last window leaves tray and poller intact');
 
       // Open AutoIngest from the popup with no windows → reopens via the Dock path.
       await inMain.call(app, 'showPopup');

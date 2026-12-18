@@ -24,6 +24,7 @@ const { execFileSync } = require('node:child_process');
 // Q5's OWN changes since a base: its non-merge commits on the first-parent line, plus uncommitted
 // and untracked work. Stable changes merged in (e.g. v0.9.17) arrive through merge commits and are
 // therefore not counted as Q5 changes by these stage-boundary checks.
+const { EQI5_FILES, publishedOnlyFiles } = require('./support/publishedReleaseScope');
 function q5OwnFiles(base) {
   const run = (args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).split('\n');
   return [...new Set([
@@ -385,7 +386,12 @@ const add = (ev, additions, extra = {}) => {
       'services/photographerSequenceService.js',   // its Local First manifest rewrite now runs inside the per-event chain
       'test/parallelImportEngine.test.js', 'test/permanentDeleteCleanup.test.js', 'test/companionParallelLive.test.js', 'test/exifPoolShutdownRead.test.js',
     ]);
-    assert.deepEqual(changed.filter(f => !allowed.has(f)), []);
+    // EQI-5 (owner brief "Begin EQI-5: Integration, Reliability and Stable Readiness"): recovery durability,
+    // card recognition independent of the companion, and the test corrections. Everything else since Q5e-2a
+    // must already be inside the published tag (see test/support/publishedReleaseScope.js).
+    for (const f of EQI5_FILES) allowed.add(f);
+    const published = publishedOnlyFiles(ROOT, base);
+    assert.deepEqual(changed.filter(f => !allowed.has(f) && !published.has(f)), []);
   });
 
   console.log(`${passed} passed`);
